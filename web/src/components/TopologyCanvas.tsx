@@ -1,12 +1,16 @@
-import { useState } from 'react';
 import type { LiveCutoverState } from '../lib/cutoverEngine';
-import { RollingNumber } from '../lib/motion';
+import { RollingNumber, useDocumentHidden } from '../lib/motion';
 import type { TransportMode } from '../types/sluice';
 import { StatusMark } from './Icons';
 
 interface TopologyCanvasProps {
   state: LiveCutoverState;
   transport: TransportMode;
+  streamConnected: boolean;
+  streamPaused: boolean;
+  flowPaused: boolean;
+  dropdownOpen: boolean;
+  onToggleFlowPaused: () => void;
 }
 
 function replicaLaneY(index: number, total: number): number {
@@ -28,8 +32,16 @@ function compactReplicaMetric(metricText: string, phase: string): string {
   return numMatch ? numMatch[1] : metricText;
 }
 
-export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
-  const [flowPaused, setFlowPaused] = useState(false);
+export function TopologyCanvas({
+  state,
+  transport,
+  streamConnected,
+  streamPaused,
+  flowPaused,
+  dropdownOpen,
+  onToggleFlowPaused,
+}: TopologyCanvasProps) {
+  const docHidden = useDocumentHidden();
 
   const isStock = state.engine === 'stock';
   const visibleReplicas = state.replicas.slice(0, 4);
@@ -39,6 +51,8 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
   const transportName = transport === 'direct_overlay' ? 'DirectOverlay' : 'InsideTunnel';
 
   const nodeHeight = visibleReplicas.length >= 4 ? 28 : 32;
+  const liveStreamActive = streamConnected && !streamPaused;
+  const effectivePaused = flowPaused || docHidden || dropdownOpen || !liveStreamActive;
 
   const statusTone: 'primary' | 'amber' | 'crimson' = isStock || hasFault
     ? 'crimson'
@@ -86,7 +100,8 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
     <div
       className="topology-stage"
       data-engine={state.engine}
-      data-flow-paused={flowPaused ? 'true' : undefined}
+      data-live-sse={liveStreamActive ? 'true' : 'false'}
+      data-flow-paused={effectivePaused ? 'true' : 'false'}
     >
       <div className="topology-bar">
         <div className="topology-bar-left">
@@ -105,14 +120,14 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
           <button
             type="button"
             className="btn-topology-toggle btn-press-sm"
-            onClick={() => setFlowPaused((p) => !p)}
+            onClick={onToggleFlowPaused}
           >
             {flowPaused ? 'Resume flow' : 'Pause flow'}
           </button>
         </div>
       </div>
 
-      {/* Desktop horizontal SVG topology (> 640px) */}
+      {/* Desktop horizontal SVG topology (> 640px): calm architectural lines + 1 live SSE pulse only */}
       <svg
         className="topology-diagram"
         viewBox="0 0 692 144"
@@ -155,33 +170,36 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
             fill={isStock ? 'var(--color-crimson-ink)' : 'var(--color-primary-ink)'}
             fontSize="11"
             fontWeight="500"
-            className="mono"
+            className="mono tabular"
           >
             {totalInFlight} active streams
           </text>
         </g>
 
-        {/* Ingress -> Router Trunk Wire */}
-        <line
-          x1="142"
-          y1="72"
-          x2="212"
-          y2="72"
-          stroke={isStock ? 'var(--color-crimson-border)' : 'var(--color-primary-deep)'}
-          strokeOpacity={isStock ? '0.65' : '0.35'}
-          strokeWidth="2.5"
-          strokeDasharray={isStock ? '5 5' : undefined}
-        />
+        {/* Ingress -> Router Trunk Wire (steady architectural stroke + single low-contrast SSE live pulse) */}
         <line
           x1="142"
           y1="72"
           x2="212"
           y2="72"
           stroke={isStock ? 'var(--color-crimson)' : 'var(--color-primary-deep)'}
-          strokeWidth="2.5"
+          strokeOpacity={isStock ? '0.78' : '0.88'}
+          strokeWidth="2.25"
+          strokeDasharray={isStock ? '5 5' : undefined}
           strokeLinecap="round"
-          className={`topo-flow-path ${isStock ? 'is-crimson' : 'is-emerald'}`}
         />
+        {liveStreamActive ? (
+          <line
+            x1="142"
+            y1="72"
+            x2="212"
+            y2="72"
+            stroke={isStock ? 'var(--color-crimson)' : 'var(--color-primary-soft)'}
+            strokeWidth="2.25"
+            strokeLinecap="round"
+            className="topo-live-pulse"
+          />
+        ) : null}
 
         {/* Center Router Hub */}
         <g className="topo-hub">
@@ -209,7 +227,7 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
             y="62"
             fill="var(--color-ink-mute)"
             fontSize="11"
-            className="mono"
+            className="mono tabular"
           >
             {hubSubtitle}
           </text>
@@ -230,13 +248,13 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
             fill={hubStatusInk}
             fontSize="11"
             fontWeight="500"
-            className="mono"
+            className="mono tabular"
           >
             {hubStatusText}
           </text>
         </g>
 
-        {/* Router -> Replica Lanes & Target Nodes */}
+        {/* Router -> Replica Lanes & Target Nodes (calm semantic geometry, zero competing loops) */}
         {visibleReplicas.map((replica, idx) => {
           const cy = replicaLaneY(idx, visibleReplicas.length);
           const topY = cy - nodeHeight / 2;
@@ -279,7 +297,6 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
 
           return (
             <g key={replica.id}>
-              {/* Active Semantic Packet Lane */}
               {isFaulted ? (
                 <>
                   <path
@@ -289,7 +306,6 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                     strokeWidth="2"
                     strokeDasharray="4 5"
                   />
-                  {/* Crimson RST Severance Marker */}
                   <rect
                     x={midX - 20}
                     y={midY - 9}
@@ -318,16 +334,9 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                     d={pathD}
                     fill="none"
                     stroke="var(--color-amber)"
-                    strokeOpacity="0.32"
-                    strokeWidth="2.25"
-                  />
-                  <path
-                    d={pathD}
-                    fill="none"
-                    stroke="var(--color-amber)"
-                    strokeWidth="2.25"
+                    strokeWidth="2"
+                    strokeDasharray="6 4"
                     strokeLinecap="round"
-                    className="topo-flow-path is-amber"
                   />
                   <rect
                     x={midX - 24}
@@ -346,7 +355,7 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                     fill="var(--color-amber-ink)"
                     fontSize="10.5"
                     fontWeight="500"
-                    className="mono"
+                    className="mono tabular"
                   >
                     {metricLabel}
                   </text>
@@ -360,23 +369,14 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                   strokeDasharray="3 4"
                 />
               ) : (
-                <>
-                  <path
-                    d={pathD}
-                    fill="none"
-                    stroke="var(--color-primary-deep)"
-                    strokeOpacity="0.34"
-                    strokeWidth="2.5"
-                  />
-                  <path
-                    d={pathD}
-                    fill="none"
-                    stroke="var(--color-primary-deep)"
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
-                    className="topo-flow-path is-emerald"
-                  />
-                </>
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke="var(--color-primary-deep)"
+                  strokeWidth="2.25"
+                  strokeOpacity="0.82"
+                  strokeLinecap="round"
+                />
               )}
 
               {/* Target Replica Box */}
@@ -413,7 +413,7 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                       : 'var(--color-ink-mute)'
                 }
                 fontSize="10.5"
-                className="mono"
+                className="mono tabular"
               >
                 {metricLabel}
               </text>
@@ -444,11 +444,11 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
             <span className="topo-mobile-title">
               {isStock ? 'Stock vx route' : `Sluice ${transportName}`}
             </span>
-            <span className="topo-mobile-pill mono" data-tone={hubStatusTone}>
+            <span className="topo-mobile-pill mono tabular" data-tone={hubStatusTone}>
               {hubStatusText}
             </span>
           </div>
-          <span className="topo-mobile-sub mono">{hubSubtitle}</span>
+          <span className="topo-mobile-sub mono tabular">{hubSubtitle}</span>
         </div>
 
         <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} />

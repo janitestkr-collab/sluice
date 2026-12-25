@@ -1,19 +1,24 @@
-import { useState } from 'react';
-import { RollingNumber } from '../lib/motion';
+import { useRef } from 'react';
+import { RollingNumber, setRatioVar } from '../lib/motion';
+import { useScrollEdges } from '../lib/useScrollEdges';
 import type { WorkbenchBundle } from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import { CheckIcon, ChevronDownIcon, StatusMark } from './Icons';
+import type { ToastTone } from './Toast';
 
 interface BurstCowProofTabProps {
   bundle: WorkbenchBundle;
   proofReplayStep: number;
   proofRunning: boolean;
+  expandedId: string | null;
+  onToggleExpanded: (id: string) => void;
+  onNotify: (tone: ToastTone, message: string) => void;
 }
 
-const CHART_X_MIN = 54;
-const CHART_X_MAX = 530;
-const CHART_Y_MIN = 18;
-const CHART_Y_MAX = 196;
+const CHART_X_MIN = 42;
+const CHART_X_MAX = 422;
+const CHART_Y_MIN = 14;
+const CHART_Y_MAX = 164;
 
 function toChartX(sec: number): number {
   return CHART_X_MIN + (sec / 5) * (CHART_X_MAX - CHART_X_MIN);
@@ -44,10 +49,17 @@ export function BurstCowProofTab({
   bundle,
   proofReplayStep,
   proofRunning,
+  expandedId,
+  onToggleExpanded,
+  onNotify,
 }: BurstCowProofTabProps) {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const reproducePreRef = useRef<HTMLPreElement | null>(null);
   const { burst, cow, verification, reproduceCli } = bundle;
+
+  useScrollEdges(tableScrollRef, cow.rows.length);
+  useScrollEdges(reproducePreRef, reproduceCli.commands.length);
+
   const totalPoints = burst.stepSeries.length;
   const visibleCount = proofRunning
     ? Math.min(totalPoints, Math.max(2, proofReplayStep))
@@ -73,12 +85,25 @@ export function BurstCowProofTab({
 
   return (
     <div className="tab-panel-inner">
-      <section className="hero-header" aria-labelledby="burst-hero-title">
-        <h1 id="burst-hero-title">Burst scaling and physical CoW proof.</h1>
-        <p className="hero-lede">
-          Sub-300ms warm-point replica forks compared against cold OCI boots and measured via
-          /dev/virtax-control ABI v{cow.abiVersion}.
-        </p>
+      <section className="hero-header hero-with-showcase hero-with-showcase-compact" aria-labelledby="burst-hero-title">
+        <div className="hero-copy-col">
+          <h1 id="burst-hero-title">Burst scaling and physical CoW proof.</h1>
+          <p className="hero-lede">
+            Sub-300ms warm-point replica forks compared against cold OCI boots and measured via
+            /dev/virtax-control ABI v{cow.abiVersion}.
+          </p>
+        </div>
+
+        <figure className="hero-showcase hero-showcase-compact">
+          <img
+            src="./assets/cow-memory-layers.png"
+            alt="Shared base physical memory slab beneath five copy-on-write replica delta layers"
+            className="hero-showcase-img"
+            width={1344}
+            height={756}
+            decoding="async"
+          />
+        </figure>
       </section>
 
       <div className="proof-grid">
@@ -93,23 +118,50 @@ export function BurstCowProofTab({
           </div>
 
           <figure className="burst-figure">
+            <ul className="burst-legend tabular" role="list" aria-label="Burst scaling series legend">
+              <li className="burst-legend-item">
+                <svg className="burst-legend-swatch" width="20" height="8" viewBox="0 0 20 8" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="4"
+                    x2="20"
+                    y2="4"
+                    stroke="var(--color-primary-deep)"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span className="burst-legend-primary">
+                  Sluice Warm Point + DiskBank ({burst.p50WarmForkMs} ms p50)
+                </span>
+              </li>
+              <li className="burst-legend-item">
+                <svg className="burst-legend-swatch" width="20" height="8" viewBox="0 0 20 8" aria-hidden="true">
+                  <line
+                    x1="0"
+                    y1="4"
+                    x2="20"
+                    y2="4"
+                    stroke="var(--color-ink-mute)"
+                    strokeWidth="2"
+                    strokeDasharray="5 4"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span className="burst-legend-muted">
+                  Cold OCI baseline ({burst.p50ColdOciMs.toLocaleString()} ms p50)
+                </span>
+              </li>
+            </ul>
+
+            <span className="burst-axis-label">Ready replicas</span>
+
             <svg
               className="burst-chart-svg"
-              viewBox="0 0 548 234"
+              viewBox="0 0 440 196"
               role="img"
               aria-label={`Step chart comparing Sluice Warm Point plus DiskBank at ${burst.p50WarmForkMs}ms p50 against Cold OCI boot baseline at ${burst.p50ColdOciMs}ms p50`}
             >
-              <text
-                x={14}
-                y={107}
-                textAnchor="middle"
-                fill="var(--color-ink-mute)"
-                fontSize="11"
-                transform="rotate(-90 14 107)"
-              >
-                Ready replicas
-              </text>
-
               {[0, 1, 2, 3, 4, 5, 6].map((yVal) => {
                 const y = toChartY(yVal);
                 return (
@@ -127,7 +179,7 @@ export function BurstCowProofTab({
                       y={y + 4}
                       textAnchor="end"
                       fill="var(--color-ink-mute)"
-                      fontSize="11"
+                      className="burst-chart-tick tabular"
                     >
                       {yVal}
                     </text>
@@ -149,10 +201,10 @@ export function BurstCowProofTab({
                     />
                     <text
                       x={x}
-                      y={216}
+                      y={188}
                       textAnchor="middle"
                       fill="var(--color-ink-mute)"
-                      fontSize="11"
+                      className="burst-chart-tick tabular"
                     >
                       {sec}s
                     </text>
@@ -220,44 +272,14 @@ export function BurstCowProofTab({
                   />
                 ) : null,
               )}
-
-              <g transform="translate(232, 46)">
-                <line
-                  x1={0}
-                  y1={0}
-                  x2={18}
-                  y2={0}
-                  stroke="var(--color-primary-deep)"
-                  strokeWidth="2.5"
-                />
-                <text x={24} y={4} fill="var(--color-ink)" fontSize="11.5" fontWeight="500">
-                  Sluice Warm Point + DiskBank ({burst.p50WarmForkMs} ms p50)
-                </text>
-              </g>
-              <g transform="translate(232, 68)">
-                <line
-                  x1={0}
-                  y1={0}
-                  x2={18}
-                  y2={0}
-                  stroke="var(--color-ink-mute)"
-                  strokeWidth="2"
-                  strokeDasharray="5 4"
-                />
-                <text x={24} y={4} fill="var(--color-ink-mute)" fontSize="11.5">
-                  Cold OCI baseline ({burst.p50ColdOciMs.toLocaleString()} ms p50)
-                </text>
-              </g>
-
-              <text x={292} y={231} textAnchor="middle" fill="var(--color-ink-mute)" fontSize="11">
-                Elapsed time
-              </text>
             </svg>
+
+            <span className="burst-axis-label burst-axis-x">Elapsed time</span>
           </figure>
 
           <div className="kpi-strip tabular">
             <div className="kpi-block">
-              <span className="kpi-value">
+              <span className="kpi-value tabular">
                 <RollingNumber
                   value={burst.p50WarmForkMs}
                   format={(v) => `${Math.round(v)} ms`}
@@ -266,13 +288,13 @@ export function BurstCowProofTab({
               <span className="kpi-label">p50 warm fork</span>
             </div>
             <div className="kpi-block">
-              <span className="kpi-value">
+              <span className="kpi-value tabular">
                 <RollingNumber value={burst.droppedRequests} />
               </span>
               <span className="kpi-label">Dropped requests</span>
             </div>
             <div className="kpi-block">
-              <span className="kpi-value">
+              <span className="kpi-value tabular">
                 <RollingNumber
                   value={burst.speedupFactor}
                   decimals={1}
@@ -308,10 +330,7 @@ export function BurstCowProofTab({
                 aria-valuemax={cow.logicalCommittedMiB}
                 aria-valuenow={cow.logicalCommittedMiB}
               >
-                <div
-                  className="cow-bar-fill cow-bar-fill-committed"
-                  style={{ transform: 'scaleX(1)' }}
-                />
+                <div className="cow-bar-fill cow-bar-fill-committed" ref={setRatioVar(1)} />
               </div>
             </div>
 
@@ -333,52 +352,52 @@ export function BurstCowProofTab({
                 aria-valuemax={cow.logicalCommittedMiB}
                 aria-valuenow={cow.physicalHeldMiB}
               >
-                <div
-                  className="cow-bar-fill cow-bar-fill-held"
-                  style={{ transform: `scaleX(${heldRatio})` }}
-                />
+                <div className="cow-bar-fill cow-bar-fill-held" ref={setRatioVar(heldRatio)} />
               </div>
             </div>
           </div>
 
-          <div
-            className="table-scroll"
-            tabIndex={0}
-            role="region"
-            aria-labelledby="cow-density-heading"
-          >
-            <table className="cow-table tabular">
-              <caption className="visually-hidden">
-                Per-replica copy-on-write memory regions from /dev/virtax-control ABI v
-                {cow.abiVersion}
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Replica</th>
-                  <th scope="col" className="num-col">
-                    Committed
-                  </th>
-                  <th scope="col" className="num-col">
-                    Held
-                  </th>
-                  <th scope="col" className="num-col">
-                    Shared %
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {cow.rows.map((row) => (
-                  <tr key={row.machineId}>
-                    <th scope="row" className="mono">
-                      {row.machineId}
+          <div className="table-scroll-frame">
+            <div
+              ref={tableScrollRef}
+              className="table-scroll"
+              tabIndex={0}
+              role="region"
+              aria-labelledby="cow-density-heading"
+            >
+              <table className="cow-table tabular">
+                <caption className="visually-hidden">
+                  Per-replica copy-on-write memory regions from /dev/virtax-control ABI v
+                  {cow.abiVersion}
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Replica</th>
+                    <th scope="col" className="num-col">
+                      Committed
                     </th>
-                    <td className="num-col mono">{row.committedMiB} MiB</td>
-                    <td className="num-col mono">{row.heldMiB} MiB</td>
-                    <td className="num-col mono">{row.sharedPct.toFixed(1)}%</td>
+                    <th scope="col" className="num-col">
+                      Held
+                    </th>
+                    <th scope="col" className="num-col">
+                      Shared %
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {cow.rows.map((row) => (
+                    <tr key={row.machineId}>
+                      <th scope="row" className="mono">
+                        {row.machineId}
+                      </th>
+                      <td className="num-col mono tabular">{row.committedMiB} MiB</td>
+                      <td className="num-col mono tabular">{row.heldMiB} MiB</td>
+                      <td className="num-col mono tabular">{row.sharedPct.toFixed(1)}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -397,7 +416,7 @@ export function BurstCowProofTab({
                     type="button"
                     className="verification-trigger btn-press-lg"
                     aria-expanded={isOpen}
-                    onClick={() => setExpandedId(isOpen ? null : item.id)}
+                    onClick={() => onToggleExpanded(item.id)}
                   >
                     <span className="verification-left">
                       <StatusMark tone={item.tone} />
@@ -435,10 +454,12 @@ export function BurstCowProofTab({
                 <CopyButton
                   text={copyBlockText}
                   label="Copy proof suite commands"
+                  copiedMessage="Copied proof suite commands to clipboard."
                   variant="console"
+                  onNotify={onNotify}
                 />
               </div>
-              <pre className="reproduce-pre">
+              <pre ref={reproducePreRef} className="reproduce-pre">
                 <code>{reproduceCli.commands.map((cmd) => `$ ${cmd}`).join('\n')}</code>
               </pre>
             </div>

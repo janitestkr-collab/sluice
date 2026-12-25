@@ -6,9 +6,10 @@ import {
   StatusMark,
   ValidateSpecIcon,
 } from './components/Icons';
-import { LiveCutoverTab } from './components/LiveCutoverTab';
+import { LiveCutoverTab, type ConsoleFilterId } from './components/LiveCutoverTab';
 import { ServiceDropdown } from './components/ServiceDropdown';
 import { SluiceLogo } from './components/SluiceLogo';
+import { ToastViewport, useToastController } from './components/Toast';
 import {
   ZeroTrustSpecTab,
   type ClusterConnectionState,
@@ -25,7 +26,7 @@ import {
   triggerHibernateWakeAction,
   type LiveCutoverState,
 } from './lib/cutoverEngine';
-import { useSlidingCapsule } from './lib/motion';
+import { prefersReducedMotion, useSlidingCapsule } from './lib/motion';
 import {
   getDefaultFixtureBundle,
   receiptEventToConsoleLine,
@@ -68,6 +69,21 @@ export function App() {
     createInitialCutoverState(getDefaultFixtureBundle()),
   );
 
+  // Preserved local tab states across tab switches (Gap #11)
+  const [consoleFilter, setConsoleFilter] = useState<ConsoleFilterId>('all');
+  const [flowPaused, setFlowPaused] = useState(false);
+  const [expandedVerificationId, setExpandedVerificationId] = useState<string | null>(null);
+  const [clusterUrlInput, setClusterUrlInput] = useState('http://127.0.0.1:9480');
+  const [clusterTokenInput, setClusterTokenInput] = useState('');
+
+  // Open dropdown tracking (auto-pauses ambient topology pulse)
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+
+  // 1-shot unclipped primary CTA icon draw state
+  const [ctaDrawSeq, setCtaDrawSeq] = useState(0);
+  const [ctaDrawing, setCtaDrawing] = useState(false);
+  const ctaDrawTimerRef = useRef<number | null>(null);
+
   // Proof suite replay animation state for Tab 2
   const [proofRunning, setProofRunning] = useState(false);
   const [proofReplayStep, setProofReplayStep] = useState(10);
@@ -87,6 +103,8 @@ export function App() {
   const closeStreamRef = useRef<(() => void) | null>(null);
   const tabButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const tabListRef = useRef<HTMLDivElement | null>(null);
+
+  const toastCtrl = useToastController();
 
   useSlidingCapsule(tabListRef, activeTab);
 
@@ -125,11 +143,33 @@ export function App() {
       if (proofTimerRef.current !== null) {
         window.clearInterval(proofTimerRef.current);
       }
+      if (ctaDrawTimerRef.current !== null) {
+        window.clearTimeout(ctaDrawTimerRef.current);
+      }
       closeStreamRef.current?.();
     };
   }, []);
 
+  const triggerCtaDraw = useCallback(() => {
+    if (ctaDrawTimerRef.current !== null) {
+      window.clearTimeout(ctaDrawTimerRef.current);
+      ctaDrawTimerRef.current = null;
+    }
+    if (prefersReducedMotion()) return;
+    setCtaDrawSeq((s) => s + 1);
+    setCtaDrawing(true);
+    ctaDrawTimerRef.current = window.setTimeout(() => {
+      ctaDrawTimerRef.current = null;
+      setCtaDrawing(false);
+    }, 320);
+  }, []);
+
   const selectTab = useCallback((next: WorkbenchTabId) => {
+    if (proofTimerRef.current !== null) {
+      window.clearInterval(proofTimerRef.current);
+      proofTimerRef.current = null;
+      setProofRunning(false);
+    }
     setActiveTab(next);
     if (typeof window !== 'undefined' && window.history?.replaceState) {
       const url = new URL(window.location.href);
@@ -166,6 +206,7 @@ export function App() {
         appPort: preset.app_port,
       }),
     }));
+    toastCtrl.showToast('default', `Active service switched to ${preset.name}.`);
   }
 
   function handleRunProofSuite() {
@@ -176,12 +217,7 @@ export function App() {
     setProofRunning(true);
     setProofReplayStep(2);
 
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    if (reducedMotion) {
+    if (prefersReducedMotion()) {
       setProofReplayStep(maxSteps);
       setProofRunning(false);
       return;
@@ -213,6 +249,7 @@ export function App() {
         message: 'Enter a valid http:// or https:// sluiced URL.',
         eventCount: 0,
       });
+      toastCtrl.showToast('warn', 'Enter a valid http:// or https:// sluiced URL.');
       return;
     }
 
@@ -232,6 +269,7 @@ export function App() {
         message: health.error ?? 'Unable to reach sluiced endpoint.',
         eventCount: 0,
       });
+      toastCtrl.showToast('warn', health.error ?? 'Unable to reach sluiced endpoint.');
       return;
     }
 
@@ -241,6 +279,7 @@ export function App() {
       message: `Connected to ${normalized} (REST + SSE /v1/stream active).`,
       eventCount: 0,
     });
+    toastCtrl.showToast('success', `Connected to ${normalized}.`);
 
     setBundle((prev) => ({
       ...prev,
@@ -284,9 +323,11 @@ export function App() {
       eventCount: 0,
     }));
     setBundle(getDefaultFixtureBundle());
+    toastCtrl.showToast('default', 'Disconnected from sluiced cluster.');
   }
 
   function handlePrimaryAction() {
+    triggerCtaDraw();
     if (activeTab === 'cutover') {
       setCutoverState((prev) => triggerCutoverAction(prev, serviceCtx));
     } else if (activeTab === 'burst') {
@@ -307,11 +348,13 @@ export function App() {
           tone: 'primary',
           text: `Applied "${result.parsed.name}" (${result.parsed.transport}) to workbench views.`,
         });
+        toastCtrl.showToast('success', `Applied ServiceSpec "${result.parsed.name}".`);
       } else {
         setSpecActionNote({
           tone: 'crimson',
           text: 'Resolve ServiceSpec validation errors before applying.',
         });
+        toastCtrl.showToast('warn', 'Resolve ServiceSpec validation errors before applying.');
       }
     }
   }
@@ -365,6 +408,7 @@ export function App() {
               version={bundle.virtaxVersion}
               options={serviceOptions}
               onChange={handleServiceSwitch}
+              onOpenChange={setDropdownOpen}
               ariaLabel="Active Virtax service"
             />
           </div>
@@ -406,16 +450,16 @@ export function App() {
 
             <button
               type="button"
-              className="btn-primary btn-press-md"
+              className="btn-primary btn-press-lg"
               onClick={handlePrimaryAction}
               disabled={primaryCtaDisabled}
             >
               {activeTab === 'cutover' ? (
-                <CutoverIcon />
+                <CutoverIcon key={`cut-${ctaDrawSeq}`} draw={ctaDrawing} />
               ) : activeTab === 'burst' ? (
-                <PlayProofIcon />
+                <PlayProofIcon key={`play-${ctaDrawSeq}`} draw={ctaDrawing} />
               ) : (
-                <ValidateSpecIcon />
+                <ValidateSpecIcon key={`val-${ctaDrawSeq}`} draw={ctaDrawing} />
               )}
               <span>{primaryCtaLabel}</span>
             </button>
@@ -438,6 +482,11 @@ export function App() {
               cowSharedPct={bundle.cow.sharedPct}
               streamConnected={clusterState.status === 'connected'}
               streamPaused={streamPaused}
+              consoleFilter={consoleFilter}
+              flowPaused={flowPaused}
+              dropdownOpen={dropdownOpen}
+              onChangeConsoleFilter={setConsoleFilter}
+              onToggleFlowPaused={() => setFlowPaused((p) => !p)}
               onToggleStreamPause={() => setStreamPaused((p) => !p)}
               onSelectEngine={(eng) =>
                 setCutoverState((prev) => switchRoutingEngine(prev, eng, serviceCtx))
@@ -452,6 +501,7 @@ export function App() {
                 setCutoverState((prev) => triggerHibernateWakeAction(prev, serviceCtx))
               }
               onReset={() => setCutoverState(createInitialCutoverState(bundle))}
+              onNotify={toastCtrl.showToast}
             />
           ) : null}
         </div>
@@ -467,6 +517,11 @@ export function App() {
               bundle={bundle}
               proofReplayStep={proofReplayStep}
               proofRunning={proofRunning}
+              expandedId={expandedVerificationId}
+              onToggleExpanded={(id) =>
+                setExpandedVerificationId((prev) => (prev === id ? null : id))
+              }
+              onNotify={toastCtrl.showToast}
             />
           ) : null}
         </div>
@@ -480,10 +535,15 @@ export function App() {
           {activeTab === 'spec' ? (
             <ZeroTrustSpecTab
               bundle={bundle}
+              activeSpec={activeSpec}
               specText={specText}
               specValidation={specValidation}
               specActionNote={specActionNote}
               clusterState={clusterState}
+              urlInput={clusterUrlInput}
+              tokenInput={clusterTokenInput}
+              onChangeUrlInput={setClusterUrlInput}
+              onChangeTokenInput={setClusterTokenInput}
               onChangeSpecText={setSpecText}
               onSetSpecActionNote={setSpecActionNote}
               onConnectCluster={(url, token) => void handleConnectCluster(url, token)}
@@ -500,6 +560,8 @@ export function App() {
                 setBundle(fresh);
                 setCutoverState(createInitialCutoverState(fresh));
               }}
+              onDropdownOpenChange={setDropdownOpen}
+              onNotify={toastCtrl.showToast}
             />
           ) : null}
         </div>
@@ -518,6 +580,14 @@ export function App() {
           </p>
         </div>
       </footer>
+
+      <ToastViewport
+        toast={toastCtrl.toast}
+        leaving={toastCtrl.leaving}
+        onDismiss={toastCtrl.dismiss}
+        onPause={toastCtrl.pauseAutoDismiss}
+        onResume={toastCtrl.resumeAutoDismiss}
+      />
     </div>
   );
 }
