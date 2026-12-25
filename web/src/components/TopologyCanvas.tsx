@@ -53,6 +53,7 @@ export function TopologyCanvas({
   const nodeHeight = visibleReplicas.length >= 4 ? 28 : 32;
   const liveStreamActive = streamConnected && !streamPaused;
   const effectivePaused = flowPaused || docHidden || dropdownOpen || !liveStreamActive;
+  const topologyAriaLabel = `Live Virtax packet-flow and replica drain topology diagram in ${isStock ? 'Stock vx route' : 'Sluice Hitless'} mode showing ${visibleReplicas.length} replicas and ${totalInFlight} active streams`;
 
   const statusTone: 'primary' | 'amber' | 'crimson' = isStock || hasFault
     ? 'crimson'
@@ -117,13 +118,19 @@ export function TopologyCanvas({
               HoldGate <RollingNumber value={state.holdGateQueued} /> queued
             </span>
           ) : null}
-          <button
-            type="button"
-            className="btn-topology-toggle btn-press-sm"
-            onClick={onToggleFlowPaused}
-          >
-            {flowPaused ? 'Resume flow' : 'Pause flow'}
-          </button>
+          {liveStreamActive ? (
+            <button
+              type="button"
+              className="btn-topology-toggle btn-press-sm"
+              onClick={onToggleFlowPaused}
+            >
+              {flowPaused ? 'Resume flow' : 'Pause flow'}
+            </button>
+          ) : (
+            <span className="topology-static-status">
+              {streamConnected ? 'Stream paused' : 'Fixture static'}
+            </span>
+          )}
         </div>
       </div>
 
@@ -132,7 +139,7 @@ export function TopologyCanvas({
         className="topology-diagram"
         viewBox="0 0 692 144"
         role="img"
-        aria-label={`Live Virtax packet-flow and replica drain topology diagram in ${isStock ? 'Stock vx route' : 'Sluice Hitless'} mode showing ${visibleReplicas.length} replicas and ${totalInFlight} active streams`}
+        aria-label={topologyAriaLabel}
       >
         {/* Left Ingress Client Node */}
         <g className="topo-node">
@@ -423,7 +430,7 @@ export function TopologyCanvas({
       </svg>
 
       {/* Mobile stacked topology (<= 640px, >= 12px readable text) */}
-      <div className="topology-mobile" aria-hidden="true">
+      <div className="topology-mobile" role="group" aria-label={topologyAriaLabel}>
         <div className="topo-mobile-card">
           <div className="topo-mobile-row">
             <span className="topo-mobile-title">Ingress clients</span>
@@ -437,7 +444,7 @@ export function TopologyCanvas({
           <span className="topo-mobile-sub mono">h2c / gRPC / WS</span>
         </div>
 
-        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} />
+        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} aria-hidden="true" />
 
         <div className="topo-mobile-card topo-mobile-hub" data-tone={isStock ? 'crimson' : 'primary'}>
           <div className="topo-mobile-row">
@@ -451,7 +458,7 @@ export function TopologyCanvas({
           <span className="topo-mobile-sub mono tabular">{hubSubtitle}</span>
         </div>
 
-        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} />
+        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} aria-hidden="true" />
 
         <div className="topo-mobile-replicas">
           {visibleReplicas.map((replica) => {

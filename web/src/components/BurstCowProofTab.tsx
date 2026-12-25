@@ -89,8 +89,7 @@ export function BurstCowProofTab({
         <div className="hero-copy-col">
           <h1 id="burst-hero-title">Burst scaling and physical CoW proof.</h1>
           <p className="hero-lede">
-            Sub-300ms warm-point replica forks compared against cold OCI boots and measured via
-            /dev/virtax-control ABI v{cow.abiVersion}.
+            Warm-point forks vs. cold OCI boots via /dev/virtax-control ABI v{cow.abiVersion}.
           </p>
         </div>
 
@@ -459,7 +458,13 @@ export function BurstCowProofTab({
                   onNotify={onNotify}
                 />
               </div>
-              <pre ref={reproducePreRef} className="reproduce-pre">
+              <pre
+                ref={reproducePreRef}
+                className="reproduce-pre"
+                tabIndex={0}
+                role="region"
+                aria-label="Reproducible CLI commands"
+              >
                 <code>{reproduceCli.commands.map((cmd) => `$ ${cmd}`).join('\n')}</code>
               </pre>
             </div>

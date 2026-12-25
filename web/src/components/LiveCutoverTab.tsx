@@ -514,7 +514,7 @@ export function LiveCutoverTab({
 
                   return (
                     <li
-                      key={isInitialOrFilterSwap ? `${consoleFilter}-${entry.id}` : entry.id}
+                      key={`${consoleFilter}-${entry.id}`}
                       className="console-entry"
                       data-enter={enterMode}
                       data-stagger-i={staggerIndex}

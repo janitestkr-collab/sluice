@@ -179,8 +179,7 @@ export function ZeroTrustSpecTab({
         <div className="hero-copy-col">
           <h1 id="spec-tab-heading">Zero-trust connector and ServiceSpec.</h1>
           <p className="hero-lede">
-            Connect a live sluiced daemon over REST and SSE /v1/stream, drop in verbatim KVM proof
-            JSON, or validate declarative ServiceSpec contracts.
+            Connect sluiced SSE, load KVM proof JSON, or validate ServiceSpec.
           </p>
         </div>
 
