@@ -25,7 +25,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tracing = { workspace = true, optional = true }
@@ -36,6 +35,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tokio-stream.workspace = true
+toml.workspace = true
 
 [[test]]
 name = "virtax_client"

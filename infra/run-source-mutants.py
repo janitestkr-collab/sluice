@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Production source-code mutation testing runner for Sluice.
 
-Injects 16 real single-line semantic bugs directly into production crates
+Injects 18 real single-line/surgical semantic bugs directly into production crates
 (`crates/sluice-proxy`, `crates/sluice-ctrl`, `crates/sluice-sys`), executes
 `cargo test`, verifies every mutant compiles and is killed by a failing runtime
 test assertion, and always restores every file to its exact original bytes via
@@ -33,6 +33,7 @@ class SourceMutant:
     target: str
     replacement: str
     test_cmd: List[str]
+    allow_timeout_kill: bool = False
 
 
 SOURCE_MUTANTS: List[SourceMutant] = [
@@ -175,7 +176,7 @@ SOURCE_MUTANTS: List[SourceMutant] = [
         ],
     ),
     # -------------------------------------------------------------------------
-    # crates/sluice-ctrl (6 mutants)
+    # crates/sluice-ctrl (8 mutants: backend.rs, points.rs, orchestrator.rs)
     # -------------------------------------------------------------------------
     SourceMutant(
         code="SM07",
@@ -416,6 +417,132 @@ SOURCE_MUTANTS: List[SourceMutant] = [
             "--exact",
         ],
     ),
+    # -------------------------------------------------------------------------
+    # crates/sluice-ctrl orchestrator.rs (2 mutants: CTR-3 WAL + hibernate drain fence)
+    # -------------------------------------------------------------------------
+    SourceMutant(
+        code="SM17",
+        name="ctrl_cutover_stops_old_vm_before_wal_commit",
+        crate="sluice-ctrl",
+        file="crates/sluice-ctrl/src/orchestrator.rs",
+        invariant="CTR-3",
+        description="Orchestrator::execute_cutover_to_replicas() defers SQLite WAL upsert_service until AFTER stop_and_remove_machine_settled",
+        target=(
+            "        self.store.upsert_service(&stored_svc)?;\n"
+            "\n"
+            "        // Mechanically fenced: old replicas have ALREADY completed drain (in_flight == 0 && active_ws == 0).\n"
+            "        let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)\n"
+            "            .clamp(Duration::from_secs(10), Duration::from_secs(30));\n"
+            "        if stop_old {\n"
+            "            for old in &old_replicas_to_stop {\n"
+            "                let force = !old.is_drained();\n"
+            "                if let Err(err) = stop_and_remove_machine_settled(\n"
+            "                    self.backend.as_ref(),\n"
+            "                    &old.id,\n"
+            "                    force,\n"
+            "                    Some(drain_policy.drain_timeout_ms),\n"
+            "                    stop_timeout,\n"
+            "                )\n"
+            "                .await\n"
+            "                {\n"
+            "                    tracing::warn!(machine_id = %old.id, %err, \"failed to stop/remove replaced cutover replica\");\n"
+            "                }\n"
+            "                if let Some(Some(boot_disk)) = old_boot_disks.get(&old.id) {\n"
+            "                    let _ = self.backend.remove_disk(boot_disk).await;\n"
+            "                }\n"
+            "                let _ = self.store.delete_replica(&old.id);\n"
+            "            }\n"
+            "            let mut services = self.lock_services();\n"
+            "            if let Some(rt) = services.get_mut(service_name) {\n"
+            "                for old in &old_replicas_to_stop {\n"
+            "                    rt.replicas.remove(&old.id);\n"
+            "                    rt.replica_roles.remove(&old.id);\n"
+            "                    rt.replica_origin_points.remove(&old.id);\n"
+            "                    rt.replica_boot_disks.remove(&old.id);\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            for old in &old_replicas_to_stop {\n"
+            "                let _ = self\n"
+            "                    .store\n"
+            "                    .update_replica_phase(&old.id, ReplicaPhase::Quiesced);\n"
+            "            }\n"
+            "        }"
+        ),
+        replacement=(
+            "        // MUTATED (SM17): stop/remove replaced old VMs BEFORE persisting active_revision to SQLite WAL.\n"
+            "        let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)\n"
+            "            .clamp(Duration::from_secs(10), Duration::from_secs(30));\n"
+            "        if stop_old {\n"
+            "            for old in &old_replicas_to_stop {\n"
+            "                let force = !old.is_drained();\n"
+            "                if let Err(err) = stop_and_remove_machine_settled(\n"
+            "                    self.backend.as_ref(),\n"
+            "                    &old.id,\n"
+            "                    force,\n"
+            "                    Some(drain_policy.drain_timeout_ms),\n"
+            "                    stop_timeout,\n"
+            "                )\n"
+            "                .await\n"
+            "                {\n"
+            "                    tracing::warn!(machine_id = %old.id, %err, \"failed to stop/remove replaced cutover replica\");\n"
+            "                }\n"
+            "                if let Some(Some(boot_disk)) = old_boot_disks.get(&old.id) {\n"
+            "                    let _ = self.backend.remove_disk(boot_disk).await;\n"
+            "                }\n"
+            "                let _ = self.store.delete_replica(&old.id);\n"
+            "            }\n"
+            "            let mut services = self.lock_services();\n"
+            "            if let Some(rt) = services.get_mut(service_name) {\n"
+            "                for old in &old_replicas_to_stop {\n"
+            "                    rt.replicas.remove(&old.id);\n"
+            "                    rt.replica_roles.remove(&old.id);\n"
+            "                    rt.replica_origin_points.remove(&old.id);\n"
+            "                    rt.replica_boot_disks.remove(&old.id);\n"
+            "                }\n"
+            "            }\n"
+            "        } else {\n"
+            "            for old in &old_replicas_to_stop {\n"
+            "                let _ = self\n"
+            "                    .store\n"
+            "                    .update_replica_phase(&old.id, ReplicaPhase::Quiesced);\n"
+            "            }\n"
+            "        }\n"
+            "        self.store.upsert_service(&stored_svc)?;"
+        ),
+        test_cmd=[
+            "cargo",
+            "test",
+            "-p",
+            "sluice-ctrl",
+            "--test",
+            "ctrl_invariants",
+            "cutover_commits_wal_before_stopping_old_vm_and_hibernate_timeout_restores_healthy",
+            "--",
+            "--exact",
+        ],
+    ),
+    SourceMutant(
+        code="SM18",
+        name="ctrl_hibernate_skips_mechanical_drain_fence",
+        crate="sluice-ctrl",
+        file="crates/sluice-ctrl/src/orchestrator.rs",
+        invariant="INV-1",
+        description="Orchestrator::hibernate_service() bypasses rep.drain(drain_policy) mechanical fence before Machine.Hibernate",
+        target="match rep.drain(drain_policy).await {",
+        replacement="match { let _ = drain_policy; DrainOutcome::Drained { elapsed: Duration::ZERO } } {",
+        test_cmd=[
+            "cargo",
+            "test",
+            "-p",
+            "sluice-ctrl",
+            "--test",
+            "ctrl_invariants",
+            "hibernate_enforces_mechanical_drain_fence_before_machine_hibernate",
+            "--",
+            "--exact",
+        ],
+    ),
 ]
 
 
@@ -440,15 +567,20 @@ def repo_root() -> Path:
 
 def check_target_files_clean(root: Path, mutants: Sequence[SourceMutant]) -> List[str]:
     unique_files = sorted({m.file for m in mutants})
-    proc = subprocess.run(
-        ["git", "status", "--porcelain", "--", *unique_files],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--", *unique_files],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return [f"git_status_failed:{exc}"]
     if proc.returncode != 0:
-        return []
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        suffix = f":{detail[0]}" if detail else ""
+        return [f"git_status_failed:rc={proc.returncode}{suffix}"]
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -600,8 +732,12 @@ def run_live_mutant(
                     killed = False
                     kill_reason = "survived"
             except subprocess.TimeoutExpired:
-                killed = True
-                kill_reason = "killed_by_test_timeout"
+                if mutant.allow_timeout_kill:
+                    killed = True
+                    kill_reason = "killed_by_test_timeout"
+                else:
+                    killed = False
+                    kill_reason = "test_timeout_unverified"
     except subprocess.TimeoutExpired:
         compiled = False
         killed = False

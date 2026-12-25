@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sluice_model::bfs::{BfsVerifier, Counterexample, LivenessScope, TraceStep, replay_counterexample};
 use sluice_model::model::{
@@ -11,7 +11,8 @@ use sluice_model::model::{
 use sluice_model::mutants::{ALL_MUTANTS, run_mutation_suite};
 use sluice_model::refinement::{
     run_production_refinement, verify_production_cow_abi_contract,
-    verify_production_egress_contract, verify_virtax_raft_oracle_parity,
+    verify_production_egress_contract, verify_production_wal_cutover_durability,
+    verify_virtax_raft_oracle_parity,
 };
 use sluice_model::{
     MODEL_CHECK_SCHEMA_VERSION, ModelCheckReceipt, REQUIRED_MUTANTS, VerdictStatus, build_verdicts,
@@ -20,8 +21,8 @@ use sluice_model::{
 
 #[test]
 fn compact_state_encoding_round_trips_all_fields() {
-    assert_eq!(COMPACT_STATE_USED_BITS, 45);
-    assert_eq!(COMPACT_STATE_SPARE_BITS, 19);
+    assert_eq!(COMPACT_STATE_USED_BITS, 44);
+    assert_eq!(COMPACT_STATE_SPARE_BITS, 20);
 
     let s = CompactState::initial()
         .with_phase(0, ReplicaPhase::Draining)
@@ -48,8 +49,7 @@ fn compact_state_encoding_round_trips_all_fields() {
         .with_vx_phase(1, VirtaxPhase::Hibernated)
         .with_vx_wanted(1, VirtaxPhase::Running)
         .with_sluiced_alive(false)
-        .with_point_state(PointState::UnpinnedGc)
-        .with_disk_bank_ready(true);
+        .with_point_state(PointState::UnpinnedGc);
 
     let d = s.decode();
     assert_eq!(d.replica_phase, [ReplicaPhase::Draining, ReplicaPhase::Faulted]);
@@ -69,15 +69,15 @@ fn compact_state_encoding_round_trips_all_fields() {
     assert_eq!(d.virtax_wanted, [VirtaxPhase::Stopped, VirtaxPhase::Running]);
     assert!(!d.sluiced_alive);
     assert_eq!(d.point_state, PointState::UnpinnedGc);
-    assert!(d.disk_bank_ready);
 
     // Zero stray bits above COMPACT_STATE_USED_BITS.
     assert_eq!(s.raw() >> COMPACT_STATE_USED_BITS, 0);
 }
 
 /// Automated anti-padding proof: verifies that EVERY SINGLE bitfield in `CompactState`
-/// (100% of bits `0..45`) is genuinely read by a guard or invariant in a way that alters
-/// behavior OUTSIDE merely toggling that bitfield itself.
+/// (100% of bits `0..44`) is genuinely read by a guard, invariant, or settled-goal predicate
+/// in a way that alters external behavior — strictly WITHOUT decorative action-label strings
+/// and requiring reachable-pair non-inertness whenever reachable pairs share all other bits.
 #[test]
 fn every_compact_state_bitfield_is_semantically_read_by_guard_or_invariant() {
     let cfg = ModelConfig::canonical();
@@ -93,57 +93,43 @@ fn every_compact_state_bitfield_is_semantically_read_by_guard_or_invariant() {
     }
     assert_eq!(covered_mask, (1u64 << COMPACT_STATE_USED_BITS) - 1);
 
-    // Extract a non-self-toggle behavioral signature of a state with respect to field `field_mask`:
-    // - actions emitted (including action payloads like `disk_bank_hit`) whose transition changes
-    //   at least one bit OUTSIDE `field_mask` (so a write-only self-setter like `SendH2Goaway`
-    //   cannot fool this check!)
-    // - state invariant verdict
-    // - transition invariant verdicts
+    // Pure semantic behavior signature with ZERO decorative label strings:
+    // - (action variant discriminant name, target replica, external state bits after transition)
+    //   only for transitions modifying bits OUTSIDE `field_mask`
+    // - transition invariant violation codes
+    // - state invariant violation code
     // - settled-goal status
     let behavior_signature = |st: CompactState, field_mask: u64| {
         let mut scratch = Vec::with_capacity(64);
         next_transitions(st, cfg, None, &mut scratch);
 
-        let mut external_actions: BTreeSet<String> = BTreeSet::new();
-        let mut transition_invs: BTreeSet<String> = BTreeSet::new();
+        let mut external_transitions: BTreeSet<(&'static str, Option<u8>, u64)> = BTreeSet::new();
+        let mut transition_invs: BTreeSet<(&'static str, Option<u8>, &'static str)> =
+            BTreeSet::new();
         for &(act, next) in &scratch {
-            let changed_outside_field = ((st.raw() ^ next.raw()) & !field_mask) != 0;
-            if changed_outside_field {
-                external_actions.insert(act.label());
+            let ext_cur = st.raw() & !field_mask;
+            let ext_next = next.raw() & !field_mask;
+            if ext_cur != ext_next {
+                external_transitions.insert((act.kind_name(), act.target_replica(), ext_next));
             }
             if let Some(inv) = check_transition_invariants(st, act, next, cfg) {
-                transition_invs.insert(format!("{}:{}", act.label(), inv.code()));
+                transition_invs.insert((act.kind_name(), act.target_replica(), inv.code()));
             }
         }
-        let state_inv = check_state_invariants(st, cfg).map(|i| i.code().to_owned());
-        (external_actions, transition_invs, state_inv)
+        let state_inv = check_state_invariants(st, cfg).map(InvariantId::code);
+        let is_goal = st.is_settled_goal();
+        (external_transitions, transition_invs, state_inv, is_goal)
     };
 
     for field in &ALL_STATE_FIELDS {
         let mask = field.mask();
-        let max_val = (1u64 << field.width) - 1;
         let mut observed_distinct_values = BTreeSet::new();
-        let mut proven_read = false;
+        let mut by_context: HashMap<u64, Vec<CompactState>> = HashMap::new();
 
         for &st in &reachable {
             let cur_val = (st.raw() & mask) >> field.shift;
             observed_distinct_values.insert(cur_val);
-
-            if proven_read {
-                continue;
-            }
-            let sig_orig = behavior_signature(st, mask);
-            for alt_val in 0..=max_val {
-                if alt_val == cur_val {
-                    continue;
-                }
-                let perturbed = CompactState((st.raw() & !mask) | (alt_val << field.shift));
-                let sig_alt = behavior_signature(perturbed, mask);
-                if sig_orig != sig_alt {
-                    proven_read = true;
-                    break;
-                }
-            }
+            by_context.entry(st.raw() & !mask).or_default().push(st);
         }
 
         assert!(
@@ -153,11 +139,62 @@ fn every_compact_state_bitfield_is_semantically_read_by_guard_or_invariant() {
             reachable.len(),
             observed_distinct_values
         );
-        assert!(
-            proven_read,
-            "bitfield `{}` is NEVER read by any guard or invariant affecting external behavior (write-only padding detected!)",
-            field.name
-        );
+
+        // Close the unreachable-state perturbation loophole: whenever reachable states exist
+        // sharing identical external bits and differing ONLY in `field`, at least one REACHABLE
+        // pair MUST exhibit differing semantic behavior (bisimulation non-inertness).
+        let mut reachable_pair_contexts = 0usize;
+        let mut proven_on_reachable_pair = false;
+        for group in by_context.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            reachable_pair_contexts += 1;
+            let sig0 = behavior_signature(group[0], mask);
+            for &other in &group[1..] {
+                if behavior_signature(other, mask) != sig0 {
+                    proven_on_reachable_pair = true;
+                    break;
+                }
+            }
+            if proven_on_reachable_pair {
+                break;
+            }
+        }
+
+        if reachable_pair_contexts > 0 {
+            assert!(
+                proven_on_reachable_pair,
+                "bitfield `{}` is bisimulation-inert across reachable state pairs (padding detected!)",
+                field.name
+            );
+        } else {
+            // For fields coupled tightly to other bits (e.g. `sluiced_alive` where SIGKILL zeros
+            // active counters), verify perturbation across observed reachable domain values.
+            let mut proven_read = false;
+            for &st in &reachable {
+                let cur_val = (st.raw() & mask) >> field.shift;
+                let sig_orig = behavior_signature(st, mask);
+                for &alt_val in &observed_distinct_values {
+                    if alt_val == cur_val {
+                        continue;
+                    }
+                    let perturbed = CompactState((st.raw() & !mask) | (alt_val << field.shift));
+                    if behavior_signature(perturbed, mask) != sig_orig {
+                        proven_read = true;
+                        break;
+                    }
+                }
+                if proven_read {
+                    break;
+                }
+            }
+            assert!(
+                proven_read,
+                "bitfield `{}` is NEVER read by any guard, invariant, or goal predicate",
+                field.name
+            );
+        }
     }
 }
 
@@ -345,11 +382,13 @@ fn liveness_counterexample_replay_rejects_recoverable_state() {
 fn production_coupling_and_bfs_trace_refinement_pass() {
     verify_production_egress_contract().expect("CTR-1 production egress check");
     verify_production_cow_abi_contract().expect("CTR-2 production CoW ABI check");
+    verify_production_wal_cutover_durability().expect("CTR-3 production WAL & hibernate check");
     verify_virtax_raft_oracle_parity().expect("Virtax v0.1.20 Raft oracle parity");
 
     let report = run_production_refinement(ModelConfig::canonical());
     assert!(report.ctr1_egress_none_is_everything_false);
     assert!(report.ctr2_cow_snapshot_scales_by_4096);
+    assert!(report.ctr3_production_wal_cutover_and_hibernate_timeout);
     assert!(report.virtax_raft_oracle_parity);
     assert!(
         report.replayed_traces.len() >= 10,
@@ -361,6 +400,55 @@ fn production_coupling_and_bfs_trace_refinement_pass() {
             tr.passed,
             "production trace replay `{}` failed: {:?}",
             tr.name, tr.error
+        );
+    }
+
+    // Prove zero dead replay arms: every modeled subsystem action must actually execute!
+    let exercised: HashSet<&str> = report
+        .exercised_replay_actions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for required in [
+        "LoadSnapshot",
+        "BeginTryAcquire",
+        "CommitAcquireStream",
+        "RollbackAcquireStream",
+        "ReleaseStream",
+        "StartWsUpgrade",
+        "FinishWsUpgrade",
+        "CloseWs",
+        "HoldGateArrive",
+        "HoldGateClientCancel",
+        "DispatchWakeRpc",
+        "DispatchFromPointWake",
+        "WakeRpcFailed",
+        "HoldGateRelease",
+        "CreateMachineOci",
+        "VirtaxSettle",
+        "BeaconPromoteHealthy",
+        "CommitWalTarget",
+        "StartCanarySplit",
+        "AutoRollbackCanary",
+        "AtomicCutover",
+        "DrainTimeout",
+        "AbortHibernateAfterDrainTimeout",
+        "FinishDrain",
+        "StopMachine",
+        "RemoveMachine",
+        "BeginHibernateService",
+        "HibernateMachine",
+        "CapturePointStart",
+        "PointReadyAndPin",
+        "PointDrillPromoteGolden",
+        "PointUnpin",
+        "PointRemove",
+        "SigkillSluiced",
+        "RestartSluiced",
+    ] {
+        assert!(
+            exercised.contains(required),
+            "production replay suite failed to exercise modeled action `{required}` (dead replay arm!)"
         );
     }
     assert!(report.all_passed);

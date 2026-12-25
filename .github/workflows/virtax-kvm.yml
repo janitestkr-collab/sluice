@@ -51,16 +51,20 @@ jobs:
           cargo build --release \
             -p sluice-bench --bin sluice-bench \
             -p sluice-ctrl --bin sluiced \
-            -p sluice-cli --bin sluice
+            -p sluice-cli --bin sluice \
+            -p sluice-model --bin sluice-model
           tmp_selftest="$(mktemp -d)"
           ./target/release/sluice-bench --mode local-selftest --cutovers 10 --out "${tmp_selftest}"
           (cd "${tmp_selftest}" && sha256sum -c SHA256SUMS)
           rm -rf "${tmp_selftest}"
 
-      - name: Validate runner script syntax
+      - name: Validate runner scripts, source mutants, and formal verifier
         run: |
           chmod +x infra/*.sh
           bash -n infra/*.sh
+          python3 -m py_compile infra/run-source-mutants.py
+          python3 infra/run-source-mutants.py --dry-run
+          ./target/release/sluice-model --no-write
 
       - name: Bootstrap Virtax v0.1.20, build musl OCI images, and run P1-P5 KVM proofs
         env:
