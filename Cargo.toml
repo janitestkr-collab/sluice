@@ -9,6 +9,7 @@ members = [
     "crates/sluice-demo-app",
     "crates/sluice-ctrl",
     "crates/sluice-cli",
+    "crates/sluice-bench",
 ]
 
 [workspace.package]
@@ -22,6 +23,8 @@ sluice-proto = { path = "crates/sluice-proto" }
 sluice-proxy = { path = "crates/sluice-proxy" }
 sluice-sys = { path = "crates/sluice-sys" }
 sluice-ctrl = { path = "crates/sluice-ctrl" }
+sluice-hostd = { path = "crates/sluice-hostd" }
+sluice-demo-app = { path = "crates/sluice-demo-app" }
 
 arc-swap = "1.7"
 axum = "0.8"

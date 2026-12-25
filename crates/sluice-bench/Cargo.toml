@@ -1,0 +1,33 @@
+[package]
+name = "sluice-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "5-proof real-KVM and local self-test benchmark harness for Sluice on stock Virtax v0.1.20"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sluice-demo-app.workspace = true
+sluice-hostd.workspace = true
+sluice-proto.workspace = true
+sluice-proxy.workspace = true
+sluice-sys.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
