@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sluice-proto",
+    "crates/sluice-proxy",
     "crates/sluice-sys",
 ]
 
@@ -13,21 +14,34 @@ repository = "https://github.com/janitestkr-collab/sluice"
 
 [workspace.dependencies]
 sluice-proto = { path = "crates/sluice-proto" }
+sluice-proxy = { path = "crates/sluice-proxy" }
 sluice-sys = { path = "crates/sluice-sys" }
 
+arc-swap = "1.7"
 base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+h2 = "0.4"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "server-graceful", "tokio"] }
 libc = "0.2"
+pin-project-lite = "0.2"
 prost = "0.14"
 prost-types = "0.14"
 protox = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 toml = "1"
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "tls-ring", "tls-native-roots"] }
