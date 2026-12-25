@@ -468,6 +468,11 @@ export function App() {
       </header>
 
       <main id="workbench-main" className="main-workspace" tabIndex={-1}>
+        <div className="mobile-provenance-bar" role="status" aria-live="polite">
+          <StatusMark tone={provenanceTone} />
+          <span>{provenanceLabel}</span>
+        </div>
+
         <div
           role="tabpanel"
           className="tab-stage"

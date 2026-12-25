@@ -275,10 +275,10 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
     await user.click(screen.getByRole('button', { name: 'Show all' }));
     expect(screen.getByText('VX_ROUTE')).toBeInTheDocument();
 
-    // Set Tab 1 local states (consoleFilter='drain', flowPaused=true)
+    // Set Tab 1 local filter state (consoleFilter='drain') and verify honest offline Fixture static status
     await user.click(screen.getByRole('button', { name: 'Drain' }));
-    await user.click(screen.getByRole('button', { name: 'Pause flow' }));
-    expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
+    expect(screen.getByText('Fixture static')).toBeInTheDocument();
 
     // Switch to Tab 2: studio CoW asset + HTML legend + expand accordion
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
@@ -310,10 +310,10 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
     expect(quickFields).toHaveAttribute('data-disabled', 'true');
     expect(screen.getByRole('button', { name: /Protocol/i })).toBeDisabled();
 
-    // Round-trip back to Tab 1 -> consoleFilter='drain' and flowPaused=true are preserved!
+    // Round-trip back to Tab 1 -> consoleFilter='drain' is preserved
     await user.click(screen.getByRole('tab', { name: 'Live Cutover' }));
-    expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Drain' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Fixture static')).toBeInTheDocument();
 
     // Round-trip back to Tab 2 -> expanded accordion item preserved!
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
@@ -326,5 +326,113 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
         (screen.getByLabelText(/sluiced API endpoint/i) as HTMLInputElement).value,
       ).toBe('http://10.64.0.10:9480');
     });
+  });
+
+  it('renders mobile provenance bar across all 3 tabs, exposes accessible .topology-mobile group, makes .reproduce-pre keyboard scrollable, and preserves console row identity after scroll', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    // Mobile provenance bar present above hero on Tab 1
+    const mobileBar = container.querySelector('.mobile-provenance-bar');
+    expect(mobileBar).not.toBeNull();
+    expect(mobileBar).toHaveAttribute('role', 'status');
+    expect(mobileBar).toHaveTextContent('Pre-KVM fixture');
+    expect(mobileBar?.querySelector('.status-mark-svg')).not.toBeNull();
+
+    // .topology-mobile lacks aria-hidden and mirrors desktop SVG accessible label
+    const desktopSvg = container.querySelector('.topology-diagram');
+    const mobileTopology = container.querySelector('.topology-mobile');
+    expect(desktopSvg).not.toBeNull();
+    expect(mobileTopology).not.toBeNull();
+    expect(mobileTopology).not.toHaveAttribute('aria-hidden');
+    expect(mobileTopology).toHaveAttribute('role', 'group');
+    expect(mobileTopology?.getAttribute('aria-label')).toBe(desktopSvg?.getAttribute('aria-label'));
+
+    // Filter swap + subsequent scroll keeps existing <li> DOM nodes mounted (unconditional key)
+    await user.click(screen.getByRole('button', { name: 'Drain' }));
+    const consoleLog = screen.getByRole('log', { name: /Sluice data-plane receipt events/i });
+    const firstRowBeforeScroll = consoleLog.querySelector('li.console-entry');
+    expect(firstRowBeforeScroll).not.toBeNull();
+    fireEvent.scroll(consoleLog);
+    const firstRowAfterScroll = consoleLog.querySelector('li.console-entry');
+    expect(firstRowAfterScroll).toBe(firstRowBeforeScroll);
+
+    // Tab 2: mobile provenance stays rendered + .reproduce-pre is keyboard-focusable region
+    await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
+    const reproducePre = screen.getByRole('region', { name: 'Reproducible CLI commands' });
+    expect(reproducePre.tagName).toBe('PRE');
+    expect(reproducePre).toHaveAttribute('tabindex', '0');
+
+    // Tab 3: mobile provenance stays rendered
+    await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
+  });
+
+  it('renders interactive Pause/Resume flow toggle only when connected to live sluiced SSE and preserves pause state across tabs', async () => {
+    const user = userEvent.setup();
+    const closeSpy = vi.fn();
+
+    class MockEventSource {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public readonly url: string) {}
+      close = closeSpy;
+    }
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ virtax_version: '0.1.20', services: ['payments-grpc'] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const originalEventSource = globalThis.EventSource;
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const { container } = render(<App />);
+
+      // Disconnected: no Pause button
+      expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
+      expect(screen.getByText('Fixture static')).toBeInTheDocument();
+
+      // Connect live cluster in Tab 3
+      await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
+      await user.click(screen.getByRole('button', { name: 'Connect REST + SSE' }));
+
+      await waitFor(() => {
+        expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent(
+          'Live sluiced stream',
+        );
+      });
+
+      // Return to Tab 1: liveStreamActive is true -> interactive Pause flow renders and toggles
+      await user.click(screen.getByRole('tab', { name: 'Live Cutover' }));
+      expect(screen.queryByText('Fixture static')).not.toBeInTheDocument();
+      const pauseBtn = screen.getByRole('button', { name: 'Pause flow' });
+      await user.click(pauseBtn);
+      expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
+
+      // Tab round-trip preserves flowPaused=true while stream stays live
+      await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
+      await user.click(screen.getByRole('tab', { name: 'Live Cutover' }));
+      expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
+
+      // Pausing the SSE stream switches topology bar to calm Stream paused status
+      await user.click(screen.getByRole('button', { name: 'Pause' }));
+      expect(screen.queryByRole('button', { name: 'Resume flow' })).not.toBeInTheDocument();
+      expect(screen.getByText('Stream paused')).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+      Object.defineProperty(globalThis, 'EventSource', {
+        value: originalEventSource,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

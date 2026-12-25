@@ -14,7 +14,10 @@ describe('Sluice Operator Workbench', () => {
       screen.getByRole('heading', { level: 1, name: /Zero-drop ingress for Virtax\./i }),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Cutover v1 → v2/i })).toBeInTheDocument();
-    expect(screen.getByText('Pre-KVM fixture')).toBeInTheDocument();
+    expect(container.querySelector('.topbar .provenance-status')).toHaveTextContent(
+      'Pre-KVM fixture',
+    );
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
 
     // Zero internal jargon leaks in rendered DOM
     const bodyText = container.textContent ?? '';
@@ -141,14 +144,20 @@ describe('Sluice Operator Workbench', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    expect(
-      screen.getByRole('img', { name: /Live Virtax packet-flow and replica drain topology diagram/i }),
-    ).toBeInTheDocument();
+    const desktopTopology = screen.getByRole('img', {
+      name: /Live Virtax packet-flow and replica drain topology diagram/i,
+    });
+    expect(desktopTopology).toBeInTheDocument();
+    const mobileTopology = screen.getByRole('group', {
+      name: desktopTopology.getAttribute('aria-label')!,
+    });
+    expect(mobileTopology).toBeInTheDocument();
+    expect(mobileTopology).not.toHaveAttribute('aria-hidden');
     expect(screen.getByText('Hitless steady (0 drops)')).toBeInTheDocument();
 
-    const pauseBtn = screen.getByRole('button', { name: 'Pause flow' });
-    await user.click(pauseBtn);
-    expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
+    // Disconnected pre-KVM fixture mode shows calm static label instead of a no-op Pause button
+    expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
+    expect(screen.getByText('Fixture static')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Kernel' }));
     expect(screen.getByText('COW_IOCTL')).toBeInTheDocument();
