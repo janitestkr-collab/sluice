@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Standalone 1-command, zero-Sluice reproducer on stock boxd-sh/virtax v0.1.20 KVM
-# proving the upstream guest-init bug at `guest/init/src/services.rs:180-192` & `:488`:
+# proving the upstream guest-init bug at `guest/init/src/services.rs:177-188` & `:493`:
 # `Services::keep_from` never updates `Keeper.machine` or re-runs `Guest.Configure`
 # across `FromPoint` forks, leaving the parent VM's machine ID inside every forked
 # guest service (even after mutating service config via `Inside.Services`).
@@ -1471,7 +1471,7 @@ main() {
       repro_host_service: $host_service,
       upstream_repo: "boxd-sh/virtax",
       upstream_version: $virtax_version,
-      upstream_location: "guest/init/src/services.rs:180-192 (and Keeper::watch :488)",
+      upstream_location: "guest/init/src/services.rs:177-188 (and Keeper::watch :493)",
       bug_reproduced: $bug_reproduced,
       generated_at_rfc3339: $generated_at,
       environment: {

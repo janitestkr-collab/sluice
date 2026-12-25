@@ -4,7 +4,7 @@
 >
 > - **Repository:** `boxd-sh/virtax`
 > - **Affected Release & Rules Range:** Released `v0.1.20` (`applies: { from: 5, to: 9 }`, up to `NINTH = 9`); still present on upstream `main` (`b48799b`, where `cluster/src/rules.rs:111` advances to `TENTH = 10`, `from: 5, to: 10`)
-> - **Component:** `guest/init` (`virtax-init`) — `guest/init/src/services.rs:180-192` & `:488` (plus call sites `:148, :233, :365, :483`), called from `guest/init/src/machine.rs:1140-1147`
+> - **Component:** `guest/init` (`virtax-init`) — `guest/init/src/services.rs:177-188` & `:493` (plus call sites `:152, :193, :235, :297, :365, :487`), called from `guest/init/src/machine.rs:1140-1147`
 > - **Severity:** High — breaks guest-service identity and `virtax.cluster.Hosted/WhoIs` mutual authentication on every `Machine.Create(FromPoint)` fork
 > - **Standalone Reproducer:** `infra/repro-upstream-fork-keeper.sh` (self-contained, zero-dependency Go guest & host services on stock `v0.1.20` KVM)
 > - **Pre-Filing Note (`CONTRIBUTING.md`):** Because stale guest-service `machine` IDs can cause cross-clone lease/identity collisions against `Hosted/WhoIs`, confirm with Boxd whether private disclosure via `contact@boxd.sh` (`[SECURITY VIRTAX]`) is preferred prior to opening a public GitHub issue, and attach the live captured KVM output from `./infra/repro-upstream-fork-keeper.sh` (`results/upstream-bug-repro.json`) when submitting.
@@ -15,8 +15,8 @@
 
 When a new microVM (`M_fork`) is created from a captured Point (`Machine.Create` with `start.from = FromPoint`), `virtax-init` updates `/sys/kernel/virtax/restored` (e.g. `1 point`) and receives the new forked machine ID in `BeginRequest.machine`, **but any already-running guest service (`[[cluster.guest_services]]`) continues holding the parent VM's `machine` ID (`M_parent`) permanently**:
 
-1. If the guest service's `config` string is unchanged between parent and fork, `Services::keep_from` (`guest/init/src/services.rs:180-192`) sees `*current != order` as `false` and never calls `virtax.init.Guest/Configure` on the forked VM.
-2. Even if an operator mutates the service's `config` on the forked VM via `virtax.control.inside.Inside/Services`, `Keeper::watch` (`guest/init/src/services.rs:488`) passes the immutable `self.machine` string captured when the parent VM first booted (`services.rs:196`) — so `Guest.Configure` **still delivers `M_parent` instead of `M_fork`**.
+1. If the guest service's `config` string is unchanged between parent and fork, `Services::keep_from` (`guest/init/src/services.rs:177-188`) sees `*current != order` as `false` and never calls `virtax.init.Guest/Configure` on the forked VM.
+2. Even if an operator mutates the service's `config` on the forked VM via `virtax.control.inside.Inside/Services`, `Keeper::watch` (`guest/init/src/services.rs:493`) passes the immutable `self.machine` string captured when the parent VM first booted (`services.rs:193`) — so `Guest.Configure` **still delivers `M_parent` instead of `M_fork`**.
 
 As a result, when `Hook(HOOK_AFTER_START_FROM_POINT)` fires, any guest service that sends its `ConfigureRequest.machine` ID to a host service (`[[cluster.host_services]]`) fails caller verification against `virtax.cluster.Hosted/WhoIs(peer_ipv4)` (which returns authoritative `Placed.id == M_fork`).
 
@@ -35,7 +35,7 @@ state.begun = Some(request.clone());
 self.services.keep(&request.services, &request.machine);
 ```
 
-Inside `Services::keep_from` (`guest/init/src/services.rs:180-192`), guest services that were already running when the parent VM's Point was captured remain alive in `kept` inside the restored memory image:
+Inside `Services::keep_from` (`guest/init/src/services.rs:177-188`), guest services that were already running when the parent VM's Point was captured remain alive in `kept` inside the restored memory image:
 
 ```rust
 for service in wanted {
@@ -50,14 +50,14 @@ for service in wanted {
         });
         continue;
     }
-    // Keeper { machine: machine.to_owned(), ... } is only constructed on initial spawn (line 196).
+    // Keeper { machine: machine.to_owned(), ... } is only constructed on initial spawn (line 193).
 }
 ```
 
 Three compounding defects occur here:
 
 1. **`Order::Run` omits `machine`:** Because `Order::Run` compares only `config`, identical configs across `M_parent` and `M_fork` make `*current != order` evaluate to `false`. `Keeper::watch` never wakes and `virtax.init.Guest/Configure` is skipped entirely.
-2. **`Keeper.machine` is never updated (`services.rs:488`):** Inside `Keeper::watch` (`guest/init/src/services.rs:468-515`), `Running.configured` (`services.rs:365`) caches only `Option<String>` (the config text), `configured.as_ref() != Some(&config)` (`services.rs:483`) ignores machine identity, and `configure(&self.places, &self.name, &self.machine, &config, why)` (`services.rs:488`) always reads the `self.machine` string frozen at initial spawn on `M_parent`. Mutating `config` via `Inside.Services` wakes `Keeper::watch`, increments the guest service's `Configure` counter with `WHY_CONFIG_CHANGED`, and **still** passes `M_parent` as `ConfigureRequest.machine`.
+2. **`Keeper.machine` is never updated (`services.rs:493`):** Inside `Keeper::watch` (`guest/init/src/services.rs:467-511`), `Running.configured` (`services.rs:365`) caches only `Option<String>` (the config text), `configured.as_ref() != Some(&config)` (`services.rs:487`) ignores machine identity, and `configure(&self.places, &self.name, &self.machine, &config, why)` (`services.rs:493`) always reads the `self.machine` string frozen at initial spawn on `M_parent`. Mutating `config` via `Inside.Services` wakes `Keeper::watch`, increments the guest service's `Configure` counter with `WHY_CONFIG_CHANGED`, and **still** passes `M_parent` as `ConfigureRequest.machine`.
 3. **Async ordering gap between `Begin` and `Told(HOOK_AFTER_START_FROM_POINT)`:** `Services::keep` (`services.rs:131`) is a synchronous `fn` that posts to a `watch::Sender` and returns immediately. Right after `Init/Begin` returns, `virtax-worker` (`worker/bin/src/work.rs:8739-8743`) sends `Init/Told(HOOK_AFTER_START_FROM_POINT)` concurrently with `Keeper::watch`'s background `Guest/Configure` RPC. Even after adding `machine` to `Order::Run`, `HOOK_AFTER_START_FROM_POINT` will race `Guest/Configure(M_fork)` unless `Begin` or `Services::told` awaits an explicit configure completion ack from each target `Keeper`.
 
 ---
@@ -129,7 +129,7 @@ Running `./infra/repro-upstream-fork-keeper.sh` on a Linux KVM host emits live m
 
 ### 1. Carry `(config, machine)` Across `Order::Run` + `Running.configured`, Update All Call Sites, and Gate `HOOK_AFTER_START_FROM_POINT` on Configure Ack (`guest/init/src/services.rs`)
 
-Track both `config` and `machine` in a small `Configured` struct, update every `Order::Run` / `Running.configured` site (`services.rs:148, :180-196, :233, :365, :483-488`), and publish an ack channel from `Keeper::watch` so `Services::told(HOOK_AFTER_START_FROM_POINT)` (or an `async fn Services::keep`) waits for `Guest.Configure(M_fork)` to complete before dispatching the post-restore hook:
+Track both `config` and `machine` in a small `Configured` struct, update every `Order::Run` / `Running.configured` site (`services.rs:152, :177-193, :235, :365, :487-493`), and publish an ack channel from `Keeper::watch` so `Services::told(HOOK_AFTER_START_FROM_POINT)` (or an `async fn Services::keep`) waits for `Guest.Configure(M_fork)` to complete before dispatching the post-restore hook:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,10 +153,10 @@ struct Running {
 
 Required call-site updates across `guest/init/src/services.rs`:
 
-1. **`Services::resume` (`services.rs:148`):** Initialize `Running.configured` with `Some(Configured { config: service.config.clone(), machine: machine.to_owned() })` (or `None` if `handoff::Service` carried an earlier machine ID).
-2. **`Services::keep_from` (`services.rs:180-210`):** Construct `let order = Order::Run(Configured { config: config_text(service), machine: machine.to_owned() });` and keep a `configured: watch::Receiver<Option<Configured>>` ack handle on `Kept` alongside `orders` and `pid`.
-3. **`Services::hand_off` (`services.rs:233`):** Destructure `let Order::Run(Configured { config, .. }) = service.orders.borrow().clone() else { return None; };` so `handoff::Service` continues compiling cleanly.
-4. **`Keeper::watch` (`services.rs:468-505`):** Compare both `config` and `machine` against `configured`, update `self.machine`, invoke `configure(...)`, and publish the completed `Configured` value on `self.configured_tx`:
+1. **`Services::resume` (`services.rs:152`):** Initialize `Running.configured` with `Some(Configured { config: service.config.clone(), machine: machine.to_owned() })` (or `None` if `handoff::Service` carried an earlier machine ID).
+2. **`Services::keep_from` (`services.rs:177-207`):** Construct `let order = Order::Run(Configured { config: config_text(service), machine: machine.to_owned() });` and keep a `configured: watch::Receiver<Option<Configured>>` ack handle on `Kept` alongside `orders` and `pid`.
+3. **`Services::hand_off` (`services.rs:235`):** Destructure `let Order::Run(Configured { config, .. }) = service.orders.borrow().clone() else { return None; };` so `handoff::Service` continues compiling cleanly.
+4. **`Keeper::watch` (`services.rs:467-511`):** Compare both `config` and `machine` against `configured`, update `self.machine`, invoke `configure(...)`, and publish the completed `Configured` value on `self.configured_tx`:
 
 ```rust
 let desired = match order {
@@ -194,7 +194,7 @@ if configured.as_ref() != Some(&desired) {
 }
 ```
 
-5. **Async ordering barrier before `HOOK_AFTER_START_FROM_POINT` (`services.rs:131` / `services.rs:289` / `worker/bin/src/work.rs:8739-8743`):**
+5. **Async ordering barrier before `HOOK_AFTER_START_FROM_POINT` (`services.rs:131` / `services.rs:297` / `worker/bin/src/work.rs:8739-8743`):**
    Because `Services::keep` returns immediately after `watch::Sender::send_if_modified`, `virtax-worker` dispatches `Init/Told(HOOK_AFTER_START_FROM_POINT)` concurrently with `Keeper::watch`. Before sending `Guest.Hook(moment)` in `Services::told` (or by making `Services::keep` `async fn` and awaiting inside `Init::begin`), wait with a bounded timeout for each target service's `configured_rx` to match the current `Order::Run(desired)`:
 
 ```rust
