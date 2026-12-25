@@ -108,6 +108,10 @@ struct SluicedArgs {
     /// Automatically promote VMs to Healthy on Running phase without waiting for a beacon.
     #[arg(long, default_value_t = false)]
     auto_promote_without_beacon: bool,
+
+    /// Optional OTLP/HTTP JSON collector base URL (e.g. http://127.0.0.1:4318) for v1/traces export.
+    #[arg(long = "otlp-endpoint", env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
+    otlp_endpoint: Option<String>,
 }
 
 #[tokio::main]
@@ -194,6 +198,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|c| !c.trim().is_empty()),
         default_guest_service,
         hostd_url: Some(args.hostd_url.clone()),
+        otlp_endpoint: args
+            .otlp_endpoint
+            .clone()
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty()),
         ..OrchestratorConfig::default()
     };
 

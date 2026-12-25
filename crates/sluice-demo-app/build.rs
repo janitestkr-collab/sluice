@@ -1,7 +1,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=proto");
 
-    let files = protox::compile(["sluice_echo.proto"], ["proto"])?;
+    let files = protox::compile(["sluice_echo.proto", "grpc_health_v1.proto"], ["proto"])?;
 
     tonic_prost_build::configure()
         .generate_default_stubs(true)

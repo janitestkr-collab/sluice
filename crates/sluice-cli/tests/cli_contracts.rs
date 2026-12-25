@@ -543,3 +543,248 @@ async fn cli_https_tls_client_roundtrips_with_custom_ca_cert() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn cli_top_diff_and_logs_operator_diagnostics_work_end_to_end() {
+    // 1. Verify read-only default timeout applies to top, diff, and logs.
+    assert_eq!(
+        effective_timeout_secs(&Cli::parse_from(["sluice", "top"])).unwrap(),
+        DEFAULT_READONLY_TIMEOUT_S
+    );
+    assert_eq!(
+        effective_timeout_secs(&Cli::parse_from(["sluice", "diff", "svc.toml"])).unwrap(),
+        DEFAULT_READONLY_TIMEOUT_S
+    );
+    assert_eq!(
+        effective_timeout_secs(&Cli::parse_from(["sluice", "logs", "payments"])).unwrap(),
+        DEFAULT_READONLY_TIMEOUT_S
+    );
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let mut slots = [0u64; VIRTAX_DROPS_SLOTS];
+    slots[9] = 7;
+    slots[4] = 2;
+    let telemetry = Arc::new(InMemoryTelemetryProvider::new(
+        Some(CowSnapshot {
+            abi_version: 2,
+            captured_at_ms: 1_798_200_000_000,
+            in_memory_bytes: 128 * 1024 * 1024,
+            put_away_bytes: 0,
+            room_bytes: 2 * 1024 * 1024 * 1024,
+            layers: 3,
+            regions_total: 0,
+            regions: vec![],
+        }),
+        Some(DropsSnapshot {
+            captured_at_ms: 1_798_200_000_000,
+            num_possible_cpus: 4,
+            map_ids: vec![5],
+            slots,
+            by_reason: BTreeMap::from([("egress".to_owned(), 7), ("spoofed".to_owned(), 2)]),
+        }),
+    ));
+    let orch = Orchestrator::new(
+        backend,
+        store,
+        telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: true,
+            ..OrchestratorConfig::default()
+        },
+    );
+    let server = start_api_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&orch), None)
+        .await
+        .expect("start sluiced api");
+    let api = format!("http://{}", server.local_addr());
+
+    let base_spec = sample_spec("payments");
+    orch.upsert_service(base_spec.clone()).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "payments",
+            sluice_ctrl::DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mch_id = dep.machines[0].clone();
+
+    // Hold a live in-flight request and WebSocket so `sluice top` displays real non-zero counters.
+    let rep = orch.get_replica_state("payments", &mch_id).unwrap();
+    let _stream_guard = rep.try_acquire_stream().expect("acquire stream");
+    let _ws_guard = rep.try_acquire_ws().expect("acquire ws");
+
+    // 2. `sluice top` (human table & --json & multi-iteration).
+    let top_human = execute_cli(Cli::parse_from(["sluice", "--api", &api, "top"]))
+        .await
+        .expect("sluice top human");
+    assert_eq!(top_human.exit_code, 0);
+    assert!(top_human.stdout.contains("SLUICE TOP"));
+    assert!(top_human.stdout.contains("cow_ram=128.0MiB"));
+    assert!(top_human.stdout.contains("egress:7"));
+    assert!(top_human.stdout.contains("SERVICE"));
+    assert!(top_human.stdout.contains("SLO_ERR"));
+    assert!(top_human.stdout.contains("payments"));
+
+    let top_json = execute_cli(Cli::parse_from(["sluice", "--api", &api, "--json", "top"]))
+        .await
+        .expect("sluice top json");
+    assert_eq!(top_json.exit_code, 0);
+    let parsed_top: Value = serde_json::from_str(&top_json.stdout).unwrap();
+    let row = &parsed_top["services"][0];
+    assert_eq!(row["service"], json!("payments"));
+    assert_eq!(row["active_revision"], json!("v1"));
+    assert_eq!(row["in_flight"], json!(1));
+    assert_eq!(row["active_ws"], json!(1));
+    assert_eq!(row["disk_bank_available"], json!(2));
+
+    let top_iter = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "top",
+        "--iterations",
+        "2",
+        "--interval-ms",
+        "50",
+    ]))
+    .await
+    .expect("sluice top --iterations 2");
+    let parsed_iter: Value = serde_json::from_str(&top_iter.stdout).unwrap();
+    assert_eq!(parsed_iter["snapshots"].as_array().unwrap().len(), 2);
+
+    // 3. `sluice diff <spec.toml>` (unchanged, update, create, --exit-code, strictly dry-run).
+    let tmp = tempfile::tempdir().unwrap();
+    let unchanged_file = tmp.path().join("payments-same.toml");
+    std::fs::write(&unchanged_file, toml::to_string(&base_spec).unwrap()).unwrap();
+    let same_path = unchanged_file.to_string_lossy().into_owned();
+
+    let diff_same = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "diff",
+        &same_path,
+        "--exit-code",
+    ]))
+    .await
+    .expect("diff unchanged");
+    assert_eq!(diff_same.exit_code, 0);
+    assert!(diff_same.stdout.contains("no changes"));
+
+    let mut updated_spec = base_spec.clone();
+    updated_spec.scale.max_replicas = 12;
+    updated_spec.drain.drain_timeout_ms = 25_000;
+    let updated_file = tmp.path().join("payments-update.toml");
+    std::fs::write(&updated_file, toml::to_string(&updated_spec).unwrap()).unwrap();
+    let updated_path = updated_file.to_string_lossy().into_owned();
+
+    let diff_upd_json = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "diff",
+        &updated_path,
+        "--exit-code",
+    ]))
+    .await
+    .expect("diff update json");
+    assert_eq!(diff_upd_json.exit_code, 2);
+    let diff_val: Value = serde_json::from_str(&diff_upd_json.stdout).unwrap();
+    assert_eq!(diff_val["action"], json!("update"));
+    assert_eq!(diff_val["has_changes"], json!(true));
+    let changes = diff_val["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| {
+        c["path"] == "scale.max_replicas" && c["before"] == 6 && c["after"] == 12
+    }));
+    assert!(changes.iter().any(|c| {
+        c["path"] == "drain.drain_timeout_ms" && c["before"] == 15_000 && c["after"] == 25_000
+    }));
+    // Confirm diff is strictly dry-run and did NOT mutate the running cluster spec.
+    assert_eq!(
+        orch.service_status("payments").unwrap().spec.scale.max_replicas,
+        6
+    );
+
+    let new_spec = sample_spec("new-billing");
+    let new_file = tmp.path().join("new-billing.toml");
+    std::fs::write(&new_file, toml::to_string(&new_spec).unwrap()).unwrap();
+    let new_path = new_file.to_string_lossy().into_owned();
+    let diff_create = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "diff",
+        &new_path,
+    ]))
+    .await
+    .expect("diff create");
+    assert_eq!(diff_create.exit_code, 0);
+    let create_val: Value = serde_json::from_str(&diff_create.stdout).unwrap();
+    assert_eq!(create_val["action"], json!("create"));
+    assert_eq!(create_val["has_changes"], json!(true));
+
+    // 4. `sluice logs <service> [--limit N]` returns the N most recent receipt events in order.
+    for idx in 1..=6 {
+        orch.events()
+            .emit(
+                "payments",
+                sluice_proto::ReceiptEventKind::BeaconVerified,
+                Some(format!("mch_log_{idx}")),
+                Some("v1".to_owned()),
+                json!({ "seq_tag": idx }),
+            )
+            .unwrap();
+    }
+
+    let logs_tail = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "logs",
+        "payments",
+        "--limit",
+        "3",
+    ]))
+    .await
+    .expect("sluice logs --limit 3");
+    assert_eq!(logs_tail.exit_code, 0);
+    let logs_val: Value = serde_json::from_str(&logs_tail.stdout).unwrap();
+    assert_eq!(logs_val["count"], json!(3));
+    let evs = logs_val["events"].as_array().unwrap();
+    assert_eq!(evs[0]["detail"]["seq_tag"], json!(4));
+    assert_eq!(evs[1]["detail"]["seq_tag"], json!(5));
+    assert_eq!(evs[2]["detail"]["seq_tag"], json!(6));
+
+    let logs_human = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "logs",
+        "payments",
+        "--limit",
+        "10",
+        "--kind",
+        "cutover_drained",
+    ]))
+    .await
+    .expect("sluice logs human filtered");
+    assert_eq!(logs_human.exit_code, 0);
+    assert!(logs_human.stdout.contains("cutover_drained"));
+    assert!(logs_human.stdout.contains("payments"));
+
+    drop(_stream_guard);
+    drop(_ws_guard);
+    server.shutdown();
+}
