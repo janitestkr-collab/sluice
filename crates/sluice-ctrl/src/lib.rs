@@ -19,8 +19,9 @@ pub mod store;
 pub mod telemetry;
 
 pub use api::{
-    DEFAULT_API_LISTEN_ADDR, HealthResponse, RunningApiServer, build_router,
-    build_router_with_origins, is_loopback_origin, start_api_server,
+    DEFAULT_API_LISTEN_ADDR, HealthResponse, MAX_CUTOVER_BATCH_BODY_BYTES,
+    MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS, MAX_IN_FLIGHT_METRICS_REQUESTS, RunningApiServer,
+    build_router, build_router_with_origins, is_loopback_origin, start_api_server,
     start_api_server_with_origins,
 };
 pub use backend::{
@@ -37,22 +38,22 @@ pub use metrics::{
     DEFAULT_OTLP_FLUSH_INTERVAL, DEFAULT_OTLP_HTTP_TIMEOUT, DEFAULT_OTLP_MAX_BATCH_SIZE,
     DEFAULT_OTLP_QUEUE_CAPACITY, MetricsRegistry, MetricsRenderInput, OtlpAttrValue, OtlpConfig,
     OtlpExporter, OtlpSpan, OtlpSpanStatus, ReplicaMetricsInput, ServiceMetricsInput,
-    SloPoolMetricsInput, build_otlp_traces_payload, now_unix_nanos,
+    SloPoolMetricsInput, build_otlp_traces_payload, now_unix_nanos, redact_url_for_log,
 };
 pub use orchestrator::{
     BurstAutoscaler, BurstForkResult, BurstRequest, BurstResponse, CanaryRequest, CanaryResponse,
     CutoverBatchItem, CutoverBatchItemResult, CutoverBatchRequest, CutoverBatchResponse,
     CutoverRequest, CutoverResponse, DEFAULT_BATCH_CUTOVER_CONCURRENCY, DeployRequest,
     DeployResponse, DrainedReplicaSummary, HibernateResponse, HoldGateStatusView,
-    MAX_BATCH_CUTOVER_CONCURRENCY, Orchestrator, OrchestratorConfig, ReconcileReport,
-    ReplicaStatusView, RollbackRequest, RollbackResponse, ServiceStatusSummary, SloStatusView,
-    VerifyPointRequest,
+    MAX_BATCH_CUTOVER_CONCURRENCY, MAX_BATCH_CUTOVER_ITEMS, Orchestrator, OrchestratorConfig,
+    ReconcileReport, ReplicaStatusView, RollbackRequest, RollbackResponse, ServiceStatusSummary,
+    SloStatusView, VerifyPointRequest,
 };
 pub use points::{
     DEFAULT_POOL_BUDGET_LIMIT, DEFAULT_SETTLE_DELAY, DiskBank, DrillReadinessProbe,
-    ForkCreationResult, L7HealthDrillProbe, LiveL7DrillProbe, MAX_RETAINED_POINTS_CAP,
-    PointManager, PoolBudgetGuard, RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe,
-    execute_l7_health_probe,
+    ForkCreationResult, L7HealthDrillProbe, LiveL7DrillProbe, MAX_PROBE_RESPONSE_BODY_BYTES,
+    MAX_RETAINED_POINTS_CAP, PointManager, PoolBudgetGuard, RestoreDrillReport, RetentionGcReport,
+    RunningPhaseDrillProbe, execute_l7_health_probe,
 };
 pub use store::{StateStore, StoredDiskBankEntry, StoredPoint, StoredReplica, StoredService};
 pub use telemetry::{HostKernelTelemetryProvider, InMemoryTelemetryProvider, TelemetryProvider};

@@ -1479,6 +1479,12 @@ async fn run_logs(
         encode_segment(&args.service),
         args.limit
     );
+    if let Some(ref kind_filter) = args.kind {
+        let want = kind_filter.trim();
+        if !want.is_empty() {
+            let _ = write!(&mut query, "&kind={}", encode_segment(want));
+        }
+    }
     if let Some(after_seq) = args.after {
         let _ = write!(&mut query, "&after={after_seq}");
     } else {

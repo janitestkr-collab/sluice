@@ -170,6 +170,7 @@ pub struct CutoverResponse {
 
 pub const DEFAULT_BATCH_CUTOVER_CONCURRENCY: usize = 4;
 pub const MAX_BATCH_CUTOVER_CONCURRENCY: usize = 32;
+pub const MAX_BATCH_CUTOVER_ITEMS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CutoverBatchItem {
@@ -536,6 +537,24 @@ impl Drop for ForkActivityGuard<'_> {
     }
 }
 
+struct BatchConcurrencyGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl BatchConcurrencyGuard {
+    fn enter(active: Arc<AtomicUsize>, peak: &AtomicUsize) -> Self {
+        let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+        peak.fetch_max(now, Ordering::AcqRel);
+        Self { active }
+    }
+}
+
+impl Drop for BatchConcurrencyGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 const PENDING_READY_BEACON_TTL: Duration = Duration::from_secs(60);
 const PENDING_READY_BEACON_MAX_ENTRIES: usize = 2048;
 
@@ -557,6 +576,7 @@ pub struct Orchestrator {
     services: Mutex<HashMap<String, ServiceRuntime>>,
     pending_ready_beacons: Mutex<HashMap<String, Instant>>,
     service_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    batch_cutover_semaphore: Arc<Semaphore>,
     in_flight_wakes: Mutex<HashSet<String>>,
     wake_tx: mpsc::UnboundedSender<String>,
     wake_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
@@ -646,6 +666,7 @@ impl Orchestrator {
             services: Mutex::new(HashMap::new()),
             pending_ready_beacons: Mutex::new(HashMap::new()),
             service_locks: Mutex::new(HashMap::new()),
+            batch_cutover_semaphore: Arc::new(Semaphore::new(MAX_BATCH_CUTOVER_CONCURRENCY)),
             in_flight_wakes: Mutex::new(HashSet::new()),
             wake_tx,
             wake_rx: Mutex::new(Some(wake_rx)),
@@ -884,6 +905,7 @@ impl Orchestrator {
     pub fn collect_metrics_input(&self) -> MetricsRenderInput {
         let mut replicas = Vec::new();
         let mut services_input = Vec::new();
+        let mut service_golden_points: Vec<(String, Option<String>)> = Vec::new();
 
         {
             let services = self.lock_services();
@@ -894,20 +916,13 @@ impl Orchestrator {
                     continue;
                 };
                 let hg = rt.hold_gate.stats();
-                let points_retained = self
-                    .store
-                    .list_points(Some(name))
-                    .map_or(0, |pts| pts.len());
-                let disk_bank_available = rt
-                    .golden_point_id
-                    .as_deref()
-                    .map_or(0, |pt| self.disk_bank.available_for(name, pt));
+                service_golden_points.push((name.clone(), rt.golden_point_id.clone()));
                 services_input.push(ServiceMetricsInput {
                     service: name.clone(),
                     hold_gate_queued: hg.held_count,
                     hold_gate_rejected_503: hg.overflow_rejections,
-                    points_retained,
-                    disk_bank_available,
+                    points_retained: 0,
+                    disk_bank_available: 0,
                 });
 
                 let mut reps: Vec<&Arc<ReplicaState>> = rt.replicas.values().collect();
@@ -922,6 +937,22 @@ impl Orchestrator {
                     });
                 }
             }
+        }
+
+        // Populate DiskBank counts and retained Point counts outside `self.services` using a single SQLite query.
+        let mut points_by_service: HashMap<String, usize> = HashMap::new();
+        if let Ok(all_points) = self.store.list_points(None) {
+            for pt in all_points {
+                *points_by_service.entry(pt.service_name).or_insert(0) += 1;
+            }
+        }
+        for (svc_input, (svc_name, golden_pt)) in
+            services_input.iter_mut().zip(service_golden_points.iter())
+        {
+            svc_input.points_retained = points_by_service.get(svc_name).copied().unwrap_or(0);
+            svc_input.disk_bank_available = golden_pt
+                .as_deref()
+                .map_or(0, |pt| self.disk_bank.available_for(svc_name, pt));
         }
 
         let mut slo_pools = Vec::new();
@@ -952,9 +983,9 @@ impl Orchestrator {
         }
     }
 
-    pub fn render_prometheus_metrics(&self, openmetrics_eof: bool) -> String {
+    pub fn render_prometheus_metrics(&self, openmetrics: bool) -> String {
         let input = self.collect_metrics_input();
-        self.metrics.render_prometheus(&input, openmetrics_eof)
+        self.metrics.render_prometheus(&input, openmetrics)
     }
 
     pub fn uptime_ms(&self) -> u64 {
@@ -1010,12 +1041,33 @@ impl Orchestrator {
         self.events.list_events(after_seq, service, limit)
     }
 
+    pub fn list_events_filtered(
+        &self,
+        after_seq: Option<u64>,
+        service: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.events
+            .list_events_filtered(after_seq, service, kind, limit)
+    }
+
     pub fn list_recent_events(
         &self,
         service: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ReceiptEvent>, CtrlError> {
         self.events.list_recent_events(service, limit)
+    }
+
+    pub fn list_recent_events_filtered(
+        &self,
+        service: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.events
+            .list_recent_events_filtered(service, kind, limit)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ReceiptEvent> {
@@ -1063,6 +1115,27 @@ impl Orchestrator {
             map.entry(service_name.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    fn existing_service_lock(
+        &self,
+        service_name: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, CtrlError> {
+        let exists = {
+            let services = self.lock_services();
+            services.contains_key(service_name)
+        };
+        if !exists {
+            return Err(CtrlError::ServiceNotFound(service_name.to_owned()));
+        }
+        Ok(self.service_lock(service_name))
+    }
+
+    pub fn service_lock_count(&self) -> usize {
+        self.service_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     fn build_hold_gate(&self, spec: &ServiceSpec) -> Arc<HoldGate> {
@@ -2219,7 +2292,7 @@ impl Orchestrator {
                 "revision must not be empty".to_owned(),
             ));
         }
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let spec = {
@@ -2301,7 +2374,7 @@ impl Orchestrator {
                 "to_revision must not be empty".to_owned(),
             ));
         }
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let (spec, existing_active, existing_quiesced) = {
@@ -2408,6 +2481,12 @@ impl Orchestrator {
                 "cutover-batch items must not be empty".to_owned(),
             ));
         }
+        if req.items.len() > MAX_BATCH_CUTOVER_ITEMS {
+            return Err(CtrlError::InvalidArgument(format!(
+                "cutover-batch items ({}) exceeds maximum ({MAX_BATCH_CUTOVER_ITEMS})",
+                req.items.len()
+            )));
+        }
         let max_concurrency = match req.max_concurrency {
             Some(0) => {
                 return Err(CtrlError::InvalidArgument(
@@ -2435,24 +2514,26 @@ impl Orchestrator {
 
         let batch_started = Instant::now();
         let batch_start_ns = now_unix_nanos();
-        let sem = Arc::new(Semaphore::new(max_concurrency));
+        let batch_sem = Arc::new(Semaphore::new(max_concurrency));
+        let global_sem = Arc::clone(&self.batch_cutover_semaphore);
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let total_services = req.items.len();
 
         let mut handles = Vec::with_capacity(total_services);
         for item in req.items {
+            let service_name = item.service.clone();
+            let per_batch_permit = Arc::clone(&batch_sem).acquire_owned().await.ok();
+            let global_permit = Arc::clone(&global_sem).acquire_owned().await.ok();
             let orch = Arc::clone(self);
-            let sem = Arc::clone(&sem);
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
-            handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire_owned().await.ok();
-                let now_active = active.fetch_add(1, Ordering::AcqRel) + 1;
-                peak.fetch_max(now_active, Ordering::AcqRel);
+            let handle = tokio::spawn(async move {
+                let _per_batch_permit = per_batch_permit;
+                let _global_permit = global_permit;
+                let _active_guard = BatchConcurrencyGuard::enter(active, &peak);
                 let item_started = Instant::now();
                 let outcome = orch.cutover(&item.service, item.request).await;
-                active.fetch_sub(1, Ordering::AcqRel);
                 let elapsed_ms = item_started.elapsed().as_millis() as u64;
                 match outcome {
                     Ok(resp) => CutoverBatchItemResult {
@@ -2470,7 +2551,8 @@ impl Orchestrator {
                         error: Some(err.to_string()),
                     },
                 }
-            }));
+            });
+            handles.push((service_name, handle));
         }
 
         let mut results = Vec::with_capacity(total_services);
@@ -2478,7 +2560,7 @@ impl Orchestrator {
         let mut failed = 0usize;
         let mut total_dropped_streams = 0usize;
 
-        for handle in handles {
+        for (service_name, handle) in handles {
             match handle.await {
                 Ok(item_res) => {
                     if item_res.ok {
@@ -2498,7 +2580,7 @@ impl Orchestrator {
                 Err(join_err) => {
                     failed += 1;
                     results.push(CutoverBatchItemResult {
-                        service: "_unknown".to_owned(),
+                        service: service_name,
                         ok: false,
                         elapsed_ms: 0,
                         cutover: None,
@@ -2798,7 +2880,7 @@ impl Orchestrator {
                 req.weight
             )));
         }
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let existing_canary: Vec<Arc<ReplicaState>> = {
@@ -2881,7 +2963,7 @@ impl Orchestrator {
         service_name: &str,
         req: RollbackRequest,
     ) -> Result<RollbackResponse, CtrlError> {
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let (drain_policy, active_rev, canary_rev, canary_replicas) = {
@@ -2969,25 +3051,10 @@ impl Orchestrator {
 
     async fn handle_slo_trip_event(&self, event: SloTripEvent) {
         let rollback_start_ns = now_unix_nanos();
-        let svc_lock = self.service_lock(&event.service);
+        let Ok(svc_lock) = self.existing_service_lock(&event.service) else {
+            return;
+        };
         let _svc_guard = svc_lock.lock().await;
-
-        self.metrics.record_slo_rollback(&event.service);
-
-        let _ = self.events.emit(
-            &event.service,
-            ReceiptEventKind::CanarySloTripped,
-            None,
-            Some(event.canary_revision.clone()),
-            json!({
-                "canary_revision": event.canary_revision,
-                "fallback_revision": event.fallback_revision,
-                "reason": format!("{:?}", event.reason),
-                "error_ratio": event.snapshot.error_ratio,
-                "total_samples": event.snapshot.total_samples,
-                "p99_latency_us": event.snapshot.p99_latency_us,
-            }),
-        );
 
         let (drain_policy, canary_replicas) = {
             let services = self.lock_services();
@@ -3005,6 +3072,23 @@ impl Orchestrator {
                 .collect();
             (rt.spec.drain, reps)
         };
+
+        self.metrics.record_slo_rollback(&event.service);
+
+        let _ = self.events.emit(
+            &event.service,
+            ReceiptEventKind::CanarySloTripped,
+            None,
+            Some(event.canary_revision.clone()),
+            json!({
+                "canary_revision": event.canary_revision,
+                "fallback_revision": event.fallback_revision,
+                "reason": format!("{:?}", event.reason),
+                "error_ratio": event.snapshot.error_ratio,
+                "total_samples": event.snapshot.total_samples,
+                "p99_latency_us": event.snapshot.p99_latency_us,
+            }),
+        );
 
         let mut drained = Vec::new();
         for replica in &canary_replicas {
@@ -3105,7 +3189,7 @@ impl Orchestrator {
         &self,
         service_name: &str,
     ) -> Result<HibernateResponse, CtrlError> {
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let (drain_policy, active_replicas) = {
@@ -3292,7 +3376,7 @@ impl Orchestrator {
         }
 
         if let Some(rep) = hibernated_replica {
-            let svc_lock = self.service_lock(service_name);
+            let svc_lock = self.existing_service_lock(service_name)?;
             let _svc_guard = svc_lock.lock().await;
             match rep.phase() {
                 ReplicaPhase::Healthy => {
@@ -3385,7 +3469,7 @@ impl Orchestrator {
         service_name: &str,
         req: BurstRequest,
     ) -> Result<BurstResponse, CtrlError> {
-        let svc_lock = self.service_lock(service_name);
+        let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
         let (spec, active_revision, golden_point_id, current_count, hold_gate) = {
@@ -3957,5 +4041,109 @@ fn drain_outcome_to_summary(machine_id: &str, outcome: DrainOutcome) -> DrainedR
             remaining_in_flight,
             remaining_ws,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::InMemoryVirtaxBackend;
+    use crate::telemetry::InMemoryTelemetryProvider;
+    use sluice_proto::{
+        EgressPolicy, MatchRule, ProbeKind, ProbeSpec, ScalePolicy, SloPolicy, UpstreamProtocol,
+    };
+    use sluice_proxy::{SloSnapshot, SloTripReason};
+
+    fn unit_spec(name: &str) -> ServiceSpec {
+        ServiceSpec {
+            name: name.to_owned(),
+            match_rule: MatchRule::Host {
+                host: format!("{name}.internal"),
+            },
+            protocol: UpstreamProtocol::Http1,
+            app_port: 8080,
+            network_id: "net_unit".to_owned(),
+            egress_mode: EgressPolicy::None,
+            health_probe: ProbeSpec {
+                probe: ProbeKind::Http {
+                    path: "/health".to_owned(),
+                },
+                interval_ms: 100,
+                timeout_ms: 500,
+            },
+            drain: DrainPolicy::default(),
+            scale: ScalePolicy::default(),
+            canary_slo: SloPolicy::default(),
+            max_retained_points: 3,
+            transport: TransportMode::DirectOverlay,
+        }
+    }
+
+    #[test]
+    fn batch_concurrency_guard_releases_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = AtomicUsize::new(0);
+        {
+            let _g1 = BatchConcurrencyGuard::enter(Arc::clone(&active), &peak);
+            let _g2 = BatchConcurrencyGuard::enter(Arc::clone(&active), &peak);
+            assert_eq!(active.load(Ordering::Acquire), 2);
+            assert_eq!(peak.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_slo_trip_event_does_not_inflate_rollback_counter_or_leak_service_locks() {
+        let backend = Arc::new(InMemoryVirtaxBackend::new());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+        let orch = Orchestrator::new(backend, store, telemetry, OrchestratorConfig::default());
+        orch.upsert_service(unit_spec("checkout")).unwrap();
+
+        let make_trip = |svc: &str, rev: &str| SloTripEvent {
+            service: svc.to_owned(),
+            canary_revision: rev.to_owned(),
+            fallback_revision: "v1".to_owned(),
+            reason: SloTripReason::ErrorRatioExceeded {
+                observed_ratio: 0.5,
+                max_ratio: 0.1,
+                err_5xx: 5,
+                grpc_err: 0,
+                total_samples: 10,
+            },
+            snapshot: SloSnapshot {
+                total_samples: 10,
+                ok: 5,
+                err_5xx: 5,
+                grpc_err: 0,
+                error_ratio: 0.5,
+                avg_latency_us: 5_000,
+                p99_latency_us: 10_000,
+                max_latency_us: 15_000,
+            },
+            timestamp_ms: 1_798_200_000_000,
+        };
+
+        // 1. Unknown service must not create a service_locks entry or record rollback.
+        orch.handle_slo_trip_event(make_trip("ghost-svc", "v2"))
+            .await;
+        assert_eq!(orch.service_lock_count(), 0);
+
+        // 2. Existing service with no matching active canary_revision must not increment counter or emit event.
+        orch.handle_slo_trip_event(make_trip("checkout", "v2-stale"))
+            .await;
+        let rendered = orch.render_prometheus_metrics(false);
+        assert!(
+            rendered.contains("sluice_slo_rollbacks_total{service=\"checkout\"} 0\n"),
+            "stale SLO trip must not inflate rollback counter:\n{rendered}"
+        );
+        let events = orch
+            .list_events_filtered(None, Some("checkout"), Some("canary_slo_tripped"), 10)
+            .unwrap();
+        assert!(
+            events.is_empty(),
+            "stale SLO trip must not emit CanarySloTripped event"
+        );
     }
 }

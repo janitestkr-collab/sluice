@@ -16,8 +16,11 @@ use serde_json::{Value, json};
 use sluice_ctrl::{
     BurstRequest, CanaryRequest, CtrlError, CutoverBatchItem, CutoverBatchRequest, CutoverRequest,
     DeployRequest, InMemoryTelemetryProvider, InMemoryVirtaxBackend, LiveL7DrillProbe,
-    MetricsRegistry, Orchestrator, OrchestratorConfig, OtlpAttrValue, OtlpConfig, OtlpExporter,
-    OtlpSpan, OtlpSpanStatus, StateStore, build_router, execute_l7_health_probe, now_unix_nanos,
+    MAX_BATCH_CUTOVER_ITEMS, MAX_CUTOVER_BATCH_BODY_BYTES, MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS,
+    MAX_IN_FLIGHT_METRICS_REQUESTS, MAX_PROBE_RESPONSE_BODY_BYTES, MetricsRegistry, Orchestrator,
+    OrchestratorConfig, OtlpAttrValue, OtlpConfig, OtlpExporter, OtlpSpan, OtlpSpanStatus,
+    StateStore, TelemetryProvider, build_router, execute_l7_health_probe, now_unix_nanos,
+    redact_url_for_log,
 };
 use sluice_demo_app::pb::echo::EchoMessage;
 use sluice_demo_app::pb::echo::echo_client::EchoClient;
@@ -522,7 +525,8 @@ async fn prometheus_metrics_endpoint_exposes_all_live_counters_gauges_histograms
         "body:\n{body}"
     );
 
-    // OpenMetrics content negotiation appends # EOF.
+    // OpenMetrics 1.0 content negotiation strips `_total` from counter `# HELP`/`# TYPE` headers,
+    // preserves `_total` on samples, and terminates with `# EOF`.
     let (om_status, om_headers, om_body) = scrape_router_text(
         &router,
         "/metrics",
@@ -538,6 +542,49 @@ async fn prometheus_metrics_endpoint_exposes_all_live_counters_gauges_histograms
             .is_some_and(|ct| ct.contains("application/openmetrics-text"))
     );
     assert!(om_body.ends_with("# EOF\n"));
+    assert!(
+        om_body.contains("# HELP sluice_cutovers Total completed rolling service cutovers.\n# TYPE sluice_cutovers counter\nsluice_cutovers_total 1\n"),
+        "OpenMetrics 1.0 counter header contract violated:\n{om_body}"
+    );
+    assert!(
+        om_body.contains("# TYPE sluice_otlp_export_errors counter\nsluice_otlp_export_errors_total 0\n"),
+        "OpenMetrics 1.0 OTLP export errors header missing:\n{om_body}"
+    );
+    assert!(
+        body.contains("# TYPE sluice_cutovers_total counter\nsluice_cutovers_total 1\n"),
+        "Prometheus 0.0.4 counter header missing:\n{body}"
+    );
+    assert!(
+        body.contains("# TYPE sluice_otlp_export_errors_total counter\nsluice_otlp_export_errors_total 0\n"),
+        "Prometheus 0.0.4 OTLP export errors counter missing:\n{body}"
+    );
+    assert!(!body.ends_with("# EOF\n"));
+    let mut om_counter_bases = Vec::new();
+    for line in om_body.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().unwrap_or("");
+            let kind = parts.next().unwrap_or("");
+            if kind == "counter" {
+                assert!(
+                    !name.ends_with("_total"),
+                    "OpenMetrics 1.0 # TYPE counter must not end with _total: {line}"
+                );
+                om_counter_bases.push(name.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            assert!(
+                !name.ends_with("_total"),
+                "OpenMetrics 1.0 # HELP must not end with _total: {line}"
+            );
+        }
+    }
+    assert_eq!(
+        om_counter_bases.len(),
+        10,
+        "expected all 10 counter families in OpenMetrics output: {om_counter_bases:?}"
+    );
 
     // Verify stock Grafana dashboard JSON parses cleanly and references all core metrics.
     let dashboard_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1235,4 +1282,579 @@ async fn concurrent_three_service_heterogeneous_batch_cutover_zero_drops_and_iso
     grpc_v2.shutdown();
     ws_v1.shutdown();
     ws_v2.shutdown();
+}
+
+#[derive(Debug)]
+struct BlockingTelemetryProvider {
+    entered: Arc<AtomicUsize>,
+    all_entered: Arc<tokio::sync::Notify>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    target_waiters: usize,
+}
+
+impl TelemetryProvider for BlockingTelemetryProvider {
+    fn read_cow(&self) -> Result<CowSnapshot, CtrlError> {
+        let count = self.entered.fetch_add(1, Ordering::AcqRel) + 1;
+        if count >= self.target_waiters {
+            self.all_entered.notify_waiters();
+        }
+        let (lock, cvar) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+        Ok(CowSnapshot {
+            abi_version: 2,
+            captured_at_ms: 1_798_200_000_000,
+            in_memory_bytes: 4096,
+            put_away_bytes: 0,
+            room_bytes: 8192,
+            layers: 1,
+            regions_total: 0,
+            regions: vec![],
+        })
+    }
+
+    fn read_drops(&self) -> Result<DropsSnapshot, CtrlError> {
+        Ok(DropsSnapshot {
+            captured_at_ms: 1_798_200_000_000,
+            num_possible_cpus: 2,
+            map_ids: vec![],
+            slots: [0u64; VIRTAX_DROPS_SLOTS],
+            by_reason: BTreeMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn api_cutover_batch_and_metrics_enforce_auth_413_item_cap_lock_hygiene_and_concurrency_limits() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let all_entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let blocking_telemetry = Arc::new(BlockingTelemetryProvider {
+        entered: Arc::clone(&entered),
+        all_entered: Arc::clone(&all_entered),
+        release: Arc::clone(&release),
+        target_waiters: MAX_IN_FLIGHT_METRICS_REQUESTS,
+    });
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let orch = Orchestrator::new(
+        backend,
+        store,
+        blocking_telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: true,
+            ..OrchestratorConfig::default()
+        },
+    );
+
+    // Register services for concurrency-limit testing.
+    let mut guards = Vec::new();
+    for idx in 0..MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS {
+        let svc_name = format!("svc-lim-{idx}");
+        let mut spec = http_spec(&svc_name, &format!("{svc_name}.internal"), 8080);
+        spec.drain.drain_timeout_ms = 5_000;
+        orch.upsert_service(spec).unwrap();
+        for rev in ["v1", "v2"] {
+            let id = format!("mch_{svc_name}_{rev}");
+            let rep = ReplicaState::new(
+                id.clone(),
+                rev,
+                BackendEndpoint {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+                    machine_id: id,
+                    transport: TransportMode::DirectOverlay,
+                    protocol: UpstreamProtocol::Http1,
+                },
+                ReplicaPhase::Healthy,
+            );
+            orch.attach_replica(&svc_name, rev, "primary", rep, None, None)
+                .unwrap();
+        }
+        let v1_rep = orch
+            .get_replica_state(&svc_name, &format!("mch_{svc_name}_v1"))
+            .unwrap();
+        guards.push(v1_rep.try_acquire_stream().expect("hold v1 stream"));
+    }
+
+    let token = "batch-guard-secret";
+    let router = build_router(Arc::clone(&orch), Some(token.to_owned()));
+
+    // 1. /v1/cutover-batch rejects missing and invalid Bearer tokens with 401 Unauthorized.
+    let (unauth_json, _) = post_router_json(
+        &router,
+        "/v1/cutover-batch",
+        None,
+        json!({ "items": [{ "service": "svc-lim-0", "to_revision": "v2" }] }),
+    )
+    .await;
+    assert_eq!(unauth_json, StatusCode::UNAUTHORIZED);
+
+    let (wrong_auth, _) = post_router_json(
+        &router,
+        "/v1/cutover-batch",
+        Some("wrong-token"),
+        json!({ "items": [{ "service": "svc-lim-0", "to_revision": "v2" }] }),
+    )
+    .await;
+    assert_eq!(wrong_auth, StatusCode::UNAUTHORIZED);
+
+    let unauth_empty = router
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .method(Method::POST)
+                .uri("/v1/cutover-batch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_empty.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. /v1/cutover-batch enforces DefaultBodyLimit::max(256 KiB) -> 413 Payload Too Large.
+    let oversized_pad = "x".repeat(MAX_CUTOVER_BATCH_BODY_BYTES + 1024);
+    let oversized_body = serde_json::to_vec(&json!({
+        "items": [{ "service": "svc-lim-0", "to_revision": oversized_pad }]
+    }))
+    .unwrap();
+    assert!(oversized_body.len() > MAX_CUTOVER_BATCH_BODY_BYTES);
+    let oversized_res = router
+        .clone()
+        .oneshot(
+            AxumRequest::builder()
+                .method(Method::POST)
+                .uri("/v1/cutover-batch")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. MAX_BATCH_CUTOVER_ITEMS (64) cap rejects 65-item batches with 400 Bad Request.
+    let too_many_items: Vec<Value> = (0..=MAX_BATCH_CUTOVER_ITEMS)
+        .map(|i| json!({ "service": format!("svc-{i}"), "to_revision": "v2" }))
+        .collect();
+    let (cap_status, cap_json) = post_router_json(
+        &router,
+        "/v1/cutover-batch",
+        Some(token),
+        json!({ "items": too_many_items }),
+    )
+    .await;
+    assert_eq!(cap_status, StatusCode::BAD_REQUEST);
+    assert!(
+        cap_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("exceeds maximum")),
+        "unexpected cap error: {cap_json}"
+    );
+
+    // 4. Unknown services in cutover_batch must NEVER leak entries into Orchestrator.service_locks.
+    let locks_before = orch.service_lock_count();
+    let (unknown_status, unknown_json) = post_router_json(
+        &router,
+        "/v1/cutover-batch",
+        Some(token),
+        json!({
+            "items": [
+                { "service": "nonexistent-alpha", "to_revision": "v2" },
+                { "service": "nonexistent-beta", "to_revision": "v2" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(unknown_status, StatusCode::OK);
+    assert_eq!(unknown_json["failed"], json!(2));
+    assert_eq!(
+        orch.service_lock_count(),
+        locks_before,
+        "unknown services must not leak into Orchestrator.service_locks"
+    );
+
+    // 5. /metrics runs off Tokio workers via spawn_blocking, releases self.services lock before
+    //    SQLite/telemetry, and returns 429 Too Many Requests when MAX_IN_FLIGHT_METRICS_REQUESTS is saturated.
+    let mut metrics_tasks = Vec::with_capacity(MAX_IN_FLIGHT_METRICS_REQUESTS);
+    for _ in 0..MAX_IN_FLIGHT_METRICS_REQUESTS {
+        let r = router.clone();
+        metrics_tasks.push(tokio::spawn(async move {
+            scrape_router_text(&r, "/metrics", Some(token), None).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while entered.load(Ordering::Acquire) < MAX_IN_FLIGHT_METRICS_REQUESTS {
+            all_entered.notified().await;
+        }
+    })
+    .await
+    .expect("all in-flight /metrics scrapes should enter blocking telemetry concurrently");
+
+    // While all 8 /metrics scrapes are blocked inside telemetry, self.services mutex MUST be free!
+    assert_eq!(
+        orch.service_status("svc-lim-0").unwrap().active_revision,
+        "v1"
+    );
+
+    // A 9th concurrent /metrics scrape must fail fast with 429 Too Many Requests.
+    let (overflow_metrics_status, overflow_headers, _) =
+        scrape_router_text(&router, "/metrics", Some(token), None).await;
+    assert_eq!(overflow_metrics_status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        overflow_headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // Unblock the 8 in-flight scrapes and verify all return 200 OK.
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for task in metrics_tasks {
+        let (status, _, body) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("sluice_cow_in_memory_bytes 4096\n"));
+    }
+
+    // 6. /v1/cutover-batch returns 429 Too Many Requests when MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS is saturated.
+    let mut batch_tasks = Vec::with_capacity(MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS);
+    for idx in 0..MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS {
+        let r = router.clone();
+        let svc_name = format!("svc-lim-{idx}");
+        batch_tasks.push(tokio::spawn(async move {
+            post_router_json(
+                &r,
+                "/v1/cutover-batch",
+                Some(token),
+                json!({
+                    "items": [{ "service": svc_name, "to_revision": "v2", "stop_old": false }]
+                }),
+            )
+            .await
+        }));
+    }
+
+    // Wait until all 4 batch cutovers have moved their v1 replicas into Draining.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let all_draining = (0..MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS).all(|idx| {
+                let svc_name = format!("svc-lim-{idx}");
+                orch.get_replica_state(&svc_name, &format!("mch_{svc_name}_v1"))
+                    .is_some_and(|r| r.phase() == ReplicaPhase::Draining)
+            });
+            if all_draining {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all 4 batch cutovers should enter draining");
+
+    // 5th concurrent /v1/cutover-batch request must fail fast with 429 Too Many Requests.
+    let (overflow_batch_status, _) = post_router_json(
+        &router,
+        "/v1/cutover-batch",
+        Some(token),
+        json!({ "items": [{ "service": "svc-lim-0", "to_revision": "v2" }] }),
+    )
+    .await;
+    assert_eq!(overflow_batch_status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Release active stream guards so the 4 in-flight batch cutovers finish cleanly.
+    drop(guards);
+    for task in batch_tasks {
+        let (status, payload) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "batch result: {payload}");
+        assert_eq!(payload["succeeded"], json!(1));
+        assert_eq!(payload["total_dropped_streams"], json!(0));
+    }
+}
+
+#[tokio::test]
+async fn otlp_export_errors_counter_and_url_redaction_protect_credentials() {
+    // 1. Direct URL redaction unit checks.
+    assert_eq!(
+        redact_url_for_log("https://user:secret@otlp.example.com:4318/v1/traces?api_key=abc&k=v#frag"),
+        "https://otlp.example.com:4318/v1/traces"
+    );
+    assert_eq!(
+        redact_url_for_log("https://user:p@ss@otlp.example.com/v1/traces?token=xyz"),
+        "https://otlp.example.com/v1/traces"
+    );
+    assert_eq!(
+        redact_url_for_log("https://user:secret@bad host/v1/traces?token=xyz"),
+        "https://bad host/v1/traces"
+    );
+
+    // 2. Failing HTTP 500 collector increments sluice_otlp_export_errors_total and exposes it on /metrics.
+    let (err_addr, err_task) = spawn_http_status_backend(StatusCode::INTERNAL_SERVER_ERROR, "fail").await;
+    let secret_url = format!("http://alice:supersecret@{err_addr}/v1/traces?api_key=topsecret");
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut cfg = OtlpConfig::new(secret_url);
+    cfg.flush_interval = Duration::from_millis(15);
+    cfg.http_timeout = Duration::from_millis(500);
+    let exporter = OtlpExporter::start(cfg, Arc::clone(&metrics));
+
+    let now = now_unix_nanos();
+    assert!(exporter.emit_span(OtlpSpan::finished(
+        "cutover",
+        now,
+        now,
+        vec![],
+        OtlpSpanStatus::Ok,
+    )));
+    exporter.flush().await;
+
+    assert!(
+        metrics.otlp_export_errors_total() >= 1,
+        "expected otlp_export_errors_total >= 1"
+    );
+    let prom_text = metrics.render_prometheus(&Default::default(), false);
+    assert!(prom_text.contains("sluice_otlp_export_errors_total 1\n"), "{prom_text}");
+    let om_text = metrics.render_prometheus(&Default::default(), true);
+    assert!(
+        om_text.contains("# TYPE sluice_otlp_export_errors counter\nsluice_otlp_export_errors_total 1\n"),
+        "{om_text}"
+    );
+
+    // 3. Stalled/timed-out OTLP export error string must never leak embedded userinfo or query tokens.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = stall_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let mut timeout_cfg = OtlpConfig::new(format!(
+        "http://bob:my-password@{stall_addr}/v1/metrics?api_key=leak-me-not"
+    ));
+    timeout_cfg.http_timeout = Duration::from_millis(150);
+    let timeout_exporter = OtlpExporter::start(timeout_cfg, Arc::new(MetricsRegistry::new()));
+    let err_msg = timeout_exporter
+        .export_metrics_snapshot(&Default::default())
+        .await
+        .expect_err("stalled collector must time out");
+    assert!(
+        !err_msg.contains("my-password")
+            && !err_msg.contains("bob")
+            && !err_msg.contains("leak-me-not"),
+        "OTLP timeout error leaked credentials: {err_msg}"
+    );
+    assert!(
+        format!("{timeout_exporter:?}").contains("OtlpExporter")
+            && !format!("{timeout_exporter:?}").contains("my-password")
+            && !format!("{timeout_exporter:?}").contains("leak-me-not"),
+        "OtlpExporter Debug leaked credentials: {timeout_exporter:?}"
+    );
+
+    drop(exporter);
+    drop(timeout_exporter);
+    err_task.abort();
+    stall_task.abort();
+}
+
+async fn spawn_mock_h2c_grpc_server(
+    content_type: Option<&'static str>,
+    grpc_status: Option<&'static str>,
+    body: Bytes,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let body = body.clone();
+                    async move {
+                        let mut builder = Response::builder().status(StatusCode::OK);
+                        if let Some(ct) = content_type {
+                            builder = builder.header("content-type", ct);
+                        }
+                        if let Some(gs) = grpc_status {
+                            builder = builder.header("grpc-status", gs);
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            builder.body(Full::new(body)).unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn grpc_and_http_l7_probes_reject_malformed_frames_bad_content_type_unknown_status_and_oversized_bodies() {
+    let grpc_probe = ProbeSpec {
+        probe: ProbeKind::Grpc {
+            service: "grpc.health.v1.Health/Check".to_owned(),
+        },
+        interval_ms: 50,
+        timeout_ms: 1_000,
+    };
+
+    // Valid SERVING frame: flag=0, len=2, field1=1 (0x08, 0x01)
+    let valid_serving = Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]);
+    let (ok_addr, ok_task) =
+        spawn_mock_h2c_grpc_server(Some("application/grpc+proto"), Some("0"), valid_serving).await;
+    execute_l7_health_probe(
+        ok_addr,
+        &grpc_probe,
+        TransportMode::DirectOverlay,
+        None,
+        "mch_mock_ok",
+    )
+    .await
+    .expect("valid application/grpc+proto SERVING frame must pass");
+    ok_task.abort();
+
+    struct GrpcNegativeCase {
+        label: &'static str,
+        content_type: Option<&'static str>,
+        grpc_status: Option<&'static str>,
+        body: Bytes,
+        expected_substr: &'static str,
+    }
+
+    // Negative gRPC cases: truncated, short payload, compressed flag, trailing garbage,
+    // missing grpc-status, wrong content-type, UNKNOWN (0), and oversized >64 KiB body.
+    let oversized_grpc = Bytes::from(vec![0u8; MAX_PROBE_RESPONSE_BODY_BYTES + 1024]);
+    let cases = [
+        GrpcNegativeCase {
+            label: "truncated header",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[0, 0, 0]),
+            expected_substr: "truncated",
+        },
+        GrpcNegativeCase {
+            label: "short frame payload",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[0, 0, 0, 0, 5, 0x08, 0x01]),
+            expected_substr: "mismatch",
+        },
+        GrpcNegativeCase {
+            label: "compressed flag 1",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[1, 0, 0, 0, 2, 0x08, 0x01]),
+            expected_substr: "compressed",
+        },
+        GrpcNegativeCase {
+            label: "trailing garbage bytes",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01, 0xFF]),
+            expected_substr: "mismatch",
+        },
+        GrpcNegativeCase {
+            label: "missing grpc-status",
+            content_type: Some("application/grpc"),
+            grpc_status: None,
+            body: Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]),
+            expected_substr: "missing grpc-status",
+        },
+        GrpcNegativeCase {
+            label: "invalid content-type",
+            content_type: Some("text/plain"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]),
+            expected_substr: "content-type",
+        },
+        GrpcNegativeCase {
+            label: "UNKNOWN (0) serving status",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x00]),
+            expected_substr: "UNKNOWN",
+        },
+        GrpcNegativeCase {
+            label: "oversized >64 KiB gRPC body",
+            content_type: Some("application/grpc"),
+            grpc_status: Some("0"),
+            body: oversized_grpc,
+            expected_substr: "limit",
+        },
+    ];
+
+    for case in cases {
+        let (addr, task) =
+            spawn_mock_h2c_grpc_server(case.content_type, case.grpc_status, case.body).await;
+        let err = execute_l7_health_probe(
+            addr,
+            &grpc_probe,
+            TransportMode::DirectOverlay,
+            None,
+            "mch_mock_neg",
+        )
+        .await
+        .expect_err(&format!("expected gRPC probe rejection for {}", case.label));
+        assert!(
+            err.to_ascii_lowercase()
+                .contains(&case.expected_substr.to_ascii_lowercase()),
+            "case {}: expected error containing {:?}, got: {err}",
+            case.label,
+            case.expected_substr
+        );
+        task.abort();
+    }
+
+    // Oversized >64 KiB HTTP probe response must also be rejected by Limited(64 KiB).
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = http_listener.accept().await {
+            let svc = service_fn(|_req: Request<Incoming>| async {
+                let big = Bytes::from(vec![b'A'; MAX_PROBE_RESPONSE_BODY_BYTES + 2048]);
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(big))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+    let http_probe = ProbeSpec {
+        probe: ProbeKind::Http {
+            path: "/health".to_owned(),
+        },
+        interval_ms: 50,
+        timeout_ms: 1_000,
+    };
+    let http_err = execute_l7_health_probe(
+        http_addr,
+        &http_probe,
+        TransportMode::DirectOverlay,
+        None,
+        "mch_mock_http_big",
+    )
+    .await
+    .expect_err("oversized HTTP probe body must be rejected");
+    assert!(
+        http_err.contains("limit"),
+        "expected Limited error on oversized HTTP probe, got: {http_err}"
+    );
+    http_task.abort();
 }
