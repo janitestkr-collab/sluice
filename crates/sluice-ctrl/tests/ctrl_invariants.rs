@@ -1,0 +1,1226 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use sluice_ctrl::{
+    BurstRequest, CanaryRequest, CreateMachineSpec, CtrlError, DEFAULT_SETTLE_DELAY,
+    DeployRequest, FS_WRITE_CHUNK_BYTES, InMemoryTelemetryProvider, InMemoryVirtaxBackend,
+    LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource, Orchestrator,
+    OrchestratorConfig, PoolUsage, StateStore, StoredReplica, VerifyPointRequest,
+    VirtaxControlBackend,
+};
+use sluice_proto::pb::virtax::machine::{Point, PointDisk};
+use sluice_proto::{
+    BeaconEvent, DrainPolicy, EgressPolicy, MatchRule, ProbeKind, ProbeSpec, ReceiptEventKind,
+    ReplicaPhase, ScalePolicy, ServiceSpec, SloPolicy, TransportMode, UpstreamProtocol,
+};
+use sluice_proxy::{
+    BackendEndpoint, BoxedIo, ConnectFuture, InsideTunnelDialer, ReplicaState, serve_tcp,
+};
+use sluice_sys::beacon::{HmacBeaconAuth, send_loopback_beacon};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+fn sample_spec(name: &str) -> ServiceSpec {
+    ServiceSpec {
+        name: name.to_owned(),
+        match_rule: MatchRule::Host {
+            host: format!("{name}.internal"),
+        },
+        protocol: UpstreamProtocol::Http1,
+        app_port: 8080,
+        network_id: "net_prod".to_owned(),
+        egress_mode: EgressPolicy::None,
+        health_probe: ProbeSpec {
+            probe: ProbeKind::Http {
+                path: "/health".to_owned(),
+            },
+            interval_ms: 1_000,
+            timeout_ms: 500,
+        },
+        drain: DrainPolicy {
+            drain_timeout_ms: 3_000,
+            h2_goaway_grace_ms: 100,
+        },
+        scale: ScalePolicy {
+            min_replicas: 1,
+            max_replicas: 6,
+            target_concurrency: 4,
+            disk_bank_size: 2,
+            idle_hibernate_after_s: 300,
+            max_held_requests: 8,
+            hold_timeout_ms: 3_000,
+            max_concurrent_forks: 2,
+        },
+        canary_slo: SloPolicy {
+            window_s: 10,
+            min_samples: 5,
+            max_5xx_ratio: 0.10,
+            max_p99_ms: 5_000,
+            auto_rollback: true,
+        },
+        max_retained_points: 3,
+        transport: TransportMode::DirectOverlay,
+    }
+}
+
+fn fast_config(auto_promote: bool) -> OrchestratorConfig {
+    OrchestratorConfig {
+        settle_delay: Duration::from_millis(5),
+        auto_promote_on_running: auto_promote,
+        ..OrchestratorConfig::default()
+    }
+}
+
+async fn spawn_http_backend(
+    status: StatusCode,
+    body_text: &'static str,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+    let addr = listener.local_addr().expect("local_addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .body(Full::new(Bytes::from_static(body_text.as_bytes())))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn http_get(addr: SocketAddr, host: &str, path: &str) -> (StatusCode, String) {
+    let stream = TcpStream::connect(addr).await.expect("connect proxy");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("h1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", host)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = sender.send_request(req).await.expect("send request");
+    let status = res.status();
+    let body = res
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn pool_budget_blocks_over_75_percent_and_caps_points_with_unpin_then_remove_and_orphan_gc() {
+    assert_eq!(DEFAULT_SETTLE_DELAY, Duration::from_secs(3));
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().expect("in-memory sqlite"));
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store.clone(), telemetry, fast_config(true));
+
+    let mut spec = sample_spec("payments");
+    spec.max_retained_points = 3;
+    spec.scale.disk_bank_size = 1;
+    orch.upsert_service(spec.clone()).expect("upsert");
+
+    let deployed = orch
+        .deploy_revision(
+            "payments",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                replicas: Some(1),
+                capture_point: false,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+    let mch_id = deployed.machines[0].clone();
+
+    // Inject an unreferenced orphan disk to prove orphan GC sweeps it.
+    backend.insert_orphan_disk(
+        "dsk_orphan_001",
+        BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), "payments".to_owned()),
+        ]),
+    );
+
+    // Capture 5 golden points in sequence; cap must enforce <= 3 retained points via Unpin -> Remove.
+    let mut point_ids = Vec::new();
+    for idx in 1..=5 {
+        let (pt_id, drill, _gc) = orch
+            .capture_golden_point("payments", &mch_id, &format!("v{idx}"))
+            .await
+            .expect("capture golden");
+        assert!(drill.passed);
+        point_ids.push(pt_id);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let remaining_points = backend
+        .list_points(BTreeMap::from([(LABEL_SERVICE.to_owned(), "payments".to_owned())]))
+        .await
+        .expect("list points");
+    assert!(
+        remaining_points.len() <= 3,
+        "retained points must never exceed 3 (got {})",
+        remaining_points.len()
+    );
+    assert_eq!(
+        store.list_points(Some("payments")).unwrap().len(),
+        remaining_points.len()
+    );
+
+    // Verify Unpin strictly preceded Remove for every evicted point.
+    let metrics = backend.metrics();
+    assert!(metrics.unpin_calls >= 2);
+    assert!(metrics.remove_point_calls >= 2);
+    for evicted_id in &point_ids[..2] {
+        let unpin_pos = metrics
+            .point_operations
+            .iter()
+            .position(|op| op == &format!("unpin:{evicted_id}"))
+            .expect("evicted point must be unpinned");
+        let remove_pos = metrics
+            .point_operations
+            .iter()
+            .position(|op| op == &format!("remove:{evicted_id}"))
+            .expect("evicted point must be removed");
+        assert!(unpin_pos < remove_pos, "Unpin must precede Remove");
+    }
+
+    // Verify orphan disk was garbage collected.
+    let unused_disks = backend
+        .list_disks(
+            Some(true),
+            BTreeMap::from([(LABEL_SERVICE.to_owned(), "payments".to_owned())]),
+        )
+        .await
+        .expect("list unused disks");
+    assert!(
+        !unused_disks.iter().any(|d| d.id == "dsk_orphan_001"),
+        "orphan disk must be GC'd"
+    );
+
+    // Now push pool utilization above 75% (48 GiB used of 60 GiB usable = 80%) -> must block capture.
+    backend.set_pool_usage(PoolUsage {
+        total_bytes: 64 * 1024 * 1024 * 1024,
+        used_bytes: 48 * 1024 * 1024 * 1024,
+        reserve_bytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    let err = orch
+        .capture_golden_point("payments", &mch_id, "v6")
+        .await
+        .expect_err("capture above 75% pool budget must be blocked");
+    assert!(matches!(err, CtrlError::PoolBudgetBlocked { .. }));
+
+    let events = orch.list_events(None, Some("payments"), 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::PoolBudgetBlocked),
+        "PoolBudgetBlocked event must be emitted"
+    );
+}
+
+#[tokio::test]
+async fn dry_boot_restore_drill_aborts_broken_point_and_preserves_previous_golden() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store.clone(), telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("ledger")).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "ledger",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1 with healthy golden point");
+    let first_golden = dep.golden_point_id.clone().expect("v1 golden point");
+    assert!(dep.restore_drill.as_ref().is_some_and(|d| d.passed));
+
+    let machines_before = backend.machine_count();
+    let points_before = backend.point_count();
+
+    // Inject unbootable point failure for subsequent dry-boot restore drills.
+    backend.set_fail_all_restore_drills(Some("simulated v0.1.20 boot fault".to_owned()));
+
+    let err = orch
+        .capture_golden_point("ledger", &dep.machines[0], "v2-broken")
+        .await
+        .expect_err("broken point must fail dry-boot restore drill");
+    assert!(matches!(err, CtrlError::RestoreDrillFailed { .. }));
+
+    // Previous golden point must stay intact; candidate point and drill VM must be cleaned up.
+    let status = orch.service_status("ledger").unwrap();
+    assert_eq!(status.golden_point_id.as_deref(), Some(first_golden.as_str()));
+    assert_eq!(
+        backend.machine_count(),
+        machines_before,
+        "drill VM must be removed on failure"
+    );
+    assert_eq!(
+        backend.point_count(),
+        points_before,
+        "broken candidate point must be unpinned and removed"
+    );
+
+    let events = orch.list_events(None, Some("ledger"), 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::RestoreDrillPassed)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::RestoreDrillFailed)
+    );
+}
+
+#[tokio::test]
+async fn live_memory_shrink_rejected_and_fs_write_chunked_at_256kib() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("edge")).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "edge",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                memory_bytes: Some(512 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mch_id = dep.machines[0].clone();
+
+    // 1. Live shrink on Running VM must be rejected without calling Machine.Resize.
+    let shrink_err = orch
+        .resize_machine(&mch_id, None, Some(256 * 1024 * 1024))
+        .await
+        .expect_err("live memory shrink must be rejected");
+    assert!(matches!(
+        shrink_err,
+        CtrlError::LiveMemoryShrinkForbidden { .. }
+    ));
+    assert_eq!(backend.metrics().resize_calls, 0);
+
+    // 2. Live grow on Running VM is permitted.
+    let grown = orch
+        .resize_machine(&mch_id, Some(2), Some(1024 * 1024 * 1024))
+        .await
+        .expect("live memory grow should succeed");
+    assert_eq!(grown.shape.unwrap().memory, 1024 * 1024 * 1024);
+    assert_eq!(backend.metrics().resize_calls, 1);
+
+    // 3. Shrink on a Stopped VM is permitted.
+    backend.stop_machine(&mch_id, false, None).await.unwrap();
+    let shrunk = orch
+        .resize_machine(&mch_id, None, Some(256 * 1024 * 1024))
+        .await
+        .expect("stopped machine shrink should succeed");
+    assert_eq!(shrunk.shape.unwrap().memory, 256 * 1024 * 1024);
+
+    // 4. Fs.Write chunking strictly caps every chunk at 256 KiB (262,144 bytes).
+    let payload: Vec<u8> = (0..(700 * 1024)).map(|i| (i % 251) as u8).collect();
+    let report = orch
+        .write_guest_file(&mch_id, "/etc/sluice/config.bin", &payload, Some(0o644))
+        .await
+        .expect("chunked Fs.Write");
+    assert_eq!(report.bytes_written, payload.len() as u64);
+    assert_eq!(report.chunk_count, 3);
+    assert_eq!(report.max_chunk_bytes, FS_WRITE_CHUNK_BYTES);
+    let recorded_chunks = backend.metrics().fs_write_chunks;
+    assert_eq!(
+        recorded_chunks,
+        vec![FS_WRITE_CHUNK_BYTES, FS_WRITE_CHUNK_BYTES, 700 * 1024 - 2 * FS_WRITE_CHUNK_BYTES]
+    );
+    assert_eq!(
+        backend.written_file(&mch_id, "/etc/sluice/config.bin"),
+        Some(payload)
+    );
+}
+
+#[tokio::test]
+async fn disk_bank_refuses_unready_point_and_falls_back_to_inline_copy_on_from_point_reject() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    let spec = sample_spec("bank-svc");
+    orch.upsert_service(spec.clone()).unwrap();
+
+    // Unready point must be rejected by DiskBank before Point.Ready.
+    let unready_pt = Point {
+        id: "pnt_unready".to_owned(),
+        ready: false,
+        disks: vec![PointDisk {
+            name: "vda".to_owned(),
+            disk: "dsk_not_ready".to_owned(),
+        }],
+        ..Default::default()
+    };
+    let err = orch
+        .disk_bank()
+        .replenish_for_point("bank-svc", &unready_pt, 2, backend.as_ref())
+        .await
+        .expect_err("DiskBank must refuse copying unready point");
+    assert!(matches!(err, CtrlError::PointNotReady { .. }));
+
+    // Deploy and capture golden point (populates DiskBank with 2 pre-copied disks).
+    let dep = orch
+        .deploy_revision(
+            "bank-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let golden = dep.golden_point_id.clone().unwrap();
+    assert_eq!(orch.disk_bank().available_for("bank-svc", &golden), 2);
+
+    // Fast path: burst consumes pre-copied DiskBank disk.
+    let burst1 = orch
+        .burst_scale_out(
+            "bank-svc",
+            BurstRequest {
+                count: Some(1),
+                wait_ready_ms: None,
+            },
+        )
+        .await
+        .expect("burst fast path");
+    assert_eq!(burst1.forks.len(), 1);
+    assert!(burst1.forks[0].disk_bank_hit);
+    assert!(!burst1.forks[0].used_inline_fallback);
+
+    // Fallback path: reject pre-copied disks in FromPoint -> must seamlessly fall back to inline Disk.Copy + Create(FromPoint).
+    backend.set_fail_pre_copied_from_point(true);
+    let burst2 = orch
+        .burst_scale_out(
+            "bank-svc",
+            BurstRequest {
+                count: Some(1),
+                wait_ready_ms: None,
+            },
+        )
+        .await
+        .expect("burst inline fallback");
+    assert_eq!(burst2.forks.len(), 1);
+    assert!(!burst2.forks[0].disk_bank_hit);
+    assert!(burst2.forks[0].used_inline_fallback);
+}
+
+#[tokio::test]
+async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("sluiced.db");
+    let shared_backend = Arc::new(InMemoryVirtaxBackend::new());
+
+    let live_v1_id: String;
+    let orphan_drill_id: String;
+    let draining_leftover_id: String;
+
+    // First daemon lifetime: create state, then simulate SIGKILL by dropping Orchestrator directly.
+    {
+        let store = Arc::new(StateStore::open(&db_path).expect("open WAL db"));
+        assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+        let orch = Orchestrator::new(
+            shared_backend.clone(),
+            store.clone(),
+            telemetry,
+            fast_config(true),
+        );
+
+        orch.upsert_service(sample_spec("billing")).unwrap();
+        let dep = orch
+            .deploy_revision(
+                "billing",
+                DeployRequest {
+                    revision: "v1".to_owned(),
+                    image: Some("billing:v1".to_owned()),
+                    capture_point: true,
+                    cutover: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        live_v1_id = dep.machines[0].clone();
+
+        // Simulate crash mid-drill: leave an orphaned drill VM and an orphan unused disk in Virtax.
+        let drill_disk = shared_backend
+            .create_disk_from_image(
+                "billing:v1",
+                Some("drill-orphan-disk".to_owned()),
+                BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_SERVICE.to_owned(), "billing".to_owned()),
+                    (LABEL_ROLE.to_owned(), "drill".to_owned()),
+                ]),
+            )
+            .await
+            .unwrap();
+        let drill_vm = shared_backend
+            .create_machine(CreateMachineSpec {
+                name: "billing-drill-crash".to_owned(),
+                source: MachineSource::OciDisk {
+                    disk_id: drill_disk.id,
+                    cpus: 1,
+                    memory_bytes: 256 * 1024 * 1024,
+                },
+                network_id: "net_prod".to_owned(),
+                egress: EgressPolicy::None,
+                labels: BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_SERVICE.to_owned(), "billing".to_owned()),
+                    (LABEL_ROLE.to_owned(), "drill".to_owned()),
+                ]),
+                tags: vec!["drill".to_owned()],
+                on_worker: None,
+            })
+            .await
+            .unwrap();
+        shared_backend.start_machine(&drill_vm.id).await.unwrap();
+        orphan_drill_id = drill_vm.id;
+
+        // Simulate crash mid-cutover: a replica marked Draining in SQLite WAL.
+        let leftover_disk = shared_backend
+            .create_disk_from_image(
+                "billing:v0",
+                None,
+                BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_SERVICE.to_owned(), "billing".to_owned()),
+                ]),
+            )
+            .await
+            .unwrap();
+        let leftover_vm = shared_backend
+            .create_machine(CreateMachineSpec {
+                name: "billing-v0-draining".to_owned(),
+                source: MachineSource::OciDisk {
+                    disk_id: leftover_disk.id.clone(),
+                    cpus: 1,
+                    memory_bytes: 256 * 1024 * 1024,
+                },
+                network_id: "net_prod".to_owned(),
+                egress: EgressPolicy::None,
+                labels: BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_SERVICE.to_owned(), "billing".to_owned()),
+                    (LABEL_REVISION.to_owned(), "v0".to_owned()),
+                    (LABEL_ROLE.to_owned(), "primary".to_owned()),
+                ]),
+                tags: vec![],
+                on_worker: None,
+            })
+            .await
+            .unwrap();
+        shared_backend.start_machine(&leftover_vm.id).await.unwrap();
+        draining_leftover_id = leftover_vm.id.clone();
+        store
+            .upsert_replica(&StoredReplica {
+                machine_id: draining_leftover_id.clone(),
+                service_name: "billing".to_owned(),
+                revision_id: "v0".to_owned(),
+                role: "primary".to_owned(),
+                overlay_ip: Ipv4Addr::new(10, 64, 0, 99),
+                app_port: 8080,
+                phase: ReplicaPhase::Draining,
+                origin_point_id: None,
+                boot_disk_id: Some(leftover_disk.id),
+                transport: TransportMode::DirectOverlay,
+                created_at_ms: 1,
+            })
+            .unwrap();
+
+        // Simulate orphan unreferenced disk.
+        shared_backend.insert_orphan_disk(
+            "dsk_sigkill_leak",
+            BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_SERVICE.to_owned(), "billing".to_owned()),
+            ]),
+        );
+
+        // Hard drop simulates SIGKILL.
+        drop(orch);
+    }
+
+    // Second daemon lifetime: reopen same SQLite WAL file and reconcile against live backend.
+    let store2 = Arc::new(StateStore::open(&db_path).expect("reopen WAL db"));
+    let telemetry2 = Arc::new(InMemoryTelemetryProvider::default());
+    let orch2 = Orchestrator::new(
+        shared_backend.clone(),
+        store2,
+        telemetry2,
+        fast_config(true),
+    );
+    let report = orch2
+        .reconcile_after_restart()
+        .await
+        .expect("reconcile after SIGKILL");
+
+    assert_eq!(report.restored_services, 1);
+    assert_eq!(report.reattached_replicas, 1);
+    assert!(report.removed_orphan_machines.contains(&orphan_drill_id));
+    assert!(report.removed_orphan_machines.contains(&draining_leftover_id));
+    assert!(
+        report
+            .removed_orphan_disks
+            .iter()
+            .any(|d| d == "dsk_sigkill_leak")
+    );
+
+    // Live v1 machine must be preserved and routable immediately after restart.
+    assert!(orch2.routing().has_healthy_replica("billing"));
+    let status = orch2.service_status("billing").unwrap();
+    assert_eq!(status.replicas.len(), 1);
+    assert_eq!(status.replicas[0].id, live_v1_id);
+    assert_eq!(status.replicas[0].phase, ReplicaPhase::Healthy);
+
+    // Orphan VMs must be gone from Virtax.
+    assert!(shared_backend.get_machine(&orphan_drill_id).await.is_err());
+    assert!(
+        shared_backend
+            .get_machine(&draining_leftover_id)
+            .await
+            .is_err()
+    );
+
+    // ReconciledAfterRestart event must be persisted.
+    let events = orch2.list_events(None, None, 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::ReconciledAfterRestart)
+    );
+}
+
+#[tokio::test]
+async fn hold_gate_single_flight_wake_overflow_503_and_max_concurrent_forks() {
+    let (up_addr, up_task) = spawn_http_backend(StatusCode::OK, "awake-ok").await;
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_default_overlay_ip(Some(Ipv4Addr::LOCALHOST));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    let mut spec = sample_spec("sleepy");
+    spec.app_port = up_addr.port();
+    spec.scale.max_held_requests = 16;
+    spec.scale.max_concurrent_forks = 2;
+    spec.scale.max_replicas = 6;
+    orch.upsert_service(spec).unwrap();
+
+    let dep = orch
+        .deploy_revision(
+            "sleepy",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Hibernate the service (drains then hibernates).
+    let hib = orch.hibernate_service("sleepy").await.expect("hibernate");
+    assert_eq!(hib.hibernated_machines, dep.machines);
+    assert!(!orch.routing().has_healthy_replica("sleepy"));
+
+    // Start the real SluiceProxy listener and fire 12 concurrent requests at the hibernated service.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_handle = serve_tcp(listener, orch.proxy().clone()).await.unwrap();
+    let proxy_addr = proxy_handle.local_addr();
+
+    let mut req_tasks = Vec::new();
+    for _ in 0..12 {
+        req_tasks.push(tokio::spawn(async move {
+            http_get(proxy_addr, "sleepy.internal", "/work").await
+        }));
+    }
+    for task in req_tasks {
+        let (code, body) = task.await.unwrap();
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, "awake-ok");
+    }
+
+    // Thundering herd must coalesce onto exactly ONE Machine.Wake RPC.
+    assert_eq!(
+        backend.metrics().wake_calls,
+        1,
+        "12 concurrent cold requests must trigger exactly 1 Machine.Wake RPC"
+    );
+    let events = orch.list_events(None, Some("sleepy"), 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::HoldGateCoalesced)
+    );
+
+    // Verify BurstAutoscaler respects max_concurrent_forks = 2 when bursting 4 replicas.
+    let burst = orch
+        .burst_scale_out(
+            "sleepy",
+            BurstRequest {
+                count: Some(4),
+                wait_ready_ms: None,
+            },
+        )
+        .await
+        .expect("burst 4 replicas");
+    assert_eq!(burst.forks.len(), 4);
+    assert!(
+        burst.peak_concurrent_forks <= 2,
+        "peak concurrent forks ({}) must not exceed max_concurrent_forks (2)",
+        burst.peak_concurrent_forks
+    );
+
+    // Verify HoldGate overflow returns 503 Retry-After: 1 when capacity is 0 / exceeded.
+    let mut tiny_spec = sample_spec("tiny-gate");
+    tiny_spec.app_port = up_addr.port();
+    tiny_spec.scale.max_held_requests = 0;
+    orch.upsert_service(tiny_spec).unwrap();
+    let (code, _body) = http_get(proxy_addr, "tiny-gate.internal", "/work").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = proxy_handle.shutdown(DrainPolicy::default()).await;
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn beacon_loopback_hmac_promotes_warming_to_healthy_and_releases_hold_gate() {
+    let (up_addr, up_task) = spawn_http_backend(StatusCode::OK, "promoted-by-beacon").await;
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_default_overlay_ip(Some(Ipv4Addr::LOCALHOST));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+
+    // auto_promote_on_running = false: replicas MUST stay Warming until verified beacon arrives.
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(false));
+
+    let secret = b"sluice-test-hmac-secret".to_vec();
+    let auth = HmacBeaconAuth::new(secret.clone()).unwrap();
+    let beacon_addr = orch
+        .start_loopback_beacon_listener("127.0.0.1:0".parse().unwrap(), auth.clone())
+        .await
+        .expect("bind loopback beacon server");
+
+    let mut spec = sample_spec("beacon-svc");
+    spec.app_port = up_addr.port();
+    spec.scale.hold_timeout_ms = 4_000;
+    orch.upsert_service(spec).unwrap();
+
+    let dep = orch
+        .deploy_revision(
+            "beacon-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: false,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mch_id = dep.machines[0].clone();
+
+    // Before beacon, replica is Warming and NOT yet routable.
+    let rep = orch.get_replica_state("beacon-svc", &mch_id).unwrap();
+    assert_eq!(rep.phase(), ReplicaPhase::Warming);
+    assert!(!orch.routing().has_healthy_replica("beacon-svc"));
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // 1. Invalid HMAC signature must be rejected and leave replica Warming.
+    let wrong_auth = HmacBeaconAuth::new(b"wrong-secret".to_vec()).unwrap();
+    let ready_event = BeaconEvent {
+        machine_id: mch_id.clone(),
+        overlay_ip: Ipv4Addr::LOCALHOST,
+        app_port: up_addr.port(),
+        app_ready: true,
+        restored_seq: 1,
+        restored_why: "point".to_owned(),
+        labels: BTreeMap::from([(LABEL_SERVICE.to_owned(), "beacon-svc".to_owned())]),
+        verified_at_ns: 100,
+    };
+    assert!(
+        send_loopback_beacon(beacon_addr, &wrong_auth, &ready_event, now_ms)
+            .await
+            .is_err()
+    );
+    assert_eq!(rep.phase(), ReplicaPhase::Warming);
+
+    // 2. Valid HMAC beacon with app_ready = false must NOT promote prematurely.
+    let mut not_ready = ready_event.clone();
+    not_ready.app_ready = false;
+    send_loopback_beacon(beacon_addr, &auth, &not_ready, now_ms)
+        .await
+        .expect("send unready beacon");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(rep.phase(), ReplicaPhase::Warming);
+
+    // 3. Start proxy, fire request (held in HoldGate), then send verified app_ready=true beacon.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_handle = serve_tcp(listener, orch.proxy().clone()).await.unwrap();
+    let proxy_addr = proxy_handle.local_addr();
+
+    let req_task = tokio::spawn(async move {
+        http_get(proxy_addr, "beacon-svc.internal", "/work").await
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    send_loopback_beacon(beacon_addr, &auth, &ready_event, now_ms)
+        .await
+        .expect("send valid ready beacon");
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(3), req_task)
+        .await
+        .expect("request should release after beacon promotion")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "promoted-by-beacon");
+    assert_eq!(rep.phase(), ReplicaPhase::Healthy);
+
+    let events = orch.list_events(None, Some("beacon-svc"), 50).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::BeaconVerified)
+    );
+
+    let _ = proxy_handle.shutdown(DrainPolicy::default()).await;
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop() {
+    let (v1_addr, v1_task) = spawn_http_backend(StatusCode::OK, "v1-healthy").await;
+    let (v2_addr, v2_task) = spawn_http_backend(StatusCode::INTERNAL_SERVER_ERROR, "v2-fault").await;
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    let mut spec = sample_spec("checkout");
+    spec.canary_slo = SloPolicy {
+        window_s: 10,
+        min_samples: 4,
+        max_5xx_ratio: 0.05,
+        max_p99_ms: 5_000,
+        auto_rollback: true,
+    };
+    spec.drain = DrainPolicy {
+        drain_timeout_ms: 5_000,
+        h2_goaway_grace_ms: 100,
+    };
+    orch.upsert_service(spec).unwrap();
+
+    // Create backend machines explicitly and wire their ReplicaStates to the two local test servers.
+    let v1_disk = backend
+        .create_disk_from_image("checkout:v1", None, BTreeMap::new())
+        .await
+        .unwrap();
+    let v1_vm = backend
+        .create_machine(CreateMachineSpec {
+            name: "checkout-v1".to_owned(),
+            source: MachineSource::OciDisk {
+                disk_id: v1_disk.id.clone(),
+                cpus: 1,
+                memory_bytes: 256 * 1024 * 1024,
+            },
+            network_id: "net_prod".to_owned(),
+            egress: EgressPolicy::None,
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_SERVICE.to_owned(), "checkout".to_owned()),
+                (LABEL_REVISION.to_owned(), "v1".to_owned()),
+            ]),
+            tags: vec![],
+            on_worker: None,
+        })
+        .await
+        .unwrap();
+    backend.start_machine(&v1_vm.id).await.unwrap();
+
+    let v2_disk = backend
+        .create_disk_from_image("checkout:v2", None, BTreeMap::new())
+        .await
+        .unwrap();
+    let v2_vm = backend
+        .create_machine(CreateMachineSpec {
+            name: "checkout-v2".to_owned(),
+            source: MachineSource::OciDisk {
+                disk_id: v2_disk.id.clone(),
+                cpus: 1,
+                memory_bytes: 256 * 1024 * 1024,
+            },
+            network_id: "net_prod".to_owned(),
+            egress: EgressPolicy::None,
+            labels: BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_SERVICE.to_owned(), "checkout".to_owned()),
+                (LABEL_REVISION.to_owned(), "v2".to_owned()),
+            ]),
+            tags: vec![],
+            on_worker: None,
+        })
+        .await
+        .unwrap();
+    backend.start_machine(&v2_vm.id).await.unwrap();
+
+    let v1_rep = ReplicaState::new(
+        v1_vm.id.clone(),
+        "v1",
+        BackendEndpoint {
+            addr: v1_addr,
+            machine_id: v1_vm.id.clone(),
+            transport: TransportMode::DirectOverlay,
+            protocol: UpstreamProtocol::Http1,
+        },
+        ReplicaPhase::Healthy,
+    );
+    let v2_rep = ReplicaState::new(
+        v2_vm.id.clone(),
+        "v2",
+        BackendEndpoint {
+            addr: v2_addr,
+            machine_id: v2_vm.id.clone(),
+            transport: TransportMode::DirectOverlay,
+            protocol: UpstreamProtocol::Http1,
+        },
+        ReplicaPhase::Healthy,
+    );
+
+    orch.attach_replica("checkout", "v1", "primary", v1_rep, None, Some(v1_disk.id))
+        .unwrap();
+    orch.attach_replica(
+        "checkout",
+        "v2",
+        "canary",
+        Arc::clone(&v2_rep),
+        None,
+        Some(v2_disk.id),
+    )
+    .unwrap();
+
+    // Activate 100% canary split (or sticky canary) so requests hit v2 immediately.
+    orch.set_canary(
+        "checkout",
+        CanaryRequest {
+            revision: "v2".to_owned(),
+            weight: 100,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Hold BOTH an in-flight StreamGuard AND an active WebSocket WsGuard on v2_rep BEFORE SLO trips.
+    let active_stream = v2_rep.try_acquire_stream().expect("acquire stream guard");
+    let active_ws = active_stream.promote_to_ws();
+    assert_eq!(v2_rep.in_flight(), 1);
+    assert_eq!(v2_rep.active_ws(), 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_handle = serve_tcp(listener, orch.proxy().clone()).await.unwrap();
+    let proxy_addr = proxy_handle.local_addr();
+
+    // Send 5 requests to trip the canary SLO breaker (min_samples = 4, 100% 500s).
+    for _ in 0..5 {
+        let _ = http_get(proxy_addr, "checkout.internal", "/work").await;
+    }
+
+    // Confirm SLO tripped and routed traffic back to v1, while v2 is Draining.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(v2_rep.phase(), ReplicaPhase::Draining);
+    let (status_after_trip, body_after_trip) =
+        http_get(proxy_addr, "checkout.internal", "/work").await;
+    assert_eq!(status_after_trip, StatusCode::OK);
+    assert_eq!(body_after_trip, "v1-healthy");
+
+    // Mechanical fence check #1: with in_flight == 1 && active_ws == 1, Machine.Stop MUST NOT be called!
+    assert_eq!(
+        backend.metrics().stop_calls,
+        0,
+        "Machine.Stop must be fenced while in_flight > 0 or active_ws > 0"
+    );
+
+    // Drop StreamGuard only -> active_ws is still 1 -> Machine.Stop STILL MUST NOT be called!
+    drop(active_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(v2_rep.in_flight(), 0);
+    assert_eq!(v2_rep.active_ws(), 1);
+    assert_eq!(
+        backend.metrics().stop_calls,
+        0,
+        "Machine.Stop must remain fenced while active_ws > 0"
+    );
+
+    // Drop WsGuard -> now in_flight == 0 && active_ws == 0 -> fence releases and Machine.Stop fires!
+    drop(active_ws);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if backend.metrics().stop_calls >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Machine.Stop should run immediately once in_flight == 0 && active_ws == 0"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let events = orch.list_events(None, Some("checkout"), 50).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::CanarySloTripped)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == ReceiptEventKind::AutoRollbackComplete)
+    );
+
+    let _ = proxy_handle.shutdown(DrainPolicy::default()).await;
+    v1_task.abort();
+    v2_task.abort();
+}
+
+struct MockTunnelDialer {
+    dials: Arc<AtomicUsize>,
+}
+
+impl InsideTunnelDialer for MockTunnelDialer {
+    fn open_tunnel<'a>(&'a self, _machine_id: &'a str, _port: u16) -> ConnectFuture<'a> {
+        let dials = Arc::clone(&self.dials);
+        Box::pin(async move {
+            dials.fetch_add(1, Ordering::AcqRel);
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = server_io.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\ntunnel-served";
+                let _ = server_io.write_all(resp).await;
+                let _ = server_io.shutdown().await;
+            });
+            Ok(Box::pin(client_io) as BoxedIo)
+        })
+    }
+}
+
+#[tokio::test]
+async fn direct_overlay_automatically_falls_back_to_inside_tunnel() {
+    // Bind and immediately drop a TCP port so DirectOverlay gets guaranteed ECONNREFUSED.
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let tunnel_dials = Arc::new(AtomicUsize::new(0));
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_inside_tunnel_dialer(Some(Arc::new(MockTunnelDialer {
+        dials: Arc::clone(&tunnel_dials),
+    })));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend, store, telemetry, fast_config(true));
+
+    let mut spec = sample_spec("isolated");
+    spec.transport = TransportMode::DirectOverlay;
+    spec.app_port = dead_port;
+    orch.upsert_service(spec).unwrap();
+
+    let rep = ReplicaState::new(
+        "mch_tunnel_01",
+        "v1",
+        BackendEndpoint {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dead_port),
+            machine_id: "mch_tunnel_01".to_owned(),
+            transport: TransportMode::DirectOverlay,
+            protocol: UpstreamProtocol::Http1,
+        },
+        ReplicaPhase::Healthy,
+    );
+    orch.attach_replica("isolated", "v1", "primary", rep, None, None)
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_handle = serve_tcp(listener, orch.proxy().clone()).await.unwrap();
+    let (status, body) = http_get(proxy_handle.local_addr(), "isolated.internal", "/").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "tunnel-served");
+    assert_eq!(tunnel_dials.load(Ordering::Acquire), 1);
+
+    let _ = proxy_handle.shutdown(DrainPolicy::default()).await;
+}
+
+#[tokio::test]
+async fn verify_point_endpoint_reports_pass_and_fail_cleanly() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("verify-svc")).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "verify-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pt_id = dep.golden_point_id.unwrap();
+
+    let pass = orch
+        .verify_point(
+            "verify-svc",
+            VerifyPointRequest {
+                point_id: Some(pt_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pass.passed);
+    assert_eq!(pass.point_id, pt_id);
+
+    backend.fail_restore_drill_for_point(&pt_id, "corrupt root snapshot");
+    let fail = orch
+        .verify_point(
+            "verify-svc",
+            VerifyPointRequest {
+                point_id: Some(pt_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!fail.passed);
+    assert!(fail.error.unwrap().contains("corrupt root snapshot"));
+}
+
+#[tokio::test]
+async fn hibernate_enforces_mechanical_drain_fence_before_machine_hibernate() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("hib-fence")).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "hib-fence",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mch_id = dep.machines[0].clone();
+    let rep = orch.get_replica_state("hib-fence", &mch_id).unwrap();
+
+    let stream_guard = rep.try_acquire_stream().expect("acquire stream");
+    let ws_guard = stream_guard.promote_to_ws();
+
+    let orch_hib = Arc::clone(&orch);
+    let hib_task = tokio::spawn(async move { orch_hib.hibernate_service("hib-fence").await });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        backend.metrics().hibernate_calls,
+        0,
+        "Machine.Hibernate must be fenced while in_flight > 0 or active_ws > 0"
+    );
+
+    drop(stream_guard);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        backend.metrics().hibernate_calls,
+        0,
+        "Machine.Hibernate must stay fenced while active_ws > 0"
+    );
+
+    drop(ws_guard);
+    let resp = tokio::time::timeout(Duration::from_secs(2), hib_task)
+        .await
+        .expect("hibernate should complete after guards drop")
+        .unwrap()
+        .expect("hibernate ok");
+    assert_eq!(resp.hibernated_machines, vec![mch_id]);
+    assert_eq!(backend.metrics().hibernate_calls, 1);
+}

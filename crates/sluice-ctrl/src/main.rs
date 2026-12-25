@@ -1,0 +1,219 @@
+#![forbid(unsafe_code)]
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use sluice_ctrl::{
+    DEFAULT_API_LISTEN_ADDR, GrpcVirtaxBackend, HostKernelTelemetryProvider, InMemoryTelemetryProvider,
+    InMemoryVirtaxBackend, Orchestrator, OrchestratorConfig, StateStore, TelemetryProvider,
+    VirtaxControlBackend, start_api_server,
+};
+use sluice_proto::{Api, AuthProof, DrainPolicy, VirtaxClient};
+use sluice_proxy::{DirectOverlayConfig, serve_tcp};
+use sluice_sys::beacon::HmacBeaconAuth;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sluiced",
+    version,
+    about = "Sluice L7/gRPC ingress proxy and warm-Point control plane daemon for Virtax"
+)]
+struct SluicedArgs {
+    /// HTTP REST + SSE operator API listen address.
+    #[arg(long, env = "SLUICE_API_LISTEN", default_value = DEFAULT_API_LISTEN_ADDR)]
+    api_listen: SocketAddr,
+
+    /// Optional L7/gRPC/WebSocket data-plane proxy listen address.
+    #[arg(long, env = "SLUICE_PROXY_LISTEN")]
+    proxy_listen: Option<SocketAddr>,
+
+    /// SQLite WAL database path for crash-safe control-plane state.
+    #[arg(long, env = "SLUICE_DB_PATH", default_value = "/var/lib/sluice/sluiced.db")]
+    db_path: PathBuf,
+
+    /// Portless Virtax control plane hostname/IP (uses :7400) or https:// DNS endpoint.
+    #[arg(long, env = "VIRTAX_API")]
+    virtax_api: Option<String>,
+
+    /// Bearer API key for the Virtax control plane.
+    #[arg(long, env = "VIRTAX_API_KEY")]
+    virtax_api_key: Option<String>,
+
+    /// Run with an in-memory Virtax backend (for local development without a cluster).
+    #[arg(long, default_value_t = false)]
+    in_memory: bool,
+
+    /// Optional Unix domain socket path for SO_PEERCRED readiness beacons (Linux).
+    #[arg(long, env = "SLUICE_BEACON_UDS")]
+    beacon_uds: Option<PathBuf>,
+
+    /// Allowed peer UIDs for the SO_PEERCRED beacon UDS listener (repeatable).
+    #[arg(long = "beacon-uid")]
+    beacon_uids: Vec<u32>,
+
+    /// Optional loopback TCP address for HMAC-SHA256 readiness beacons.
+    #[arg(long, env = "SLUICE_BEACON_LOOPBACK")]
+    beacon_loopback: Option<SocketAddr>,
+
+    /// Shared secret for HMAC-SHA256 loopback readiness beacons.
+    #[arg(long, env = "SLUICE_BEACON_SECRET")]
+    beacon_secret: Option<String>,
+
+    /// Optional Bearer token required by REST and SSE API clients.
+    #[arg(long, env = "SLUICE_API_TOKEN")]
+    api_token: Option<String>,
+
+    /// Optional host source IP bound on DirectOverlay upstream dials (e.g. virtax-net0 gateway).
+    #[arg(long, env = "SLUICE_OVERLAY_SOURCE_IP")]
+    overlay_source_ip: Option<IpAddr>,
+
+    /// Post-boot settle delay in milliseconds before capturing a golden Point (default 3000ms).
+    #[arg(long, env = "SLUICE_SETTLE_DELAY_MS", default_value_t = 3_000)]
+    settle_delay_ms: u64,
+
+    /// Maximum usable pool utilization ratio allowed for new Point captures (default 0.75).
+    #[arg(long, env = "SLUICE_POOL_BUDGET_LIMIT", default_value_t = 0.75)]
+    pool_budget_limit: f64,
+
+    /// Automatically promote VMs to Healthy on Running phase without waiting for a beacon.
+    #[arg(long, default_value_t = false)]
+    auto_promote_without_beacon: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let args = SluicedArgs::parse();
+
+    let store = if args.db_path.as_os_str() == ":memory:" {
+        Arc::new(StateStore::open_in_memory()?)
+    } else {
+        Arc::new(StateStore::open(&args.db_path)?)
+    };
+
+    let (backend, telemetry): (Arc<dyn VirtaxControlBackend>, Arc<dyn TelemetryProvider>) =
+        if args.in_memory {
+            (
+                Arc::new(InMemoryVirtaxBackend::new()),
+                Arc::new(InMemoryTelemetryProvider::default()),
+            )
+        } else {
+            let raw_api = args.virtax_api.as_deref().ok_or(
+                "missing --virtax-api / VIRTAX_API (pass --in-memory for standalone local mode)",
+            )?;
+            let api: Api = raw_api.trim().parse()?;
+            let proof = match args.virtax_api_key.as_deref() {
+                Some(key) if !key.trim().is_empty() => Some(key.trim().parse::<AuthProof>()?),
+                _ => None,
+            };
+            let client = VirtaxClient::connect(&api, proof).await?;
+            (
+                Arc::new(GrpcVirtaxBackend::new(client)),
+                Arc::new(HostKernelTelemetryProvider),
+            )
+        };
+
+    let overlay_config = DirectOverlayConfig {
+        source_ip: args.overlay_source_ip,
+        ..DirectOverlayConfig::default()
+    };
+
+    let config = OrchestratorConfig {
+        settle_delay: Duration::from_millis(args.settle_delay_ms),
+        pool_budget_limit: args.pool_budget_limit,
+        overlay_config,
+        fallback_to_tunnel: true,
+        auto_promote_on_running: args.auto_promote_without_beacon || args.in_memory,
+        ..OrchestratorConfig::default()
+    };
+
+    let orchestrator = Orchestrator::new(backend, store, telemetry, config);
+
+    let reconcile = orchestrator.reconcile_after_restart().await?;
+    tracing::info!(
+        restored_services = reconcile.restored_services,
+        reattached_replicas = reconcile.reattached_replicas,
+        removed_orphan_machines = reconcile.removed_orphan_machines.len(),
+        removed_orphan_points = reconcile.removed_orphan_points.len(),
+        removed_orphan_disks = reconcile.removed_orphan_disks.len(),
+        "completed startup reconciliation"
+    );
+
+    if let Err(err) = orchestrator.start_cluster_event_watcher().await {
+        tracing::warn!(%err, "failed to subscribe to Virtax Cluster.Events stream");
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(uds_path) = args.beacon_uds {
+        let mut uids = args.beacon_uids.clone();
+        if uids.is_empty() {
+            if let Some(uid) = sluice_sys::beacon::resolve_user_uid("virtax-sluice-hostd") {
+                uids.push(uid);
+            }
+            uids.push(0);
+        }
+        let policy = sluice_sys::beacon::PeerUidPolicy::from_uids(uids);
+        let bound = orchestrator
+            .start_uds_beacon_listener(uds_path, policy)
+            .await?;
+        tracing::info!(path = %bound.display(), "SO_PEERCRED UDS beacon listener active");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if let Some(uds_path) = args.beacon_uds {
+        let _ = &args.beacon_uids;
+        tracing::warn!(
+            path = %uds_path.display(),
+            "SO_PEERCRED UDS beacon listener is Linux-only; use --beacon-loopback on this OS"
+        );
+    }
+
+    if let Some(loopback_addr) = args.beacon_loopback {
+        let secret = args.beacon_secret.as_deref().ok_or(
+            "--beacon-secret / SLUICE_BEACON_SECRET is required when --beacon-loopback is set",
+        )?;
+        let auth = HmacBeaconAuth::new(secret.as_bytes().to_vec())?;
+        let bound = orchestrator
+            .start_loopback_beacon_listener(loopback_addr, auth)
+            .await?;
+        tracing::info!(%bound, "HMAC loopback beacon listener active");
+    }
+
+    let proxy_handle = if let Some(proxy_addr) = args.proxy_listen {
+        let listener = TcpListener::bind(proxy_addr).await?;
+        let handle = serve_tcp(listener, orchestrator.proxy().clone()).await?;
+        tracing::info!(addr = %handle.local_addr(), "Sluice L7/gRPC/WS proxy listening");
+        Some(handle)
+    } else {
+        None
+    };
+
+    let api_server = start_api_server(
+        args.api_listen,
+        Arc::clone(&orchestrator),
+        args.api_token,
+    )
+    .await?;
+    tracing::info!(addr = %api_server.local_addr(), "sluiced operator REST + SSE API listening");
+
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("shutting down sluiced");
+
+    api_server.shutdown();
+    if let Some(handle) = proxy_handle {
+        let _ = handle.shutdown(DrainPolicy::default()).await;
+    }
+
+    Ok(())
+}

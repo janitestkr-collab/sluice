@@ -7,6 +7,8 @@ members = [
     "crates/sluice-guestd",
     "crates/sluice-hostd",
     "crates/sluice-demo-app",
+    "crates/sluice-ctrl",
+    "crates/sluice-cli",
 ]
 
 [workspace.package]
@@ -19,10 +21,13 @@ repository = "https://github.com/janitestkr-collab/sluice"
 sluice-proto = { path = "crates/sluice-proto" }
 sluice-proxy = { path = "crates/sluice-proxy" }
 sluice-sys = { path = "crates/sluice-sys" }
+sluice-ctrl = { path = "crates/sluice-ctrl" }
 
 arc-swap = "1.7"
+axum = "0.8"
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 h2 = "0.4"
 hex = "0.4"
@@ -37,6 +42,7 @@ pin-project-lite = "0.2"
 prost = "0.14"
 prost-types = "0.14"
 protox = "0.10"
+rusqlite = { version = "0.34", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
@@ -52,7 +58,9 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "co
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

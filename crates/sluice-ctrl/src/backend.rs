@@ -1,0 +1,1872 @@
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::net::Ipv4Addr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use sluice_proto::pb::virtax::cluster::Placed;
+use sluice_proto::pb::virtax::control::cluster::{EventsRequest, PoolRequest, VersionRequest, event};
+use sluice_proto::pb::virtax::control::disk::{
+    CopyRequest, FromImageRequest, ListRequest as DiskListRequest, ReadyRequest as DiskReadyRequest,
+    RemoveRequest as DiskRemoveRequest,
+};
+use sluice_proto::pb::virtax::control::fs::{
+    Chunk as FsChunk, WriteRequest, WriteStart, write_request,
+};
+use sluice_proto::pb::virtax::control::machine::{
+    CaptureRequest, CreateRequest, GetRequest as MachineGetRequest, HibernateRequest,
+    ListRequest as MachineListRequest, RemoveRequest as MachineRemoveRequest, ResizeRequest,
+    StartRequest, StopRequest, WakeRequest,
+};
+use sluice_proto::pb::virtax::control::point::{
+    GetRequest as PointGetRequest, ListRequest as PointListRequest, PinRequest,
+    ReadyRequest as PointReadyRequest, RemoveRequest as PointRemoveRequest, UnpinRequest,
+};
+use sluice_proto::pb::virtax::machine::{
+    Described, Device, Disk, Egress, FromOci, FromPoint, Labels, Matching, NetDevice, Phase,
+    Pinned, Point, PointDisk, PortOrRange, PortRange, Rule, Rules, Shape, Size, Start, Tags,
+    device, egress, port_or_range, rule, start,
+};
+use sluice_proto::{EgressPolicy, VirtaxClient};
+use sluice_proxy::InsideTunnelDialer;
+use sluice_proxy::connector::VirtaxInsideTunnelDialer;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::error::CtrlError;
+
+/// Strict 256 KiB chunk cap for Virtax `Fs.Write` streams to stay well below gRPC frame limits.
+pub const FS_WRITE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Default VM memory allocation (512 MiB) when creating machines without an explicit size override.
+pub const DEFAULT_MACHINE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default VM vCPU count when creating machines without an explicit size override.
+pub const DEFAULT_MACHINE_CPUS: u32 = 1;
+
+/// Ownership and metadata label keys attached to all Sluice-managed Virtax resources.
+pub const LABEL_MANAGED: &str = "sluice.managed";
+pub const LABEL_SERVICE: &str = "sluice.service";
+pub const LABEL_REVISION: &str = "sluice.revision";
+pub const LABEL_ROLE: &str = "sluice.role";
+pub const LABEL_ORIGIN_POINT: &str = "sluice.origin_point";
+pub const LABEL_APP_PORT: &str = "sluice.app_port";
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterVersionInfo {
+    pub build: String,
+    pub rules: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoolUsage {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub reserve_bytes: u64,
+}
+
+impl PoolUsage {
+    pub fn usable_bytes(self) -> u64 {
+        self.total_bytes.saturating_sub(self.reserve_bytes)
+    }
+
+    pub fn utilization(self) -> f64 {
+        let usable = self.usable_bytes();
+        if usable == 0 {
+            return 1.0;
+        }
+        (self.used_bytes as f64) / (usable as f64)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterEvent {
+    MachineCreated {
+        at: u64,
+        machine: String,
+    },
+    MachineRemoved {
+        at: u64,
+        machine: String,
+    },
+    MachinePhase {
+        at: u64,
+        machine: String,
+        from: Phase,
+        to: Phase,
+    },
+    MachineCalledOff {
+        at: u64,
+        machine: String,
+        why: String,
+    },
+    PointCaptured {
+        at: u64,
+        point: String,
+        of: String,
+    },
+    PointReady {
+        at: u64,
+        point: String,
+        of: String,
+    },
+    PointFailed {
+        at: u64,
+        point: String,
+        of: String,
+        why: String,
+    },
+    PointRemoved {
+        at: u64,
+        point: String,
+        of: String,
+    },
+    DiskReady {
+        at: u64,
+        disk: String,
+    },
+    Other {
+        at: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineSource {
+    OciDisk {
+        disk_id: String,
+        cpus: u32,
+        memory_bytes: u64,
+    },
+    FromPoint {
+        point_id: String,
+        disk_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateMachineSpec {
+    pub name: String,
+    pub source: MachineSource,
+    pub network_id: String,
+    pub egress: EgressPolicy,
+    pub labels: BTreeMap<String, String>,
+    pub tags: Vec<String>,
+    pub on_worker: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsWriteReport {
+    pub machine_id: String,
+    pub path: String,
+    pub bytes_written: u64,
+    pub chunk_count: usize,
+    pub max_chunk_bytes: usize,
+}
+
+/// Abstract Virtax control plane backend implemented by `GrpcVirtaxBackend` and `InMemoryVirtaxBackend`.
+pub trait VirtaxControlBackend: Send + Sync + 'static {
+    fn cluster_version(&self) -> BoxFuture<'_, Result<ClusterVersionInfo, CtrlError>>;
+    fn cluster_pool(&self) -> BoxFuture<'_, Result<PoolUsage, CtrlError>>;
+    fn subscribe_events(
+        &self,
+        after: Option<u64>,
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<ClusterEvent>, CtrlError>>;
+
+    fn create_disk_from_image(
+        &self,
+        image: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>>;
+    fn copy_disk(
+        &self,
+        source_disk_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>>;
+    fn wait_disk_ready(&self, disk_id: &str) -> BoxFuture<'_, Result<Disk, CtrlError>>;
+    fn list_disks(
+        &self,
+        unused: Option<bool>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Disk>, CtrlError>>;
+    fn remove_disk(&self, disk_id: &str) -> BoxFuture<'_, Result<(), CtrlError>>;
+
+    fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>>;
+    fn get_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Placed, CtrlError>>;
+    fn list_machines(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Placed>, CtrlError>>;
+    fn start_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>>;
+    fn stop_machine(
+        &self,
+        machine_id: &str,
+        force: bool,
+        grace_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), CtrlError>>;
+    fn hibernate_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>>;
+    fn wake_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>>;
+    fn remove_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Vec<String>, CtrlError>>;
+    fn resize_machine(
+        &self,
+        machine_id: &str,
+        cpus: Option<u32>,
+        memory_bytes: Option<u64>,
+    ) -> BoxFuture<'_, Result<Placed, CtrlError>>;
+
+    fn capture_point(
+        &self,
+        machine_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>>;
+    fn wait_point_ready(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>>;
+    fn pin_point(
+        &self,
+        point_id: &str,
+        workers: Vec<String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>>;
+    fn unpin_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>>;
+    fn get_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>>;
+    fn list_points(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Point>, CtrlError>>;
+    fn remove_point(&self, point_id: &str) -> BoxFuture<'_, Result<(), CtrlError>>;
+
+    fn write_file_chunked(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> BoxFuture<'_, Result<FsWriteReport, CtrlError>>;
+
+    fn inside_tunnel_dialer(&self) -> Option<Arc<dyn InsideTunnelDialer>> {
+        None
+    }
+}
+
+/// Extracts the first IPv4 overlay address from a Virtax `Placed` machine description.
+pub fn extract_overlay_ip(placed: &Placed) -> Option<Ipv4Addr> {
+    let shape = placed.shape.as_ref()?;
+    for dev in &shape.devices {
+        if let Some(device::Kind::Net(net)) = &dev.kind
+            && let Some(raw) = &net.address
+        {
+            let ip_part = raw.split('/').next().unwrap_or(raw).trim();
+            if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the first block/boot disk ID from a Virtax `Placed` machine description.
+pub fn extract_boot_disk_id(placed: &Placed) -> Option<String> {
+    let shape = placed.shape.as_ref()?;
+    for dev in &shape.devices {
+        if let Some(device::Kind::Block(blk)) = &dev.kind
+            && !blk.disk.is_empty()
+        {
+            return Some(blk.disk.clone());
+        }
+    }
+    None
+}
+
+/// Converts a Sluice `EgressPolicy` into a Virtax protobuf `Egress` configuration.
+pub fn to_virtax_egress(policy: &EgressPolicy) -> Egress {
+    match policy {
+        EgressPolicy::All => Egress {
+            egress: Some(egress::Egress::Everything(true)),
+        },
+        EgressPolicy::None => Egress {
+            egress: Some(egress::Egress::Rules(Rules { rules: Vec::new() })),
+        },
+        EgressPolicy::Rules { rules } => {
+            let mapped = rules
+                .iter()
+                .map(|r| {
+                    let action = if r.allow {
+                        rule::Action::Allow as i32
+                    } else {
+                        rule::Action::Deny as i32
+                    };
+                    let protocol = match r.protocol.to_ascii_lowercase().as_str() {
+                        "tcp" => Some(rule::Protocol::Tcp as i32),
+                        "udp" => Some(rule::Protocol::Udp as i32),
+                        "icmp" => Some(rule::Protocol::Icmp as i32),
+                        _ => None,
+                    };
+                    let ports = if r.port_start == r.port_end {
+                        vec![PortOrRange {
+                            port_or_range: Some(port_or_range::PortOrRange::Port(u32::from(
+                                r.port_start,
+                            ))),
+                        }]
+                    } else {
+                        vec![PortOrRange {
+                            port_or_range: Some(port_or_range::PortOrRange::Ports(PortRange {
+                                from: u32::from(r.port_start),
+                                to: u32::from(r.port_end),
+                            })),
+                        }]
+                    };
+                    Rule {
+                        action,
+                        to: r.cidr.clone(),
+                        protocol,
+                        ports,
+                    }
+                })
+                .collect();
+            Egress {
+                egress: Some(egress::Egress::Rules(Rules { rules: mapped })),
+            }
+        }
+    }
+}
+
+fn build_described(
+    name: Option<String>,
+    labels: BTreeMap<String, String>,
+    tags: Vec<String>,
+) -> Described {
+    Described {
+        name,
+        labels: Some(Labels {
+            labels: labels.into_iter().collect(),
+        }),
+        tags: if tags.is_empty() {
+            None
+        } else {
+            Some(Tags { tags })
+        },
+    }
+}
+
+/// Real gRPC Virtax control backend speaking portless `:7400` / `https://` via `VirtaxClient`.
+#[derive(Clone)]
+pub struct GrpcVirtaxBackend {
+    client: VirtaxClient,
+}
+
+impl GrpcVirtaxBackend {
+    pub fn new(client: VirtaxClient) -> Self {
+        Self { client }
+    }
+
+    pub fn client(&self) -> &VirtaxClient {
+        &self.client
+    }
+}
+
+impl VirtaxControlBackend for GrpcVirtaxBackend {
+    fn cluster_version(&self) -> BoxFuture<'_, Result<ClusterVersionInfo, CtrlError>> {
+        let mut client = self.client.cluster();
+        Box::pin(async move {
+            let ans = client
+                .version(VersionRequest {})
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Cluster.Version",
+                    detail: s.to_string(),
+                })?
+                .into_inner();
+            Ok(ClusterVersionInfo {
+                build: ans.build,
+                rules: ans.rules,
+            })
+        })
+    }
+
+    fn cluster_pool(&self) -> BoxFuture<'_, Result<PoolUsage, CtrlError>> {
+        let mut client = self.client.cluster();
+        Box::pin(async move {
+            let ans = client
+                .pool(PoolRequest {})
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Cluster.Pool",
+                    detail: s.to_string(),
+                })?
+                .into_inner();
+            let total_bytes = ans
+                .volumes
+                .iter()
+                .fold(0u64, |acc, v| acc.saturating_add(v.size));
+            let used_bytes = ans
+                .volumes
+                .iter()
+                .fold(0u64, |acc, v| acc.saturating_add(v.used));
+            Ok(PoolUsage {
+                total_bytes,
+                used_bytes,
+                reserve_bytes: ans.reserve,
+            })
+        })
+    }
+
+    fn subscribe_events(
+        &self,
+        after: Option<u64>,
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<ClusterEvent>, CtrlError>> {
+        let mut client = self.client.cluster();
+        Box::pin(async move {
+            let mut stream = client
+                .events(EventsRequest {
+                    after,
+                    follow: Some(true),
+                    machine: None,
+                    node: None,
+                })
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Cluster.Events",
+                    detail: s.to_string(),
+                })?
+                .into_inner();
+
+            let (tx, rx) = mpsc::channel(256);
+            tokio::spawn(async move {
+                while let Ok(Some(ev)) = stream.message().await {
+                    let mapped = match ev.what {
+                        Some(event::What::MachineCreated(m)) => ClusterEvent::MachineCreated {
+                            at: ev.at,
+                            machine: m.machine,
+                        },
+                        Some(event::What::MachineRemoved(m)) => ClusterEvent::MachineRemoved {
+                            at: ev.at,
+                            machine: m.machine,
+                        },
+                        Some(event::What::MachinePhase(m)) => ClusterEvent::MachinePhase {
+                            at: ev.at,
+                            machine: m.machine,
+                            from: Phase::try_from(m.from).unwrap_or(Phase::Stopped),
+                            to: Phase::try_from(m.to).unwrap_or(Phase::Stopped),
+                        },
+                        Some(event::What::MachineCalledOff(m)) => ClusterEvent::MachineCalledOff {
+                            at: ev.at,
+                            machine: m.machine,
+                            why: m.why,
+                        },
+                        Some(event::What::PointCaptured(p)) => ClusterEvent::PointCaptured {
+                            at: ev.at,
+                            point: p.point,
+                            of: p.of,
+                        },
+                        Some(event::What::PointReady(p)) => ClusterEvent::PointReady {
+                            at: ev.at,
+                            point: p.point,
+                            of: p.of,
+                        },
+                        Some(event::What::PointFailed(p)) => ClusterEvent::PointFailed {
+                            at: ev.at,
+                            point: p.point,
+                            of: p.of,
+                            why: p.why,
+                        },
+                        Some(event::What::PointRemoved(p)) => ClusterEvent::PointRemoved {
+                            at: ev.at,
+                            point: p.point,
+                            of: p.of,
+                        },
+                        Some(event::What::DiskReady(d)) => ClusterEvent::DiskReady {
+                            at: ev.at,
+                            disk: d.disk,
+                        },
+                        _ => ClusterEvent::Other { at: ev.at },
+                    };
+                    if tx.send(mapped).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            Ok(rx)
+        })
+    }
+
+    fn create_disk_from_image(
+        &self,
+        image: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let mut client = self.client.disk();
+        let req = FromImageRequest {
+            image: image.to_owned(),
+            credentials: None,
+            credential: None,
+            described: Some(build_described(name, labels, Vec::new())),
+            architecture: None,
+        };
+        Box::pin(async move {
+            Ok(client
+                .from_image(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Disk.FromImage",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn copy_disk(
+        &self,
+        source_disk_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let mut client = self.client.disk();
+        let req = CopyRequest {
+            disk: source_disk_id.to_owned(),
+            described: Some(build_described(name, labels, Vec::new())),
+        };
+        Box::pin(async move {
+            Ok(client
+                .copy(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Disk.Copy",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn wait_disk_ready(&self, disk_id: &str) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let mut client = self.client.disk();
+        let req = DiskReadyRequest {
+            disk: disk_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client
+                .ready(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Disk.Ready",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn list_disks(
+        &self,
+        unused: Option<bool>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Disk>, CtrlError>> {
+        let mut client = self.client.disk();
+        let req = DiskListRequest {
+            frozen: None,
+            unused,
+            matching: Some(Matching {
+                name: None,
+                labels: labels.into_iter().collect(),
+                tags: Vec::new(),
+            }),
+        };
+        Box::pin(async move {
+            Ok(client
+                .list(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Disk.List",
+                    detail: s.to_string(),
+                })?
+                .into_inner()
+                .disks)
+        })
+    }
+
+    fn remove_disk(&self, disk_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.disk();
+        let req = DiskRemoveRequest {
+            disk: disk_id.to_owned(),
+        };
+        Box::pin(async move {
+            client
+                .remove(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Disk.Remove",
+                    detail: s.to_string(),
+                })?;
+            Ok(())
+        })
+    }
+
+    fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let mut client = self.client.machine();
+        let start_from = match spec.source {
+            MachineSource::OciDisk {
+                disk_id,
+                cpus,
+                memory_bytes,
+            } => start::From::Oci(FromOci {
+                disk: disk_id,
+                size: Some(Size {
+                    cpus,
+                    memory: memory_bytes,
+                    most: None,
+                }),
+                inside: None,
+                interrupt_controller: None,
+            }),
+            MachineSource::FromPoint { point_id, disk_id } => start::From::Point(FromPoint {
+                point: point_id,
+                disk: disk_id,
+            }),
+        };
+
+        let net_device = Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: "eth0".to_owned(),
+                network: spec.network_id,
+                address: None,
+                egress: Some(to_virtax_egress(&spec.egress)),
+                names: Vec::new(),
+                scope: None,
+            })),
+        };
+
+        let req = CreateRequest {
+            start: Some(Start {
+                from: Some(start_from),
+            }),
+            described: Some(build_described(Some(spec.name), spec.labels, spec.tags)),
+            devices: vec![net_device],
+            on: spec.on_worker,
+        };
+
+        Box::pin(async move {
+            Ok(client
+                .create(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Create",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn get_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let mut client = self.client.machine();
+        let req = MachineGetRequest {
+            machine: machine_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client
+                .get(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Get",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn list_machines(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Placed>, CtrlError>> {
+        let mut client = self.client.machine();
+        let req = MachineListRequest {
+            on: None,
+            phase: None,
+            kind: None,
+            network: None,
+            disk: None,
+            matching: Some(Matching {
+                name: None,
+                labels: labels.into_iter().collect(),
+                tags: Vec::new(),
+            }),
+        };
+        Box::pin(async move {
+            Ok(client
+                .list(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.List",
+                    detail: s.to_string(),
+                })?
+                .into_inner()
+                .machines)
+        })
+    }
+
+    fn start_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.machine();
+        let req = StartRequest {
+            machine: machine_id.to_owned(),
+        };
+        Box::pin(async move {
+            client.start(req).await.map_err(|s| CtrlError::BackendRpc {
+                op: "Machine.Start",
+                detail: s.to_string(),
+            })?;
+            Ok(())
+        })
+    }
+
+    fn stop_machine(
+        &self,
+        machine_id: &str,
+        force: bool,
+        grace_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.machine();
+        let req = StopRequest {
+            machine: machine_id.to_owned(),
+            force: Some(force),
+            grace: grace_ms,
+        };
+        Box::pin(async move {
+            client.stop(req).await.map_err(|s| CtrlError::BackendRpc {
+                op: "Machine.Stop",
+                detail: s.to_string(),
+            })?;
+            Ok(())
+        })
+    }
+
+    fn hibernate_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.machine();
+        let req = HibernateRequest {
+            machine: machine_id.to_owned(),
+        };
+        Box::pin(async move {
+            client
+                .hibernate(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Hibernate",
+                    detail: s.to_string(),
+                })?;
+            Ok(())
+        })
+    }
+
+    fn wake_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.machine();
+        let req = WakeRequest {
+            machine: machine_id.to_owned(),
+        };
+        Box::pin(async move {
+            client.wake(req).await.map_err(|s| CtrlError::BackendRpc {
+                op: "Machine.Wake",
+                detail: s.to_string(),
+            })?;
+            Ok(())
+        })
+    }
+
+    fn remove_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Vec<String>, CtrlError>> {
+        let mut client = self.client.machine();
+        let req = MachineRemoveRequest {
+            machine: machine_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client
+                .remove(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Remove",
+                    detail: s.to_string(),
+                })?
+                .into_inner()
+                .left)
+        })
+    }
+
+    fn resize_machine(
+        &self,
+        machine_id: &str,
+        cpus: Option<u32>,
+        memory_bytes: Option<u64>,
+    ) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let mut client = self.client.machine();
+        let req = ResizeRequest {
+            machine: machine_id.to_owned(),
+            cpus,
+            memory: memory_bytes,
+        };
+        Box::pin(async move {
+            Ok(client
+                .resize(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Resize",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn capture_point(
+        &self,
+        machine_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let mut client = self.client.machine();
+        let req = CaptureRequest {
+            machine: machine_id.to_owned(),
+            described: Some(build_described(name, labels, Vec::new())),
+        };
+        Box::pin(async move {
+            Ok(client
+                .capture(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Machine.Capture",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn wait_point_ready(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let mut client = self.client.point();
+        let req = PointReadyRequest {
+            point: point_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client
+                .ready(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Point.Ready",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn pin_point(
+        &self,
+        point_id: &str,
+        workers: Vec<String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let mut client = self.client.point();
+        let req = PinRequest {
+            point: point_id.to_owned(),
+            on: workers,
+        };
+        Box::pin(async move {
+            Ok(client.pin(req).await.map_err(|s| CtrlError::BackendRpc {
+                op: "Point.Pin",
+                detail: s.to_string(),
+            })?
+            .into_inner())
+        })
+    }
+
+    fn unpin_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let mut client = self.client.point();
+        let req = UnpinRequest {
+            point: point_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client
+                .unpin(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Point.Unpin",
+                    detail: s.to_string(),
+                })?
+                .into_inner())
+        })
+    }
+
+    fn get_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let mut client = self.client.point();
+        let req = PointGetRequest {
+            point: point_id.to_owned(),
+        };
+        Box::pin(async move {
+            Ok(client.get(req).await.map_err(|s| CtrlError::BackendRpc {
+                op: "Point.Get",
+                detail: s.to_string(),
+            })?
+            .into_inner())
+        })
+    }
+
+    fn list_points(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Point>, CtrlError>> {
+        let mut client = self.client.point();
+        let req = PointListRequest {
+            of: None,
+            matching: Some(Matching {
+                name: None,
+                labels: labels.into_iter().collect(),
+                tags: Vec::new(),
+            }),
+        };
+        Box::pin(async move {
+            Ok(client
+                .list(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Point.List",
+                    detail: s.to_string(),
+                })?
+                .into_inner()
+                .points)
+        })
+    }
+
+    fn remove_point(&self, point_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let mut client = self.client.point();
+        let req = PointRemoveRequest {
+            point: point_id.to_owned(),
+        };
+        Box::pin(async move {
+            client
+                .remove(req)
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Point.Remove",
+                    detail: s.to_string(),
+                })?;
+            Ok(())
+        })
+    }
+
+    fn write_file_chunked(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> BoxFuture<'_, Result<FsWriteReport, CtrlError>> {
+        let mut client = self.client.fs();
+        let machine = machine_id.to_owned();
+        let path_owned = path.to_owned();
+        let payload = data.to_vec();
+
+        Box::pin(async move {
+            let mut messages = Vec::with_capacity(1 + payload.len().div_ceil(FS_WRITE_CHUNK_BYTES));
+            messages.push(WriteRequest {
+                request: Some(write_request::Request::Start(WriteStart {
+                    machine: machine.clone(),
+                    path: path_owned.as_bytes().to_vec(),
+                    mode,
+                    size: Some(payload.len() as u64),
+                    user: None,
+                })),
+            });
+
+            let mut chunk_count = 0usize;
+            let mut max_chunk_bytes = 0usize;
+            for chunk in payload.chunks(FS_WRITE_CHUNK_BYTES) {
+                chunk_count += 1;
+                max_chunk_bytes = max_chunk_bytes.max(chunk.len());
+                messages.push(WriteRequest {
+                    request: Some(write_request::Request::Chunk(FsChunk {
+                        bytes: chunk.to_vec(),
+                    })),
+                });
+            }
+
+            let entry = client
+                .write(tokio_stream::iter(messages))
+                .await
+                .map_err(|s| CtrlError::BackendRpc {
+                    op: "Fs.Write",
+                    detail: s.to_string(),
+                })?
+                .into_inner();
+
+            Ok(FsWriteReport {
+                machine_id: machine,
+                path: path_owned,
+                bytes_written: entry.size.max(payload.len() as u64),
+                chunk_count,
+                max_chunk_bytes,
+            })
+        })
+    }
+
+    fn inside_tunnel_dialer(&self) -> Option<Arc<dyn InsideTunnelDialer>> {
+        Some(Arc::new(VirtaxInsideTunnelDialer::new(self.client.clone())))
+    }
+}
+
+/// Call counters and telemetry recorded by `InMemoryVirtaxBackend` for deterministic tests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BackendMetrics {
+    pub wake_calls: usize,
+    pub hibernate_calls: usize,
+    pub stop_calls: usize,
+    pub remove_machine_calls: usize,
+    pub capture_calls: usize,
+    pub pin_calls: usize,
+    pub unpin_calls: usize,
+    pub remove_point_calls: usize,
+    pub disk_copy_calls: usize,
+    pub remove_disk_calls: usize,
+    pub from_point_create_calls: usize,
+    pub resize_calls: usize,
+    pub point_operations: Vec<String>,
+    pub fs_write_chunks: Vec<usize>,
+}
+
+struct InMemoryState {
+    next_id: u64,
+    next_ip_host: u16,
+    event_seq: u64,
+    version: ClusterVersionInfo,
+    pool: PoolUsage,
+    default_overlay_ip: Option<Ipv4Addr>,
+    disks: HashMap<String, Disk>,
+    machines: HashMap<String, Placed>,
+    machine_disks: HashMap<String, Vec<String>>,
+    points: HashMap<String, Point>,
+    point_unready_until_wait: bool,
+    fail_drill_points: HashMap<String, String>,
+    fail_all_restore_drills: Option<String>,
+    fail_pre_copied_from_point: bool,
+    written_files: HashMap<(String, String), Vec<u8>>,
+    metrics: BackendMetrics,
+    tunnel_dialer: Option<Arc<dyn InsideTunnelDialer>>,
+    event_tx: broadcast::Sender<ClusterEvent>,
+}
+
+/// Deterministic in-memory Virtax cluster backend for unit and integration testing.
+#[derive(Clone)]
+pub struct InMemoryVirtaxBackend {
+    state: Arc<Mutex<InMemoryState>>,
+}
+
+impl std::fmt::Debug for InMemoryVirtaxBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryVirtaxBackend")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for InMemoryVirtaxBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryVirtaxBackend {
+    pub fn new() -> Self {
+        let (event_tx, _) = broadcast::channel(512);
+        Self {
+            state: Arc::new(Mutex::new(InMemoryState {
+                next_id: 1,
+                next_ip_host: 10,
+                event_seq: 1,
+                version: ClusterVersionInfo {
+                    build: "v0.1.20".to_owned(),
+                    rules: 10,
+                },
+                pool: PoolUsage {
+                    total_bytes: 64 * 1024 * 1024 * 1024,
+                    used_bytes: 8 * 1024 * 1024 * 1024,
+                    reserve_bytes: 4 * 1024 * 1024 * 1024,
+                },
+                default_overlay_ip: None,
+                disks: HashMap::new(),
+                machines: HashMap::new(),
+                machine_disks: HashMap::new(),
+                points: HashMap::new(),
+                point_unready_until_wait: true,
+                fail_drill_points: HashMap::new(),
+                fail_all_restore_drills: None,
+                fail_pre_copied_from_point: false,
+                written_files: HashMap::new(),
+                metrics: BackendMetrics::default(),
+                tunnel_dialer: None,
+                event_tx,
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InMemoryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_pool_usage(&self, usage: PoolUsage) {
+        self.lock().pool = usage;
+    }
+
+    pub fn set_default_overlay_ip(&self, ip: Option<Ipv4Addr>) {
+        self.lock().default_overlay_ip = ip;
+    }
+
+    pub fn set_fail_all_restore_drills(&self, reason: Option<String>) {
+        self.lock().fail_all_restore_drills = reason;
+    }
+
+    pub fn fail_restore_drill_for_point(&self, point_id: impl Into<String>, reason: impl Into<String>) {
+        self.lock()
+            .fail_drill_points
+            .insert(point_id.into(), reason.into());
+    }
+
+    pub fn set_fail_pre_copied_from_point(&self, fail: bool) {
+        self.lock().fail_pre_copied_from_point = fail;
+    }
+
+    pub fn set_inside_tunnel_dialer(&self, dialer: Option<Arc<dyn InsideTunnelDialer>>) {
+        self.lock().tunnel_dialer = dialer;
+    }
+
+    pub fn metrics(&self) -> BackendMetrics {
+        self.lock().metrics.clone()
+    }
+
+    pub fn written_file(&self, machine_id: &str, path: &str) -> Option<Vec<u8>> {
+        self.lock()
+            .written_files
+            .get(&(machine_id.to_owned(), path.to_owned()))
+            .cloned()
+    }
+
+    pub fn point_count(&self) -> usize {
+        self.lock().points.len()
+    }
+
+    pub fn machine_count(&self) -> usize {
+        self.lock().machines.len()
+    }
+
+    pub fn disk_count(&self) -> usize {
+        self.lock().disks.len()
+    }
+
+    pub fn insert_orphan_disk(&self, disk_id: &str, labels: BTreeMap<String, String>) {
+        let mut st = self.lock();
+        st.disks.insert(
+            disk_id.to_owned(),
+            Disk {
+                id: disk_id.to_owned(),
+                size: 512 * 1024 * 1024,
+                ready: true,
+                frozen: false,
+                name: disk_id.to_owned(),
+                labels: labels.into_iter().collect(),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn insert_raw_point(&self, point: Point) {
+        self.lock().points.insert(point.id.clone(), point);
+    }
+
+    pub fn set_machine_phase(&self, machine_id: &str, phase: Phase) {
+        let mut st = self.lock();
+        if let Some(m) = st.machines.get_mut(machine_id) {
+            let from = Phase::try_from(m.phase).unwrap_or(Phase::Stopped);
+            m.phase = phase as i32;
+            m.wanted = phase as i32;
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                at,
+                machine: machine_id.to_owned(),
+                from,
+                to: phase,
+            });
+        }
+    }
+}
+
+impl InMemoryState {
+    fn next_id(&mut self, prefix: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("{prefix}_{id:04}")
+    }
+
+    fn next_event_seq(&mut self) -> u64 {
+        let seq = self.event_seq;
+        self.event_seq += 1;
+        seq
+    }
+
+    fn alloc_ip(&mut self) -> Ipv4Addr {
+        if let Some(ip) = self.default_overlay_ip {
+            return ip;
+        }
+        let host = self.next_ip_host;
+        self.next_ip_host = self.next_ip_host.saturating_add(1);
+        let third = ((host / 250) % 250) as u8;
+        let fourth = ((host % 250) + 2) as u8;
+        Ipv4Addr::new(10, 64, third, fourth)
+    }
+
+    fn is_disk_in_use(&self, disk_id: &str) -> bool {
+        self.machine_disks
+            .values()
+            .any(|list| list.iter().any(|d| d == disk_id))
+            || self
+                .points
+                .values()
+                .any(|p| p.disks.iter().any(|pd| pd.disk == disk_id))
+    }
+}
+
+fn ready_err<T: Send + 'static>(err: CtrlError) -> BoxFuture<'static, Result<T, CtrlError>> {
+    Box::pin(async move { Err(err) })
+}
+
+fn labels_match(actual: &HashMap<String, String>, filter: &BTreeMap<String, String>) -> bool {
+    filter
+        .iter()
+        .all(|(k, v)| actual.get(k).is_some_and(|av| av == v))
+}
+
+impl VirtaxControlBackend for InMemoryVirtaxBackend {
+    fn cluster_version(&self) -> BoxFuture<'_, Result<ClusterVersionInfo, CtrlError>> {
+        let info = self.lock().version.clone();
+        Box::pin(async move { Ok(info) })
+    }
+
+    fn cluster_pool(&self) -> BoxFuture<'_, Result<PoolUsage, CtrlError>> {
+        let pool = self.lock().pool;
+        Box::pin(async move { Ok(pool) })
+    }
+
+    fn subscribe_events(
+        &self,
+        _after: Option<u64>,
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<ClusterEvent>, CtrlError>> {
+        let mut rx_bcast = self.lock().event_tx.subscribe();
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            while let Ok(ev) = rx_bcast.recv().await {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Box::pin(async move { Ok(rx) })
+    }
+
+    fn create_disk_from_image(
+        &self,
+        image: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let id = st.next_id("dsk");
+            let disk = Disk {
+                id: id.clone(),
+                size: 1024 * 1024 * 1024,
+                ready: true,
+                frozen: false,
+                name: name.unwrap_or_else(|| format!("img-{image}")),
+                labels: labels.into_iter().collect(),
+                ..Default::default()
+            };
+            st.disks.insert(id.clone(), disk.clone());
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::DiskReady { at, disk: id });
+            Ok(disk)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn copy_disk(
+        &self,
+        source_disk_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(src) = st.disks.get(source_disk_id).cloned() else {
+                return ready_err(CtrlError::DiskNotFound(source_disk_id.to_owned()));
+            };
+            if !src.ready {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Disk.Copy",
+                    detail: format!("source disk {source_disk_id} is not ready"),
+                });
+            }
+            st.metrics.disk_copy_calls += 1;
+            let id = st.next_id("dsk");
+            let disk = Disk {
+                id: id.clone(),
+                size: src.size,
+                ready: true,
+                frozen: false,
+                name: name.unwrap_or_else(|| format!("copy-{}", src.id)),
+                labels: labels.into_iter().collect(),
+                ..Default::default()
+            };
+            st.disks.insert(id.clone(), disk.clone());
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::DiskReady { at, disk: id });
+            Ok(disk)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn wait_disk_ready(&self, disk_id: &str) -> BoxFuture<'_, Result<Disk, CtrlError>> {
+        let res = self
+            .lock()
+            .disks
+            .get(disk_id)
+            .cloned()
+            .ok_or_else(|| CtrlError::DiskNotFound(disk_id.to_owned()));
+        Box::pin(async move { res })
+    }
+
+    fn list_disks(
+        &self,
+        unused: Option<bool>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Disk>, CtrlError>> {
+        let res = {
+            let st = self.lock();
+            let mut out: Vec<Disk> = st
+                .disks
+                .values()
+                .filter(|d| labels_match(&d.labels, &labels))
+                .filter(|d| match unused {
+                    Some(true) => !st.is_disk_in_use(&d.id),
+                    Some(false) => st.is_disk_in_use(&d.id),
+                    None => true,
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            out
+        };
+        Box::pin(async move { Ok(res) })
+    }
+
+    fn remove_disk(&self, disk_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            if st.is_disk_in_use(disk_id) {
+                Err(CtrlError::BackendRpc {
+                    op: "Disk.Remove",
+                    detail: format!("disk {disk_id} is still in use"),
+                })
+            } else if st.disks.remove(disk_id).is_some() {
+                st.metrics.remove_disk_calls += 1;
+                Ok(())
+            } else {
+                Err(CtrlError::DiskNotFound(disk_id.to_owned()))
+            }
+        };
+        Box::pin(async move { res })
+    }
+
+    fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let (cpus, memory, boot_disk_id, from_point_id) = match &spec.source {
+                MachineSource::OciDisk {
+                    disk_id,
+                    cpus,
+                    memory_bytes,
+                } => {
+                    if !st.disks.contains_key(disk_id) {
+                        return ready_err(CtrlError::DiskNotFound(disk_id.clone()));
+                    }
+                    (*cpus, *memory_bytes, disk_id.clone(), None)
+                }
+                MachineSource::FromPoint { point_id, disk_id } => {
+                    let Some(pt) = st.points.get(point_id).cloned() else {
+                        return ready_err(CtrlError::PointNotFound(point_id.clone()));
+                    };
+                    if !pt.ready {
+                        return ready_err(CtrlError::PointNotReady {
+                            point_id: point_id.clone(),
+                            reason: "point is not ready".to_owned(),
+                        });
+                    }
+                    let Some(disk) = st.disks.get(disk_id).cloned() else {
+                        return ready_err(CtrlError::DiskNotFound(disk_id.clone()));
+                    };
+                    if st.fail_pre_copied_from_point
+                        && disk.labels.get(LABEL_ROLE).map(String::as_str) == Some("disk-bank")
+                    {
+                        return ready_err(CtrlError::BackendRpc {
+                            op: "Machine.Create",
+                            detail: "pre-copied disk-bank disk rejected by FromPoint".to_owned(),
+                        });
+                    }
+                    st.metrics.from_point_create_calls += 1;
+                    let (cpus, mem) = pt
+                        .shape
+                        .as_ref()
+                        .map(|s| (s.cpus.max(1), s.memory.max(128 * 1024 * 1024)))
+                        .unwrap_or((DEFAULT_MACHINE_CPUS, DEFAULT_MACHINE_MEMORY_BYTES));
+                    (cpus, mem, disk_id.clone(), Some(point_id.clone()))
+                }
+            };
+
+            let id = st.next_id("mch");
+            let ip = st.alloc_ip();
+            let block_dev = Device {
+                kind: Some(device::Kind::Block(
+                    sluice_proto::pb::virtax::machine::BlockDevice {
+                        name: "vda".to_owned(),
+                        disk: boot_disk_id.clone(),
+                        mount_at: None,
+                    },
+                )),
+            };
+            let net_dev = Device {
+                kind: Some(device::Kind::Net(NetDevice {
+                    name: "eth0".to_owned(),
+                    network: spec.network_id,
+                    address: Some(ip.to_string()),
+                    egress: Some(to_virtax_egress(&spec.egress)),
+                    names: Vec::new(),
+                    scope: None,
+                })),
+            };
+            let placed = Placed {
+                id: id.clone(),
+                shape: Some(Shape {
+                    cpus,
+                    memory,
+                    most: None,
+                    kind: 0,
+                    devices: vec![block_dev, net_dev],
+                }),
+                on: spec.on_worker.or_else(|| Some("worker-0".to_owned())),
+                phase: Phase::Stopped as i32,
+                wanted: Phase::Stopped as i32,
+                name: spec.name,
+                labels: spec.labels.into_iter().collect(),
+                tags: spec.tags,
+                from: from_point_id,
+                ..Default::default()
+            };
+            st.machine_disks.insert(id.clone(), vec![boot_disk_id]);
+            st.machines.insert(id.clone(), placed.clone());
+            let at = st.next_event_seq();
+            let _ = st
+                .event_tx
+                .send(ClusterEvent::MachineCreated { at, machine: id });
+            Ok(placed)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn get_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let res = self
+            .lock()
+            .machines
+            .get(machine_id)
+            .cloned()
+            .ok_or_else(|| CtrlError::MachineNotFound(machine_id.to_owned()));
+        Box::pin(async move { res })
+    }
+
+    fn list_machines(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Placed>, CtrlError>> {
+        let res = {
+            let st = self.lock();
+            let mut out: Vec<Placed> = st
+                .machines
+                .values()
+                .filter(|m| labels_match(&m.labels, &labels))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            out
+        };
+        Box::pin(async move { Ok(res) })
+    }
+
+    fn start_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get(machine_id).cloned() else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            if let Some(ref origin) = m.from {
+                if let Some(reason) = st.fail_drill_points.get(origin).cloned() {
+                    return ready_err(CtrlError::BackendRpc {
+                        op: "Machine.Start",
+                        detail: reason,
+                    });
+                }
+                if m.labels.get(LABEL_ROLE).map(String::as_str) == Some("drill")
+                    && let Some(reason) = st.fail_all_restore_drills.clone()
+                {
+                    return ready_err(CtrlError::BackendRpc {
+                        op: "Machine.Start",
+                        detail: reason,
+                    });
+                }
+            }
+            let from = Phase::try_from(m.phase).unwrap_or(Phase::Stopped);
+            if let Some(entry) = st.machines.get_mut(machine_id) {
+                entry.phase = Phase::Running as i32;
+                entry.wanted = Phase::Running as i32;
+            }
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                at,
+                machine: machine_id.to_owned(),
+                from,
+                to: Phase::Running,
+            });
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn stop_machine(
+        &self,
+        machine_id: &str,
+        _force: bool,
+        _grace_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get_mut(machine_id) else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            let from = Phase::try_from(m.phase).unwrap_or(Phase::Stopped);
+            m.phase = Phase::Stopped as i32;
+            m.wanted = Phase::Stopped as i32;
+            st.metrics.stop_calls += 1;
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                at,
+                machine: machine_id.to_owned(),
+                from,
+                to: Phase::Stopped,
+            });
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn hibernate_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get_mut(machine_id) else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            let from = Phase::try_from(m.phase).unwrap_or(Phase::Running);
+            m.phase = Phase::Hibernated as i32;
+            m.wanted = Phase::Hibernated as i32;
+            st.metrics.hibernate_calls += 1;
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                at,
+                machine: machine_id.to_owned(),
+                from,
+                to: Phase::Hibernated,
+            });
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn wake_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get_mut(machine_id) else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            let from = Phase::try_from(m.phase).unwrap_or(Phase::Hibernated);
+            m.phase = Phase::Running as i32;
+            m.wanted = Phase::Running as i32;
+            st.metrics.wake_calls += 1;
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                at,
+                machine: machine_id.to_owned(),
+                from,
+                to: Phase::Running,
+            });
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn remove_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Vec<String>, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            if st.machines.remove(machine_id).is_none() {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            }
+            st.metrics.remove_machine_calls += 1;
+            let left = st.machine_disks.remove(machine_id).unwrap_or_default();
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::MachineRemoved {
+                at,
+                machine: machine_id.to_owned(),
+            });
+            Ok(left)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn resize_machine(
+        &self,
+        machine_id: &str,
+        cpus: Option<u32>,
+        memory_bytes: Option<u64>,
+    ) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get_mut(machine_id) else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            if let Some(shape) = m.shape.as_mut() {
+                if let Some(c) = cpus {
+                    shape.cpus = c;
+                }
+                if let Some(mem) = memory_bytes {
+                    shape.memory = mem;
+                }
+            }
+            let updated = m.clone();
+            st.metrics.resize_calls += 1;
+            Ok(updated)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn capture_point(
+        &self,
+        machine_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(m) = st.machines.get(machine_id).cloned() else {
+                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            st.metrics.capture_calls += 1;
+            let pt_id = st.next_id("pnt");
+            let frozen_disk_id = st.next_id("dsk_frz");
+            let mut disk_labels = labels.clone();
+            disk_labels.insert(LABEL_ROLE.to_owned(), "point-frozen".to_owned());
+            let frozen_disk = Disk {
+                id: frozen_disk_id.clone(),
+                size: 1024 * 1024 * 1024,
+                ready: !st.point_unready_until_wait,
+                frozen: true,
+                name: format!("frozen-{pt_id}"),
+                labels: disk_labels.into_iter().collect(),
+                ..Default::default()
+            };
+            st.disks.insert(frozen_disk_id.clone(), frozen_disk);
+
+            let point = Point {
+                id: pt_id.clone(),
+                of: machine_id.to_owned(),
+                shape: m.shape,
+                disks: vec![PointDisk {
+                    name: "vda".to_owned(),
+                    disk: frozen_disk_id,
+                }],
+                ready: !st.point_unready_until_wait,
+                name: name.unwrap_or_else(|| pt_id.clone()),
+                labels: labels.into_iter().collect(),
+                ..Default::default()
+            };
+            st.points.insert(pt_id.clone(), point.clone());
+            st.metrics.point_operations.push(format!("capture:{pt_id}"));
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::PointCaptured {
+                at,
+                point: pt_id,
+                of: machine_id.to_owned(),
+            });
+            Ok(point)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn wait_point_ready(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(mut pt) = st.points.get(point_id).cloned() else {
+                return ready_err(CtrlError::PointNotFound(point_id.to_owned()));
+            };
+            pt.ready = true;
+            for pd in &pt.disks {
+                if let Some(d) = st.disks.get_mut(&pd.disk) {
+                    d.ready = true;
+                }
+            }
+            st.points.insert(point_id.to_owned(), pt.clone());
+            st.metrics.point_operations.push(format!("ready:{point_id}"));
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::PointReady {
+                at,
+                point: pt.id.clone(),
+                of: pt.of.clone(),
+            });
+            Ok(pt)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn pin_point(
+        &self,
+        point_id: &str,
+        workers: Vec<String>,
+    ) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(pt) = st.points.get_mut(point_id) else {
+                return ready_err(CtrlError::PointNotFound(point_id.to_owned()));
+            };
+            let on = if workers.is_empty() {
+                vec!["worker-0".to_owned()]
+            } else {
+                workers.clone()
+            };
+            pt.pinned = Some(Pinned {
+                workers: on.len() as u32,
+                on,
+                waiting: None,
+                to: workers,
+            });
+            let cloned = pt.clone();
+            st.metrics.pin_calls += 1;
+            st.metrics.point_operations.push(format!("pin:{point_id}"));
+            Ok(cloned)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn unpin_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(pt) = st.points.get_mut(point_id) else {
+                return ready_err(CtrlError::PointNotFound(point_id.to_owned()));
+            };
+            pt.pinned = None;
+            let cloned = pt.clone();
+            st.metrics.unpin_calls += 1;
+            st.metrics.point_operations.push(format!("unpin:{point_id}"));
+            Ok(cloned)
+        };
+        Box::pin(async move { res })
+    }
+
+    fn get_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
+        let res = self
+            .lock()
+            .points
+            .get(point_id)
+            .cloned()
+            .ok_or_else(|| CtrlError::PointNotFound(point_id.to_owned()));
+        Box::pin(async move { res })
+    }
+
+    fn list_points(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<Vec<Point>, CtrlError>> {
+        let res = {
+            let st = self.lock();
+            let mut out: Vec<Point> = st
+                .points
+                .values()
+                .filter(|p| labels_match(&p.labels, &labels))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            out
+        };
+        Box::pin(async move { Ok(res) })
+    }
+
+    fn remove_point(&self, point_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let res = {
+            let mut st = self.lock();
+            let Some(pt) = st.points.get(point_id).cloned() else {
+                return ready_err(CtrlError::PointNotFound(point_id.to_owned()));
+            };
+            if pt.pinned.is_some() {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Point.Remove",
+                    detail: format!("point {point_id} is still pinned; unpin first"),
+                });
+            }
+            st.points.remove(point_id);
+            st.metrics.remove_point_calls += 1;
+            st.metrics.point_operations.push(format!("remove:{point_id}"));
+            let at = st.next_event_seq();
+            let _ = st.event_tx.send(ClusterEvent::PointRemoved {
+                at,
+                point: pt.id,
+                of: pt.of,
+            });
+            Ok(())
+        };
+        Box::pin(async move { res })
+    }
+
+    fn write_file_chunked(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        _mode: Option<u32>,
+    ) -> BoxFuture<'_, Result<FsWriteReport, CtrlError>> {
+        let machine = machine_id.to_owned();
+        let path_owned = path.to_owned();
+        let bytes = data.to_vec();
+        let res = {
+            let mut st = self.lock();
+            if !st.machines.contains_key(&machine) {
+                Err(CtrlError::MachineNotFound(machine))
+            } else {
+                let mut reassembled = Vec::with_capacity(bytes.len());
+                let mut chunk_count = 0usize;
+                let mut max_chunk_bytes = 0usize;
+                for chunk in bytes.chunks(FS_WRITE_CHUNK_BYTES) {
+                    chunk_count += 1;
+                    max_chunk_bytes = max_chunk_bytes.max(chunk.len());
+                    st.metrics.fs_write_chunks.push(chunk.len());
+                    reassembled.extend_from_slice(chunk);
+                }
+                let written = reassembled.len() as u64;
+                st.written_files
+                    .insert((machine.clone(), path_owned.clone()), reassembled);
+                Ok(FsWriteReport {
+                    machine_id: machine,
+                    path: path_owned,
+                    bytes_written: written,
+                    chunk_count,
+                    max_chunk_bytes,
+                })
+            }
+        };
+        Box::pin(async move { res })
+    }
+
+    fn inside_tunnel_dialer(&self) -> Option<Arc<dyn InsideTunnelDialer>> {
+        self.lock().tunnel_dialer.clone()
+    }
+}
