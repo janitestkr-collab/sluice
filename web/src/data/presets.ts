@@ -1,0 +1,133 @@
+import type { ServiceSpec } from '../types/sluice';
+
+export const SERVICE_PRESETS: Record<string, ServiceSpec> = {
+  'payments-grpc': {
+    name: 'payments-grpc',
+    match_rule: {
+      type: 'host_and_path',
+      host: 'payments.internal',
+      prefix: '/payments.v1',
+    },
+    protocol: 'h2c_grpc',
+    app_port: 8080,
+    network_id: 'net_payments_prod',
+    egress_mode: { mode: 'none' },
+    health_probe: {
+      probe: { kind: 'grpc', service: 'payments.v1.Health' },
+      interval_ms: 1000,
+      timeout_ms: 500,
+    },
+    drain: {
+      drain_timeout_ms: 15000,
+      h2_goaway_grace_ms: 250,
+    },
+    scale: {
+      min_replicas: 1,
+      max_replicas: 6,
+      target_concurrency: 8,
+      disk_bank_size: 2,
+      idle_hibernate_after_s: 300,
+      max_held_requests: 256,
+      hold_timeout_ms: 5000,
+      max_concurrent_forks: 2,
+    },
+    canary_slo: {
+      window_s: 10,
+      min_samples: 20,
+      max_5xx_ratio: 0.02,
+      max_p99_ms: 500,
+      auto_rollback: true,
+    },
+    max_retained_points: 3,
+    transport: 'direct_overlay',
+  },
+  'ledger-ws': {
+    name: 'ledger-ws',
+    match_rule: {
+      type: 'host',
+      host: 'ledger.internal',
+    },
+    protocol: 'auto_http',
+    app_port: 8443,
+    network_id: 'net_ledger_prod',
+    egress_mode: { mode: 'none' },
+    health_probe: {
+      probe: { kind: 'http', path: '/healthz' },
+      interval_ms: 1500,
+      timeout_ms: 600,
+    },
+    drain: {
+      drain_timeout_ms: 30000,
+      h2_goaway_grace_ms: 500,
+    },
+    scale: {
+      min_replicas: 2,
+      max_replicas: 8,
+      target_concurrency: 12,
+      disk_bank_size: 3,
+      idle_hibernate_after_s: 600,
+      max_held_requests: 512,
+      hold_timeout_ms: 6000,
+      max_concurrent_forks: 2,
+    },
+    canary_slo: {
+      window_s: 15,
+      min_samples: 30,
+      max_5xx_ratio: 0.01,
+      max_p99_ms: 350,
+      auto_rollback: true,
+    },
+    max_retained_points: 2,
+    transport: 'direct_overlay',
+  },
+  'edge-api': {
+    name: 'edge-api',
+    match_rule: {
+      type: 'listen_port',
+      port: 8081,
+    },
+    protocol: 'http1',
+    app_port: 8081,
+    network_id: 'net_edge_dmz',
+    egress_mode: {
+      mode: 'rules',
+      rules: [
+        {
+          cidr: '10.64.0.0/16',
+          protocol: 'tcp',
+          port_start: 443,
+          port_end: 443,
+          allow: true,
+        },
+      ],
+    },
+    health_probe: {
+      probe: { kind: 'tcp' },
+      interval_ms: 1000,
+      timeout_ms: 400,
+    },
+    drain: {
+      drain_timeout_ms: 10000,
+      h2_goaway_grace_ms: 250,
+    },
+    scale: {
+      min_replicas: 1,
+      max_replicas: 4,
+      target_concurrency: 16,
+      disk_bank_size: 2,
+      idle_hibernate_after_s: 180,
+      max_held_requests: 128,
+      hold_timeout_ms: 4000,
+      max_concurrent_forks: 2,
+    },
+    canary_slo: {
+      window_s: 10,
+      min_samples: 20,
+      max_5xx_ratio: 0.05,
+      max_p99_ms: 600,
+      auto_rollback: true,
+    },
+    max_retained_points: 2,
+    transport: 'inside_tunnel',
+  },
+};
