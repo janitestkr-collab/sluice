@@ -93,7 +93,7 @@ export function switchRoutingEngine(
             }
           : r,
       ),
-      receipts: [...prev.receipts.slice(-9), newReceipt],
+      receipts: [...prev.receipts.slice(-11), newReceipt],
       cliCommand: `vx route update ${serviceName} --target mch_green_01`,
       lastActionSummary: 'Stock vx route swaps routes without draining active streams.',
     };
@@ -184,7 +184,7 @@ export function triggerCutoverAction(
       ],
       continuityTicks: updatedTicks,
       receipts: [
-        ...prev.receipts.slice(-8),
+        ...prev.receipts.slice(-10),
         {
           id: `r-cut-${prev.receipts.length + 1}`,
           time: time1,
@@ -321,7 +321,7 @@ export function triggerBurst300Action(
         },
       ],
       receipts: [
-        ...prev.receipts.slice(-8),
+        ...prev.receipts.slice(-10),
         {
           id: `r-burst-${prev.receipts.length + 1}`,
           time: t1,
@@ -464,7 +464,7 @@ export function triggerCanaryFaultAction(
         },
       ],
       receipts: [
-        ...prev.receipts.slice(-8),
+        ...prev.receipts.slice(-10),
         {
           id: `r-can-${prev.receipts.length + 1}`,
           time: t1,
@@ -569,7 +569,7 @@ export function triggerHibernateWakeAction(
         },
       ],
       receipts: [
-        ...prev.receipts.slice(-8),
+        ...prev.receipts.slice(-10),
         {
           id: `r-wake-${prev.receipts.length + 1}`,
           time: t1,

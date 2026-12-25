@@ -37,11 +37,16 @@ export function CopyButton({ text, label, variant = 'console' }: CopyButtonProps
   return (
     <button
       type="button"
-      className={variant === 'console' ? 'btn-console' : 'btn-secondary'}
+      className={
+        variant === 'console'
+          ? `btn-console btn-press-sm${copied ? ' is-copied' : ''}`
+          : `btn-secondary btn-press-sm${copied ? ' is-copied' : ''}`
+      }
       onClick={handleCopy}
       aria-label={copied ? `Copied: ${label}` : label}
+      data-copied={copied ? 'true' : undefined}
     >
-      {copied ? <CheckIcon /> : <CopyIcon />}
+      {copied ? <CheckIcon draw /> : <CopyIcon />}
       <span>{copied ? 'Copied' : 'Copy'}</span>
     </button>
   );

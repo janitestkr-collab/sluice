@@ -150,38 +150,66 @@
     "initialReceipts": [
       {
         "id": "r-1",
+        "time": "14:02:10.812",
+        "tag": "HOLD_GATE",
+        "tone": "primary",
+        "message": "0 queued, DirectOverlay armed"
+      },
+      {
+        "id": "r-2",
+        "time": "14:02:10.944",
+        "tag": "DRILL_OK",
+        "tone": "primary",
+        "message": "pt_v2_004 restore drill 212ms"
+      },
+      {
+        "id": "r-3",
         "time": "14:02:11.004",
         "tag": "ARC_SWAP",
         "tone": "primary",
         "message": "v1->v2 atomic 0.4ms"
       },
       {
-        "id": "r-2",
+        "id": "r-4",
         "time": "14:02:11.009",
         "tag": "DRAIN",
-        "tone": "primary",
-        "message": "mch_blue_01 14->0 ok"
-      },
-      {
-        "id": "r-3",
-        "time": "14:02:11.218",
-        "tag": "WHOIS_OK",
-        "tone": "primary",
-        "message": "mch_burst_02 214ms"
-      },
-      {
-        "id": "r-4",
-        "time": "14:02:11.240",
-        "tag": "COW_IOCTL",
-        "tone": "primary",
-        "message": "4.8x shared (142 MiB)"
+        "tone": "amber",
+        "message": "mch_blue_01 GOAWAY 14->0 draining"
       },
       {
         "id": "r-5",
+        "time": "14:02:11.142",
+        "tag": "DRAIN",
+        "tone": "primary",
+        "message": "mch_blue_01 14->0 ok (0 drops)"
+      },
+      {
+        "id": "r-6",
+        "time": "14:02:11.218",
+        "tag": "WHOIS_OK",
+        "tone": "primary",
+        "message": "mch_burst_02 peer verified 214ms"
+      },
+      {
+        "id": "r-7",
+        "time": "14:02:11.240",
+        "tag": "COW_IOCTL",
+        "tone": "primary",
+        "message": "ABI v2 79.2% CoW shared (640 MiB)"
+      },
+      {
+        "id": "r-8",
+        "time": "14:02:11.275",
+        "tag": "POOL_CAP",
+        "tone": "primary",
+        "message": "DiskBank 2/2 warm slots pinned"
+      },
+      {
+        "id": "r-9",
         "time": "14:02:11.301",
         "tag": "EBPF_DROP",
         "tone": "primary",
-        "message": "egress=none blocked=1"
+        "message": "VIRTAX_DROPS egress=none drops=0"
       }
     ],
     "cutoverCli": "sluice cutover payments-grpc --to rev_v2"

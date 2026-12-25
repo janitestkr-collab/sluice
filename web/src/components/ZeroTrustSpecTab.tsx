@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { SERVICE_PRESETS } from '../data/presets';
+import { useSlidingCapsule } from '../lib/motion';
 import { parseReceiptJson } from '../lib/receiptLoader';
 import {
   validateServiceSpecJson,
@@ -8,6 +9,7 @@ import {
 import type { ServiceSpec, WorkbenchBundle } from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import { UploadIcon } from './Icons';
+import { MatteSelect, type DropdownOption } from './ServiceDropdown';
 
 export interface ClusterConnectionState {
   status: 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -29,6 +31,23 @@ interface ZeroTrustSpecTabProps {
   onLoadReceiptBundle: (bundle: WorkbenchBundle) => void;
   onRestoreFixture: () => void;
 }
+
+const PROTOCOL_OPTIONS: DropdownOption[] = [
+  { value: 'h2c_grpc', label: 'h2c_grpc' },
+  { value: 'auto_http', label: 'auto_http' },
+  { value: 'http1', label: 'http1' },
+];
+
+const TRANSPORT_OPTIONS: DropdownOption[] = [
+  { value: 'direct_overlay', label: 'direct_overlay' },
+  { value: 'inside_tunnel', label: 'inside_tunnel' },
+];
+
+const EGRESS_OPTIONS: DropdownOption[] = [
+  { value: 'none', label: 'none (zero-trust)' },
+  { value: 'rules', label: 'rules' },
+  { value: 'all', label: 'all' },
+];
 
 export function ZeroTrustSpecTab({
   bundle,
@@ -55,6 +74,10 @@ export function ZeroTrustSpecTab({
   } | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const presetTrackRef = useRef<HTMLDivElement | null>(null);
+
+  const parsedSpec = specValidation.parsed;
+  useSlidingCapsule(presetTrackRef, parsedSpec?.name ?? 'payments-grpc');
 
   function handlePresetSelect(presetKey: string) {
     const preset = SERVICE_PRESETS[presetKey];
@@ -123,8 +146,6 @@ export function ZeroTrustSpecTab({
     }
   }
 
-  const parsedSpec = specValidation.parsed;
-
   return (
     <div className="tab-panel-inner">
       <section className="hero-header" aria-labelledby="spec-tab-heading">
@@ -149,7 +170,7 @@ export function ZeroTrustSpecTab({
                   onConnectCluster(urlInput, tokenInput);
                 }
               }}
-              className="panel-column"
+              className="form-stack"
             >
               <div className="field-group">
                 <label className="field-label" htmlFor="cluster-url-input">
@@ -191,7 +212,7 @@ export function ZeroTrustSpecTab({
               <div className="action-row">
                 <button
                   type="submit"
-                  className="btn-secondary"
+                  className="btn-secondary btn-press-md"
                   disabled={clusterState.status === 'connecting'}
                 >
                   {clusterState.status === 'connected'
@@ -243,8 +264,8 @@ export function ZeroTrustSpecTab({
             >
               <span className="field-label">Drop a verbatim sluice.proof.v1 JSON file here</span>
               <span className="field-hint">
-                Replaces burst scaling, /dev/virtax-control CoW density, and receipt stream telemetry
-                directly in the browser.
+                Replaces burst scaling, /dev/virtax-control CoW density, and receipt stream
+                telemetry directly in the browser.
               </span>
               <input
                 ref={fileInputRef}
@@ -263,19 +284,23 @@ export function ZeroTrustSpecTab({
               <div className="action-row">
                 <button
                   type="button"
-                  className="btn-secondary"
+                  className="btn-secondary btn-press-md"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <UploadIcon />
                   <span>Load receipt JSON</span>
                 </button>
-                <button type="button" className="btn-secondary" onClick={handleExportReceipt}>
+                <button
+                  type="button"
+                  className="btn-secondary btn-press-md"
+                  onClick={handleExportReceipt}
+                >
                   Export active JSON
                 </button>
                 {bundle.provenance !== 'pre_kvm_fixture' ? (
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className="btn-secondary btn-press-md"
                     onClick={() => {
                       onRestoreFixture();
                       setReceiptFeedback({
@@ -335,12 +360,17 @@ export function ZeroTrustSpecTab({
             <CopyButton text={specText} label="Copy ServiceSpec JSON" variant="secondary" />
           </div>
 
-          <div className="action-row" role="group" aria-label="ServiceSpec presets">
+          <div
+            ref={presetTrackRef}
+            className="segmented-control capsule-track preset-track"
+            role="group"
+            aria-label="ServiceSpec presets"
+          >
             {Object.keys(SERVICE_PRESETS).map((key) => (
               <button
                 key={key}
                 type="button"
-                className="btn-secondary"
+                className="segment-btn btn-press-md"
                 aria-pressed={parsedSpec?.name === key}
                 onClick={() => handlePresetSelect(key)}
               >
@@ -352,55 +382,50 @@ export function ZeroTrustSpecTab({
           {parsedSpec ? (
             <div className="quick-fields">
               <div className="field-group">
-                <label className="field-label" htmlFor="spec-protocol">
+                <span className="field-label" id="spec-protocol-label">
                   Protocol
-                </label>
-                <select
+                </span>
+                <MatteSelect
                   id="spec-protocol"
-                  className="text-input"
+                  labelId="spec-protocol-label"
                   value={parsedSpec.protocol}
-                  onChange={(e) =>
+                  options={PROTOCOL_OPTIONS}
+                  onChange={(val) =>
                     updateSpecField((draft) => {
-                      draft.protocol = e.target.value as ServiceSpec['protocol'];
+                      draft.protocol = val as ServiceSpec['protocol'];
                     })
                   }
-                >
-                  <option value="h2c_grpc">h2c_grpc</option>
-                  <option value="auto_http">auto_http</option>
-                  <option value="http1">http1</option>
-                </select>
+                />
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="spec-transport">
+                <span className="field-label" id="spec-transport-label">
                   Transport
-                </label>
-                <select
+                </span>
+                <MatteSelect
                   id="spec-transport"
-                  className="text-input"
+                  labelId="spec-transport-label"
                   value={parsedSpec.transport}
-                  onChange={(e) =>
+                  options={TRANSPORT_OPTIONS}
+                  onChange={(val) =>
                     updateSpecField((draft) => {
-                      draft.transport = e.target.value as ServiceSpec['transport'];
+                      draft.transport = val as ServiceSpec['transport'];
                     })
                   }
-                >
-                  <option value="direct_overlay">direct_overlay</option>
-                  <option value="inside_tunnel">inside_tunnel</option>
-                </select>
+                />
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="spec-egress">
+                <span className="field-label" id="spec-egress-label">
                   Egress policy
-                </label>
-                <select
+                </span>
+                <MatteSelect
                   id="spec-egress"
-                  className="text-input"
+                  labelId="spec-egress-label"
                   value={parsedSpec.egress_mode.mode}
-                  onChange={(e) =>
+                  options={EGRESS_OPTIONS}
+                  onChange={(mode) =>
                     updateSpecField((draft) => {
-                      const mode = e.target.value;
                       if (mode === 'none') draft.egress_mode = { mode: 'none' };
                       else if (mode === 'all') draft.egress_mode = { mode: 'all' };
                       else {
@@ -419,11 +444,7 @@ export function ZeroTrustSpecTab({
                       }
                     })
                   }
-                >
-                  <option value="none">none (zero-trust)</option>
-                  <option value="rules">rules</option>
-                  <option value="all">all</option>
-                </select>
+                />
               </div>
             </div>
           ) : null}
@@ -480,7 +501,7 @@ export function ZeroTrustSpecTab({
           <div className="action-row">
             <button
               type="button"
-              className="btn-secondary"
+              className="btn-secondary btn-press-md"
               disabled={!specValidation.valid || !parsedSpec}
               onClick={() => {
                 if (!parsedSpec) return;
@@ -497,7 +518,7 @@ export function ZeroTrustSpecTab({
             {clusterState.status === 'connected' ? (
               <button
                 type="button"
-                className="btn-secondary"
+                className="btn-secondary btn-press-md"
                 disabled={!specValidation.valid}
                 onClick={() => void handlePushCluster()}
               >
