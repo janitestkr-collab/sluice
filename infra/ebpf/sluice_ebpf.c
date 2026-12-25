@@ -125,6 +125,13 @@ static int attach_one_tcx(struct bpf_program *prog, unsigned int ifindex,
 	return 0;
 }
 
+struct iface_attach_plan {
+	const char *name;
+	unsigned int ifindex;
+	char ingress_pin[PATH_MAX];
+	char egress_pin[PATH_MAX];
+};
+
 static int cmd_attach(int argc, char **argv)
 {
 	const char *obj_path = NULL;
@@ -160,9 +167,51 @@ static int cmd_attach(int argc, char **argv)
 		return 2;
 	}
 
+	char stats_pin[PATH_MAX];
+	char global_pin[PATH_MAX];
+	int n_stats = snprintf(stats_pin, sizeof(stats_pin), "%s/sluice_rst_stats", pin_dir);
+	int n_global = snprintf(global_pin, sizeof(global_pin), "%s/sluice_rst_global", pin_dir);
+	if (n_stats < 0 || (size_t)n_stats >= sizeof(stats_pin) ||
+	    n_global < 0 || (size_t)n_global >= sizeof(global_pin)) {
+		fprintf(stderr, "sluice-ebpf: pin_dir path too long: %s\n", pin_dir);
+		return 1;
+	}
+
+	/* Pre-validate all target interfaces and pin paths before pinning any object. */
+	struct iface_attach_plan *plans = calloc(iface_count, sizeof(*plans));
+	if (!plans) {
+		fprintf(stderr, "sluice-ebpf: out of memory\n");
+		return 1;
+	}
+
+	for (size_t i = 0; i < iface_count; i++) {
+		unsigned int ifindex = if_nametoindex(ifaces[i]);
+		if (ifindex == 0) {
+			fprintf(stderr, "sluice-ebpf: interface %s not found: %s\n",
+				ifaces[i], strerror(errno));
+			free(plans);
+			return 1;
+		}
+		char safe_if[IF_NAMESIZE + 8];
+		sanitize_name(ifaces[i], safe_if, sizeof(safe_if));
+		int n_in = snprintf(plans[i].ingress_pin, sizeof(plans[i].ingress_pin),
+				    "%s/link_%s_ingress", pin_dir, safe_if);
+		int n_eg = snprintf(plans[i].egress_pin, sizeof(plans[i].egress_pin),
+				    "%s/link_%s_egress", pin_dir, safe_if);
+		if (n_in < 0 || (size_t)n_in >= sizeof(plans[i].ingress_pin) ||
+		    n_eg < 0 || (size_t)n_eg >= sizeof(plans[i].egress_pin)) {
+			fprintf(stderr, "sluice-ebpf: link pin path too long for %s\n", ifaces[i]);
+			free(plans);
+			return 1;
+		}
+		plans[i].name = ifaces[i];
+		plans[i].ifindex = ifindex;
+	}
+
 	int err = ensure_dir(pin_dir);
 	if (err != 0) {
 		fprintf(stderr, "sluice-ebpf: mkdir %s failed: %s\n", pin_dir, strerror(-err));
+		free(plans);
 		return 1;
 	}
 
@@ -170,14 +219,17 @@ static int cmd_attach(int argc, char **argv)
 	if (!obj) {
 		fprintf(stderr, "sluice-ebpf: bpf_object__open_file(%s) failed: %s\n",
 			obj_path, strerror(errno));
+		free(plans);
 		return 1;
 	}
+
+	const char *pinned_paths[2 + MAX_IFACES * 2];
+	size_t pinned_count = 0;
 
 	err = bpf_object__load(obj);
 	if (err != 0) {
 		fprintf(stderr, "sluice-ebpf: bpf_object__load failed: %s\n", strerror(-err));
-		bpf_object__close(obj);
-		return 1;
+		goto fail;
 	}
 
 	struct bpf_map *stats_map = bpf_object__find_map_by_name(obj, "sluice_rst_stats");
@@ -188,19 +240,7 @@ static int cmd_attach(int argc, char **argv)
 	if (!stats_map || !global_map || !prog_in || (attach_egress && !prog_eg)) {
 		fprintf(stderr, "sluice-ebpf: required maps or TCX programs missing in %s\n",
 			obj_path);
-		bpf_object__close(obj);
-		return 1;
-	}
-
-	char stats_pin[PATH_MAX];
-	char global_pin[PATH_MAX];
-	int n_stats = snprintf(stats_pin, sizeof(stats_pin), "%s/sluice_rst_stats", pin_dir);
-	int n_global = snprintf(global_pin, sizeof(global_pin), "%s/sluice_rst_global", pin_dir);
-	if (n_stats < 0 || (size_t)n_stats >= sizeof(stats_pin) ||
-	    n_global < 0 || (size_t)n_global >= sizeof(global_pin)) {
-		fprintf(stderr, "sluice-ebpf: pin_dir path too long: %s\n", pin_dir);
-		bpf_object__close(obj);
-		return 1;
+		goto fail;
 	}
 
 	(void)unlink(stats_pin);
@@ -208,70 +248,47 @@ static int cmd_attach(int argc, char **argv)
 
 	if ((err = bpf_map__pin(stats_map, stats_pin)) != 0) {
 		fprintf(stderr, "sluice-ebpf: failed to pin %s: %s\n", stats_pin, strerror(-err));
-		bpf_object__close(obj);
-		return 1;
+		goto fail;
 	}
+	pinned_paths[pinned_count++] = stats_pin;
+
 	if ((err = bpf_map__pin(global_map, global_pin)) != 0) {
 		fprintf(stderr, "sluice-ebpf: failed to pin %s: %s\n", global_pin, strerror(-err));
-		(void)unlink(stats_pin);
-		bpf_object__close(obj);
-		return 1;
+		goto fail;
 	}
+	pinned_paths[pinned_count++] = global_pin;
 
 	bool all_order_first = true;
 	size_t attached_links = 0;
 
 	for (size_t i = 0; i < iface_count; i++) {
-		unsigned int ifindex = if_nametoindex(ifaces[i]);
-		if (ifindex == 0) {
-			fprintf(stderr, "sluice-ebpf: interface %s not found: %s\n",
-				ifaces[i], strerror(errno));
-			bpf_object__close(obj);
-			return 1;
-		}
-
-		char safe_if[IF_NAMESIZE + 8];
-		char link_pin[PATH_MAX];
-		sanitize_name(ifaces[i], safe_if, sizeof(safe_if));
-
 		bool first = false;
-		int n_in = snprintf(link_pin, sizeof(link_pin), "%s/link_%s_ingress", pin_dir, safe_if);
-		if (n_in < 0 || (size_t)n_in >= sizeof(link_pin)) {
-			fprintf(stderr, "sluice-ebpf: link pin path too long for %s\n", ifaces[i]);
-			bpf_object__close(obj);
-			return 1;
-		}
-		err = attach_one_tcx(prog_in, ifindex, link_pin, &first);
+		err = attach_one_tcx(prog_in, plans[i].ifindex, plans[i].ingress_pin, &first);
 		if (err != 0) {
 			fprintf(stderr, "sluice-ebpf: TCX ingress attach on %s failed: %s\n",
-				ifaces[i], strerror(-err));
-			bpf_object__close(obj);
-			return 1;
+				plans[i].name, strerror(-err));
+			goto fail;
 		}
+		pinned_paths[pinned_count++] = plans[i].ingress_pin;
 		all_order_first = all_order_first && first;
 		attached_links++;
 
 		if (attach_egress) {
 			bool first_eg = false;
-			int n_eg = snprintf(link_pin, sizeof(link_pin), "%s/link_%s_egress", pin_dir, safe_if);
-			if (n_eg < 0 || (size_t)n_eg >= sizeof(link_pin)) {
-				fprintf(stderr, "sluice-ebpf: egress link pin path too long for %s\n", ifaces[i]);
-				bpf_object__close(obj);
-				return 1;
-			}
-			err = attach_one_tcx(prog_eg, ifindex, link_pin, &first_eg);
+			err = attach_one_tcx(prog_eg, plans[i].ifindex, plans[i].egress_pin, &first_eg);
 			if (err != 0) {
 				fprintf(stderr, "sluice-ebpf: TCX egress attach on %s failed: %s\n",
-					ifaces[i], strerror(-err));
-				bpf_object__close(obj);
-				return 1;
+					plans[i].name, strerror(-err));
+				goto fail;
 			}
+			pinned_paths[pinned_count++] = plans[i].egress_pin;
 			all_order_first = all_order_first && first_eg;
 			attached_links++;
 		}
 	}
 
 	bpf_object__close(obj);
+	free(plans);
 
 	printf("{\"attached\":true,\"loader\":\"sluice-ebpf\",\"mode\":\"tcx\",\"order\":");
 	print_json_escaped(all_order_first ? "Order::First" : "default");
@@ -290,6 +307,15 @@ static int cmd_attach(int argc, char **argv)
 	}
 	printf("]}\n");
 	return 0;
+
+fail:
+	while (pinned_count > 0) {
+		(void)unlink(pinned_paths[--pinned_count]);
+	}
+	(void)rmdir(pin_dir);
+	bpf_object__close(obj);
+	free(plans);
+	return 1;
 }
 
 static int sum_global_slot(int fd, __u32 key, int ncpus, struct sluice_global_stats *out)
