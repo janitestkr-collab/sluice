@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="architecture-title architecture-desc" id="architecture-root">
+        <title id="architecture-title">Sluice Architecture on Stock Virtax v0.1.20</title>
+        <desc id="architecture-desc">End-to-end architecture showing HTTP/1.1, h2c gRPC, and WebSocket clients flowing through sluice-proxy and DirectOverlay into zero-egress Virtax VMs with Hosted.WhoIs readiness beacons, sluiced control plane, and host kernel telemetry.</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #architecture-root { --color-paper:   #fafafa;
+      --color-surface: #ffffff;
+      --color-ink:     #171717;
+      --color-muted:   #52525b;
+      --color-rule:    #e5e7eb;
+      --color-accent:  #24b47e;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #architecture-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #architecture-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#architecture-root .diagram-container { overflow-x: visible; }
+}</style>
+          <marker id="architecture-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#52525b"/>
+          </marker>
+          <marker id="architecture-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#24b47e"/>
+          </marker>
+          <marker id="architecture-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#171717"/>
+          </marker>
+        </defs>
+
+        <!-- Clean daylight canvas -->
+        <rect width="100%" height="100%" fill="#fafafa"/>
+
+        <!-- Standalone SVG heading strip -->
+        <text x="40" y="42" fill="#52525b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.16em">ARCHITECTURE · STOCK VIRTAX v0.1.20 (ZERO PATCHES)</text>
+        <text x="40" y="64" fill="#171717" font-size="14" font-weight="600" font-family="'Geist', system-ui, sans-serif">Sluice — Hitless L7/gRPC Ingress &amp; Warm-Point CoW Burst Elasticity</text>
+        <line x1="40" y1="80" x2="1240" y2="80" stroke="#e5e7eb" stroke-width="1"/>
+
+        <!-- Zone 1: Sluice Host Plane (drawn before arrows and nodes) -->
+        <rect x="312" y="104" width="264" height="436" rx="8" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
+        <rect x="328" y="108" width="124" height="12" rx="2" fill="#ffffff"/>
+        <text x="390" y="117" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">SLUICE HOST PLANE</text>
+
+        <!-- Zone 2: Stock Virtax v0.1.20 Worker (KVM) -->
+        <rect x="640" y="104" width="600" height="436" rx="8" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
+        <rect x="656" y="108" width="196" height="12" rx="2" fill="#ffffff"/>
+        <text x="754" y="117" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STOCK VIRTAX v0.1.20 WORKER (KVM)</text>
+
+        <!-- Connectors (drawn before nodes, all orthogonal, zero crossings) -->
+        <!-- 1. Client -> sluice-proxy -->
+        <line x1="240" y1="196" x2="328" y2="196" stroke="#171717" stroke-width="1.4" marker-end="url(#architecture-arrow-link)"/>
+        <!-- 2. sluice-proxy -> DirectOverlay (emerald headline data path) -->
+        <line x1="560" y1="196" x2="656" y2="196" stroke="#24b47e" stroke-width="1.6" marker-end="url(#architecture-arrow-accent)"/>
+        <!-- 3. DirectOverlay -> Virtax VMs (emerald headline data path) -->
+        <line x1="872" y1="196" x2="964" y2="196" stroke="#24b47e" stroke-width="1.6" marker-end="url(#architecture-arrow-accent)"/>
+        <!-- 4. Virtax VMs -> sluice-hostd (instant readiness beacon) -->
+        <line x1="1128" y1="248" x2="1128" y2="412" stroke="#24b47e" stroke-width="1.4" marker-end="url(#architecture-arrow-accent)"/>
+        <!-- 5. sluice-hostd -> sluiced (verified SO_PEERCRED UDS readiness push) -->
+        <path d="M 1096,516 V 572 Q 1096,580 1088,580 H 452 Q 444,580 444,572 V 516"
+              fill="none" stroke="#24b47e" stroke-width="1.4" marker-end="url(#architecture-arrow-accent)"/>
+        <!-- 6. sluiced -> sluice-proxy (ArcSwap routing snapshot update) -->
+        <line x1="412" y1="412" x2="412" y2="248" stroke="#24b47e" stroke-width="1.4" marker-end="url(#architecture-arrow-accent)"/>
+        <!-- 7. sluice-proxy -> sluiced (HoldGate wake / drain / SLO feedback) -->
+        <line x1="476" y1="248" x2="476" y2="412" stroke="#52525b" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+        <!-- 8. sluiced -> virtax-control (portless :7400 gRPC) -->
+        <line x1="560" y1="464" x2="656" y2="464" stroke="#171717" stroke-width="1.2" marker-end="url(#architecture-arrow-link)"/>
+        <!-- 9. virtax-control -> Virtax VMs (Point fork / wake / lifecycle) -->
+        <path d="M 764,412 V 340 Q 764,332 772,332 H 1020 Q 1028,332 1028,324 V 248"
+              fill="none" stroke="#171717" stroke-width="1.2" marker-end="url(#architecture-arrow-link)"/>
+        <!-- 10. Kernel & eBPF -> sluiced (ABI v2 ioctl & VIRTAX_DROPS telemetry) -->
+        <line x1="240" y1="464" x2="328" y2="464" stroke="#52525b" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+
+        <!-- Arrow labels (opaque masks, 8px visible gap from connector strokes) -->
+        <rect x="256" y="176" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="284" y="185" fill="#171717" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">TLS / H2C</text>
+
+        <rect x="580" y="176" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="608" y="185" fill="#0f6b48" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">HITLESS</text>
+
+        <rect x="880" y="176" width="76" height="12" rx="2" fill="#ffffff"/>
+        <text x="918" y="185" fill="#0f6b48" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">NET0 / VSOCK</text>
+
+        <rect x="1136" y="324" width="76" height="12" rx="2" fill="#ffffff"/>
+        <text x="1174" y="333" fill="#0f6b48" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">READY BEACON</text>
+
+        <rect x="728" y="560" width="84" height="12" rx="2" fill="#fafafa"/>
+        <text x="770" y="569" fill="#0f6b48" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">PEERCRED UDS</text>
+
+        <rect x="332" y="324" width="72" height="12" rx="2" fill="#ffffff"/>
+        <text x="368" y="333" fill="#0f6b48" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ARCSWAP SYNC</text>
+
+        <rect x="484" y="324" width="72" height="12" rx="2" fill="#ffffff"/>
+        <text x="520" y="333" fill="#52525b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">WAKE / DRAIN</text>
+
+        <rect x="576" y="444" width="64" height="12" rx="2" fill="#fafafa"/>
+        <text x="608" y="453" fill="#171717" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">GRPC :7400</text>
+
+        <rect x="856" y="312" width="80" height="12" rx="2" fill="#ffffff"/>
+        <text x="896" y="321" fill="#171717" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">FORK / WAKE</text>
+
+        <rect x="256" y="444" width="56" height="12" rx="2" fill="#fafafa"/>
+        <text x="284" y="453" fill="#52525b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">IOCTL/BPF</text>
+
+        <!-- Node 1: Client (External input) -->
+        <rect x="40" y="144" width="200" height="104" rx="6" fill="#fafafa"/>
+        <rect x="40" y="144" width="200" height="104" rx="6" fill="#f3f4f6" stroke="#52525b" stroke-width="1"/>
+        <rect x="52" y="156" width="40" height="12" rx="2" fill="none" stroke="#a1a1aa" stroke-width="0.8"/>
+        <text x="72" y="165" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CLIENT</text>
+        <text x="140" y="192" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">External Clients</text>
+        <text x="140" y="212" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">HTTP/1.1 · h2c gRPC</text>
+        <text x="140" y="228" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">WebSocket · SSE</text>
+
+        <!-- Node 2: sluice-proxy (Focal #1 - Emerald) -->
+        <rect x="328" y="144" width="232" height="104" rx="6" fill="#ffffff"/>
+        <rect x="328" y="144" width="232" height="104" rx="6" fill="#ecfdf5" stroke="#24b47e" stroke-width="1.4"/>
+        <rect x="340" y="156" width="52" height="12" rx="2" fill="#3ecf8e" fill-opacity="0.22" stroke="#24b47e" stroke-width="0.8"/>
+        <text x="366" y="165" fill="#0f6b48" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">L7 PROXY</text>
+        <text x="444" y="192" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">sluice-proxy</text>
+        <text x="444" y="212" fill="#0f6b48" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">ArcSwap · TrackedBody drain</text>
+        <text x="444" y="228" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">HoldGate · SLO breaker</text>
+
+        <!-- Node 3: DirectOverlay (Transport) -->
+        <rect x="656" y="144" width="216" height="104" rx="6" fill="#ffffff"/>
+        <rect x="656" y="144" width="216" height="104" rx="6" fill="#ffffff" stroke="#171717" stroke-width="1"/>
+        <rect x="668" y="156" width="60" height="12" rx="2" fill="none" stroke="#d4d4d8" stroke-width="0.8"/>
+        <text x="698" y="165" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">TRANSPORT</text>
+        <text x="764" y="192" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">DirectOverlay</text>
+        <text x="764" y="212" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">virtax-net0 (eBPF TCX)</text>
+        <text x="764" y="228" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Inside.Tunnel fallback</text>
+
+        <!-- Node 4: Virtax VMs (- -egress=none) -->
+        <rect x="964" y="144" width="260" height="104" rx="6" fill="#ffffff"/>
+        <rect x="964" y="144" width="260" height="104" rx="6" fill="#ffffff" stroke="#171717" stroke-width="1"/>
+        <rect x="976" y="156" width="80" height="12" rx="2" fill="none" stroke="#d4d4d8" stroke-width="0.8"/>
+        <text x="1016" y="165" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">--EGRESS=NONE</text>
+        <text x="1094" y="192" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Virtax MicroVMs</text>
+        <text x="1094" y="212" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">sluice-guestd · sluice-demo-app</text>
+        <text x="1094" y="228" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">CoW Points · restored epoch</text>
+
+        <!-- Node 5: Kernel & eBPF Telemetry -->
+        <rect x="40" y="412" width="200" height="104" rx="6" fill="#fafafa"/>
+        <rect x="40" y="412" width="200" height="104" rx="6" fill="#f3f4f6" stroke="#52525b" stroke-width="1"/>
+        <rect x="52" y="424" width="44" height="12" rx="2" fill="none" stroke="#a1a1aa" stroke-width="0.8"/>
+        <text x="74" y="433" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">KERNEL</text>
+        <text x="140" y="460" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Host Kernel &amp; eBPF</text>
+        <text x="140" y="480" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">/dev/virtax-control ABI v2</text>
+        <text x="140" y="496" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">VIRTAX_DROPS (PerCpuArray)</text>
+
+        <!-- Node 6: sluiced (Focal #2 - Emerald) -->
+        <rect x="328" y="412" width="232" height="104" rx="6" fill="#ffffff"/>
+        <rect x="328" y="412" width="232" height="104" rx="6" fill="#ecfdf5" stroke="#24b47e" stroke-width="1.4"/>
+        <rect x="340" y="424" width="52" height="12" rx="2" fill="#3ecf8e" fill-opacity="0.22" stroke="#24b47e" stroke-width="0.8"/>
+        <text x="366" y="433" fill="#0f6b48" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CONTROL</text>
+        <text x="444" y="460" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">sluiced</text>
+        <text x="444" y="480" fill="#0f6b48" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">PointManager · DiskBank</text>
+        <text x="444" y="496" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">PoolBudgetGuard · SQLite WAL</text>
+
+        <!-- Node 7: virtax-control -->
+        <rect x="656" y="412" width="216" height="104" rx="6" fill="#ffffff"/>
+        <rect x="656" y="412" width="216" height="104" rx="6" fill="#ffffff" stroke="#171717" stroke-width="1"/>
+        <rect x="668" y="424" width="60" height="12" rx="2" fill="none" stroke="#d4d4d8" stroke-width="0.8"/>
+        <text x="698" y="433" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">VIRTAX API</text>
+        <text x="764" y="460" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">virtax-control</text>
+        <text x="764" y="480" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">:7400 gRPC · Cluster.Events</text>
+        <text x="764" y="496" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Machine · Point · Disk</text>
+
+        <!-- Node 8: sluice-hostd -->
+        <rect x="964" y="412" width="260" height="104" rx="6" fill="#ffffff"/>
+        <rect x="964" y="412" width="260" height="104" rx="6" fill="#ffffff" stroke="#171717" stroke-width="1"/>
+        <rect x="976" y="424" width="72" height="12" rx="2" fill="none" stroke="#d4d4d8" stroke-width="0.8"/>
+        <text x="1012" y="433" fill="#52525b" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HOST SERVICE</text>
+        <text x="1094" y="460" fill="#171717" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">sluice-hostd</text>
+        <text x="1094" y="480" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Hosted.WhoIs · 10.64.255.205</text>
+        <text x="1094" y="496" fill="#52525b" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SO_PEERCRED UDS / HMAC push</text>
+
+        <!-- Legend strip (horizontal bottom band) -->
+        <line x1="40" y1="628" x2="1240" y2="628" stroke="#e5e7eb" stroke-width="1"/>
+        <text x="40" y="648" fill="#52525b" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.16em">LEGEND</text>
+
+        <rect x="40" y="664" width="14" height="10" rx="2" fill="#ecfdf5" stroke="#24b47e" stroke-width="1.2"/>
+        <text x="62" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Sluice focal plane</text>
+
+        <rect x="208" y="664" width="14" height="10" rx="2" fill="#ffffff" stroke="#171717" stroke-width="1"/>
+        <text x="230" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Virtax runtime / service</text>
+
+        <rect x="404" y="664" width="14" height="10" rx="2" fill="#f3f4f6" stroke="#52525b" stroke-width="1"/>
+        <text x="426" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Client / host kernel</text>
+
+        <line x1="576" y1="669" x2="608" y2="669" stroke="#24b47e" stroke-width="1.6" marker-end="url(#architecture-arrow-accent)"/>
+        <text x="616" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Hitless data &amp; readiness</text>
+
+        <line x1="792" y1="669" x2="824" y2="669" stroke="#171717" stroke-width="1.4" marker-end="url(#architecture-arrow-link)"/>
+        <text x="832" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Ingress / Virtax gRPC</text>
+
+        <line x1="992" y1="669" x2="1024" y2="669" stroke="#52525b" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#architecture-arrow)"/>
+        <text x="1032" y="672" fill="#52525b" font-size="9" font-family="'Geist', system-ui, sans-serif">Drain / wake / telemetry</text>
+      </svg>
