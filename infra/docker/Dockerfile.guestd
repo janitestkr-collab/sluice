@@ -4,30 +4,41 @@
 # Compatible with: docker build --provenance=false -f infra/docker/Dockerfile.guestd .
 
 ARG RUST_IMAGE=rust:1-bookworm
-FROM --platform=linux/amd64 ${RUST_IMAGE} AS builder
+FROM ${RUST_IMAGE} AS builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools binutils \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup target add x86_64-unknown-linux-musl
+RUN rustup target add x86_64-unknown-linux-musl \
+    && (command -v readelf >/dev/null 2>&1 || (apt-get update \
+        && apt-get install -y --no-install-recommends binutils \
+        && rm -rf /var/lib/apt/lists/*))
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-ENV CC_x86_64_unknown_linux_musl=musl-gcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
-    RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols --remap-path-prefix=/src=/build" \
+ENV RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -C relocation-model=static -C strip=symbols --remap-path-prefix=/src=/build" \
     SOURCE_DATE_EPOCH=0
 
-RUN cargo build --release --locked \
+RUN set -eu; \
+    cargo build --release --locked \
         --target x86_64-unknown-linux-musl \
         --package sluice-guestd \
-        --bin sluice-guestd \
-    && ! readelf -l target/x86_64-unknown-linux-musl/release/sluice-guestd | grep -q INTERP \
-    && ! readelf -d target/x86_64-unknown-linux-musl/release/sluice-guestd | grep -q NEEDED \
-    && install -D -m 0755 target/x86_64-unknown-linux-musl/release/sluice-guestd /out/sluice-guestd \
-    && touch -d '@0' /out/sluice-guestd
+        --bin sluice-guestd; \
+    path="target/x86_64-unknown-linux-musl/release/sluice-guestd"; \
+    readelf -l "${path}" >/dev/null; \
+    if readelf -l "${path}" | grep -q INTERP; then \
+        echo "ERROR: ${path} contains PT_INTERP (expected pure static musl binary):" >&2; \
+        readelf -l "${path}" >&2; \
+        readelf -d "${path}" >&2 || true; \
+        exit 1; \
+    fi; \
+    if readelf -d "${path}" | grep -q NEEDED; then \
+        echo "ERROR: ${path} contains DT_NEEDED (expected pure static musl binary):" >&2; \
+        readelf -l "${path}" >&2 || true; \
+        readelf -d "${path}" >&2; \
+        exit 1; \
+    fi; \
+    install -D -m 0755 "${path}" /out/sluice-guestd; \
+    touch -d '@0' /out/sluice-guestd
 
 FROM scratch
 COPY --from=builder /out/sluice-guestd /sluice-guestd

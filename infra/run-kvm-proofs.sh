@@ -137,8 +137,8 @@ EOF
 }
 
 run_bench_kvm() {
-  rm -rf "${RESULTS_DIR}"
   mkdir -p "${RESULTS_DIR}"
+  rm -f "${RESULTS_DIR}"/proof-p[1-5].json "${RESULTS_DIR}/receipt-bundle.json" "${RESULTS_DIR}/SHA256SUMS"
 
   local bench_env="${SLUICE_STATE_DIR}/.bench-env"
   (
