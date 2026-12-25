@@ -7,6 +7,7 @@ members = [
     "crates/sluice-guestd",
     "crates/sluice-hostd",
     "crates/sluice-demo-app",
+    "crates/sluice-bench",
 ]
 
 [workspace.package]
@@ -19,6 +20,8 @@ repository = "https://github.com/janitestkr-collab/sluice"
 sluice-proto = { path = "crates/sluice-proto" }
 sluice-proxy = { path = "crates/sluice-proxy" }
 sluice-sys = { path = "crates/sluice-sys" }
+sluice-hostd = { path = "crates/sluice-hostd" }
+sluice-demo-app = { path = "crates/sluice-demo-app" }
 
 arc-swap = "1.7"
 base64 = "0.22"

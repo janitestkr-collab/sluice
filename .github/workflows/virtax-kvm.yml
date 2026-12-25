@@ -1,0 +1,110 @@
+name: Virtax KVM 5-Proof Benchmark Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Proof suites to run (all or comma-separated p1..p5)'
+        required: false
+        default: 'all'
+        type: string
+      cutovers:
+        description: 'Number of rolling cutovers in P1'
+        required: false
+        default: '50'
+        type: string
+      virtax_version:
+        description: 'Pinned stock Virtax release version'
+        required: false
+        default: '0.1.20'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: virtax-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kvm-proofs:
+    name: Real-KVM 5-Proof Harness (Stock Virtax v0.1.20)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run workspace unit tests and clippy lints
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release sluice-bench and verify local self-test
+        run: |
+          cargo build --release -p sluice-bench --bin sluice-bench
+          tmp_selftest="$(mktemp -d)"
+          ./target/release/sluice-bench --mode local-selftest --cutovers 10 --out "${tmp_selftest}"
+          (cd "${tmp_selftest}" && sha256sum -c SHA256SUMS)
+          rm -rf "${tmp_selftest}"
+
+      - name: Validate runner script syntax
+        run: |
+          chmod +x infra/virtax-up.sh infra/run-kvm-proofs.sh
+          bash -n infra/virtax-up.sh
+          bash -n infra/run-kvm-proofs.sh
+
+      - name: Bootstrap Virtax v0.1.20, build musl OCI images, and run P1-P5 KVM proofs
+        env:
+          VIRTAX_VERSION: ${{ inputs.virtax_version || '0.1.20' }}
+          POOL_SIZE: '64GiB'
+          BENCH_SUITES: ${{ inputs.suites || 'all' }}
+          BENCH_CUTOVERS: ${{ inputs.cutovers || '50' }}
+          RESULTS_DIR: ${{ github.workspace }}/results
+          SLUICE_STATE_DIR: ${{ github.workspace }}/.virtax-state-work
+        run: |
+          ./infra/run-kvm-proofs.sh
+
+      - name: Final secret hygiene and SHA256SUMS audit
+        run: |
+          key_file="${GITHUB_WORKSPACE}/.virtax-state-work/.virtax-state/api-key"
+          if [[ -f "${key_file}" ]]; then
+            api_key="$(tr -d '\r\n' < "${key_file}")"
+            echo "::add-mask::${api_key}"
+            if sudo journalctl --no-pager | grep -Fq "${api_key}"; then
+              echo "ERROR: operator API key leaked into journalctl" >&2
+              exit 1
+            fi
+            if grep -RFq "${api_key}" results/; then
+              echo "ERROR: operator API key leaked into results/" >&2
+              exit 1
+            fi
+          fi
+          (cd results && sha256sum -c SHA256SUMS)
+          ls -la results/
+
+      - name: Upload verified KVM receipts (results/ only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sluice-kvm-proof-results-${{ github.run_id }}
+          path: results/
+          if-no-files-found: warn
+
+      - name: Collect Virtax diagnostics on failure
+        if: failure()
+        run: |
+          echo "=== journalctl virtax-* ==="
+          sudo journalctl --no-pager -n 300 -u 'virtax-*' || true
+          echo "=== sluice-hostd log ==="
+          sudo tail -n 100 /var/lib/virtax/services/host/sluice-hostd/log 2>/dev/null || true
+          echo "=== dmesg tail ==="
+          sudo dmesg | tail -n 40 || true
+          echo "=== dkms make.log ==="
+          sudo cat /var/lib/dkms/virtax-host/*/build/make.log 2>/dev/null || true
