@@ -173,7 +173,7 @@ pub const fn iowr(magic: u8, nr: u8, size: usize) -> u32 {
 pub const IOCTL_HELD: u32 = iowr(VIRTAX_IOCTL_MAGIC, 12, size_of::<Held>());
 pub const IOCTL_REGIONS: u32 = iowr(VIRTAX_IOCTL_MAGIC, 16, size_of::<Regions>());
 
-// Compile-time ABI v2 layout & ioctl encoding assertions matching Virtax abi.h / abi.zig / abi.rs.
+// Compile-time ABI v2 layout & ioctl encoding assertions matching Virtax worker/kernel/c/abi.h and worker/kernel/zig/abi.zig (MIT option of GPL-2.0-only OR MIT).
 const _: () = {
     assert!(size_of::<Held>() == 40);
     assert!(align_of::<Held>() == 8);

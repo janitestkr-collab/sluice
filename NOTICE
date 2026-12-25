@@ -25,3 +25,9 @@ Third-Party Notices
    per upstream `REUSE.toml` (consumed under the MIT option).
 
    Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+3. gRPC Health Checking Protocol v1 (Apache-2.0)
+   The standard `grpc.health.v1` service definition in
+   `crates/sluice-demo-app/proto/grpc_health_v1.proto` implements the public
+   gRPC Health Checking Protocol (`https://github.com/grpc/grpc-proto`),
+   licensed under the Apache License, Version 2.0.
