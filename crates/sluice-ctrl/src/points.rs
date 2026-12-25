@@ -1,19 +1,27 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::{Method, Request, StatusCode, Version};
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sluice_proto::pb::virtax::cluster::Placed;
 use sluice_proto::pb::virtax::machine::{Phase, Point};
-use sluice_proto::{ReceiptEventKind, ServiceSpec};
+use sluice_proto::{ProbeKind, ProbeSpec, ReceiptEventKind, ServiceSpec, TransportMode};
+use sluice_proxy::InsideTunnelDialer;
+use tokio::net::TcpStream;
 
 use crate::backend::{
     CreateMachineSpec, FS_WRITE_CHUNK_BYTES, FsWriteReport, LABEL_APP_PORT, LABEL_MANAGED,
     LABEL_ORIGIN_POINT, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource, PoolUsage,
-    VirtaxControlBackend, extract_boot_disk_id,
+    VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip,
+    stop_and_remove_machine_settled, wait_for_machine_phase,
 };
 use crate::error::CtrlError;
 use crate::events::{EventBus, now_unix_ms};
@@ -40,7 +48,7 @@ pub trait DrillReadinessProbe: Send + Sync + 'static {
     ) -> DrillProbeFuture<'a>;
 }
 
-/// Default drill verifier asserting that the throwaway restore VM transitions to `Phase::Running`.
+/// Phase-only drill verifier asserting that the throwaway restore VM settles in `Phase::Running`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunningPhaseDrillProbe;
 
@@ -53,24 +61,250 @@ impl DrillReadinessProbe for RunningPhaseDrillProbe {
     ) -> DrillProbeFuture<'a> {
         let machine_id = drill_machine.id.clone();
         Box::pin(async move {
-            let current = backend
-                .get_machine(&machine_id)
+            wait_for_machine_phase(backend, &machine_id, Phase::Running, Duration::from_secs(30))
                 .await
-                .map_err(|e| e.to_string())?;
-            let phase = Phase::try_from(current.phase).unwrap_or(Phase::Stopped);
-            if phase != Phase::Running {
-                return Err(format!(
-                    "drill machine {machine_id} did not reach Running phase (got {phase:?})"
-                ));
-            }
-            if let Some(called_off) = current.called_off {
-                return Err(format!(
-                    "drill machine {machine_id} start was called off: {}",
-                    called_off.why
-                ));
-            }
-            Ok(())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         })
+    }
+}
+
+/// Real L7/L4 drill verifier executing `ServiceSpec.health_probe` (`Http`, `Grpc`, or `Tcp`)
+/// against the restored drill VM after it reaches settled `Phase::Running`.
+#[derive(Debug, Clone, Copy)]
+pub struct L7HealthDrillProbe {
+    pub overall_timeout: Duration,
+}
+
+impl Default for L7HealthDrillProbe {
+    fn default() -> Self {
+        Self {
+            overall_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl DrillReadinessProbe for L7HealthDrillProbe {
+    fn verify_booted<'a>(
+        &'a self,
+        backend: &'a dyn VirtaxControlBackend,
+        drill_machine: &'a Placed,
+        spec: &'a ServiceSpec,
+    ) -> DrillProbeFuture<'a> {
+        let machine_id = drill_machine.id.clone();
+        let probe_spec = spec.health_probe.clone();
+        let app_port = spec.app_port;
+        let transport = spec.transport;
+        let overall_timeout = self.overall_timeout;
+
+        Box::pin(async move {
+            let running = wait_for_machine_phase(
+                backend,
+                &machine_id,
+                Phase::Running,
+                overall_timeout.max(Duration::from_secs(10)),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let overlay_ip = extract_overlay_ip(&running).ok_or_else(|| {
+                format!("drill machine {machine_id} has no assigned IPv4 overlay address")
+            })?;
+            let addr = SocketAddr::new(IpAddr::V4(overlay_ip), app_port);
+            let tunnel = backend.inside_tunnel_dialer();
+            let interval = Duration::from_millis(probe_spec.interval_ms.clamp(50, 500));
+            let deadline = Instant::now() + overall_timeout;
+
+            loop {
+                let last_err = match execute_l7_health_probe(
+                    addr,
+                    &probe_spec,
+                    transport,
+                    tunnel.as_ref(),
+                    &machine_id,
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(err) => err,
+                };
+
+                // Abort early if the guest crashed or stopped while probing.
+                if let Ok(latest) = backend.get_machine(&machine_id).await {
+                    if let Some(called_off) = latest.called_off {
+                        return Err(format!(
+                            "drill machine {machine_id} called off during L7 probe: {}",
+                            called_off.why
+                        ));
+                    }
+                    if latest.ended.is_some() || latest.phase() == Phase::Stopped {
+                        return Err(format!(
+                            "drill machine {machine_id} exited during L7 probe (last_err={last_err})"
+                        ));
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "L7 health probe failed for drill machine {machine_id} at {addr} after {}ms: {last_err}",
+                        overall_timeout.as_millis()
+                    ));
+                }
+                tokio::time::sleep(interval).await;
+            }
+        })
+    }
+}
+
+/// Executes a single L7/L4 health probe (`ProbeKind::Http`, `ProbeKind::Grpc`, or `ProbeKind::Tcp`).
+pub async fn execute_l7_health_probe(
+    addr: SocketAddr,
+    probe: &ProbeSpec,
+    transport: TransportMode,
+    tunnel_dialer: Option<&Arc<dyn InsideTunnelDialer>>,
+    machine_id: &str,
+) -> Result<(), String> {
+    let per_attempt_timeout = Duration::from_millis(probe.timeout_ms.clamp(100, 10_000));
+    match &probe.probe {
+        ProbeKind::Tcp => {
+            let fut = async move {
+                if transport == TransportMode::InsideTunnel
+                    && let Some(dialer) = tunnel_dialer
+                {
+                    dialer
+                        .open_tunnel(machine_id, addr.port())
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("tunnel connect failed: {e}"))
+                } else {
+                    match TcpStream::connect(addr).await {
+                        Ok(_) => Ok(()),
+                        Err(err) => {
+                            if let Some(dialer) = tunnel_dialer {
+                                dialer
+                                    .open_tunnel(machine_id, addr.port())
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|te| {
+                                        format!("tcp connect failed ({err}); tunnel failed ({te})")
+                                    })
+                            } else {
+                                Err(format!("tcp connect failed: {err}"))
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(per_attempt_timeout, fut)
+                .await
+                .map_err(|_| format!("tcp probe timed out after {}ms", per_attempt_timeout.as_millis()))?
+        }
+        ProbeKind::Http { path } => {
+            let path = if path.starts_with('/') {
+                path.clone()
+            } else {
+                format!("/{path}")
+            };
+            let fut = async move {
+                let stream = TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| format!("http connect {addr}: {e}"))?;
+                let _ = stream.set_nodelay(true);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(|e| format!("http1 handshake {addr}: {e}"))?;
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&path)
+                    .header(http::header::HOST, addr.to_string())
+                    .header(http::header::CONNECTION, "close")
+                    .body(Full::new(Bytes::new()))
+                    .map_err(|e| format!("build http probe request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("send http probe {path}: {e}"))?;
+                let status = resp.status();
+                let _ = resp.into_body().collect().await;
+                conn_task.abort();
+                if status.is_success() {
+                    Ok(())
+                } else {
+                    Err(format!("GET {path} returned HTTP {}", status.as_u16()))
+                }
+            };
+            tokio::time::timeout(per_attempt_timeout, fut)
+                .await
+                .map_err(|_| format!("http probe timed out after {}ms", per_attempt_timeout.as_millis()))?
+        }
+        ProbeKind::Grpc { service } => {
+            let trimmed = service.trim().trim_start_matches('/');
+            let rpc_path = if trimmed.contains('/') {
+                format!("/{trimmed}")
+            } else if trimmed == "sluice.probe.Probe" {
+                "/sluice.probe.Probe/Status".to_owned()
+            } else {
+                "/grpc.health.v1.Health/Check".to_owned()
+            };
+            let fut = async move {
+                let stream = TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| format!("grpc h2c connect {addr}: {e}"))?;
+                let _ = stream.set_nodelay(true);
+                let (mut sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                        .await
+                        .map_err(|e| format!("grpc h2c handshake {addr}: {e}"))?;
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .version(Version::HTTP_2)
+                    .uri(format!("http://{addr}{rpc_path}"))
+                    .header(http::header::CONTENT_TYPE, "application/grpc")
+                    .header(http::header::TE, "trailers")
+                    .body(Full::new(Bytes::from_static(&[0u8, 0, 0, 0, 0])))
+                    .map_err(|e| format!("build grpc probe request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("send grpc probe {rpc_path}: {e}"))?;
+                let status = resp.status();
+                let header_grpc_status = resp
+                    .headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let collected = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| format!("read grpc probe body: {e}"))?;
+                let trailer_grpc_status = collected
+                    .trailers()
+                    .and_then(|t| t.get("grpc-status"))
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                conn_task.abort();
+
+                let grpc_code = trailer_grpc_status.or(header_grpc_status);
+                if status == StatusCode::OK && grpc_code.as_deref().is_none_or(|c| c == "0") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "gRPC {rpc_path} returned HTTP {} (grpc-status={grpc_code:?})",
+                        status.as_u16()
+                    ))
+                }
+            };
+            tokio::time::timeout(per_attempt_timeout, fut)
+                .await
+                .map_err(|_| format!("grpc probe timed out after {}ms", per_attempt_timeout.as_millis()))?
+        }
     }
 }
 
@@ -208,15 +442,56 @@ impl PoolBudgetGuard {
                     retained_disks.insert(pt.frozen_disk_id);
                 }
             } else {
-                // Strictly Unpin before Remove so pinned points never fail deletion or leak layers.
-                if let Ok(existing) = backend.get_point(&pt.point_id).await {
-                    if existing.pinned.is_some() {
-                        let _ = backend.unpin_point(&pt.point_id).await;
+                // Strictly Unpin before Remove; only delete from SQLite after backend removal succeeds (or NotFound).
+                let removed_ok = match backend.get_point(&pt.point_id).await {
+                    Ok(existing) => {
+                        let unpin_ok = if existing.pinned.is_some() {
+                            match backend.unpin_point(&pt.point_id).await {
+                                Ok(_) => true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        point_id = %pt.point_id,
+                                        %err,
+                                        "failed to unpin point during retention GC; keeping SQLite row"
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if unpin_ok {
+                            match backend.remove_point(&pt.point_id).await {
+                                Ok(()) | Err(CtrlError::PointNotFound(_)) => true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        point_id = %pt.point_id,
+                                        %err,
+                                        "failed to remove point during retention GC; keeping SQLite row"
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
                     }
-                    let _ = backend.remove_point(&pt.point_id).await;
+                    Err(CtrlError::PointNotFound(_)) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            point_id = %pt.point_id,
+                            %err,
+                            "failed to inspect point during retention GC; keeping SQLite row"
+                        );
+                        false
+                    }
+                };
+                if removed_ok {
+                    store.delete_point(&pt.point_id)?;
+                    report.removed_points.push(pt.point_id);
+                } else if !pt.frozen_disk_id.is_empty() {
+                    retained_disks.insert(pt.frozen_disk_id);
                 }
-                store.delete_point(&pt.point_id)?;
-                report.removed_points.push(pt.point_id);
             }
         }
 
@@ -660,9 +935,23 @@ impl PointManager {
         let drill = self.run_restore_drill(spec, &pinned_point, revision_id).await;
         if !drill.passed {
             // Abort promotion, unpin and remove the broken candidate Point, preserving any prior golden Point.
-            let _ = self.backend.unpin_point(&pinned_point.id).await;
-            let _ = self.backend.remove_point(&pinned_point.id).await;
-            let _ = self.store.delete_point(&pinned_point.id);
+            let unpin_ok = match self.backend.unpin_point(&pinned_point.id).await {
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!(point_id = %pinned_point.id, %err, "failed to unpin broken candidate point");
+                    false
+                }
+            };
+            if unpin_ok {
+                match self.backend.remove_point(&pinned_point.id).await {
+                    Ok(()) | Err(CtrlError::PointNotFound(_)) => {
+                        let _ = self.store.delete_point(&pinned_point.id);
+                    }
+                    Err(err) => {
+                        tracing::warn!(point_id = %pinned_point.id, %err, "failed to remove broken candidate point");
+                    }
+                }
+            }
             let _ = self.backend.remove_disk(&frozen_disk_id).await;
 
             return Err(CtrlError::RestoreDrillFailed {
@@ -829,23 +1118,23 @@ impl PointManager {
             }
         };
 
-        let drill_outcome: Result<(), String> = async {
-            self.backend
-                .start_machine(&drill_vm.id)
-                .await
-                .map_err(|e| e.to_string())?;
-            self.drill_probe
-                .verify_booted(self.backend.as_ref(), &drill_vm, spec)
-                .await
-        }
-        .await;
+        // Virtax Machine.Create(FromPoint) auto-starts with wanted=Running; do not call Machine.Start.
+        let drill_outcome: Result<(), String> = self
+            .drill_probe
+            .verify_booted(self.backend.as_ref(), &drill_vm, spec)
+            .await;
 
-        // Always tear down the throwaway drill VM and delete its scratch disk.
-        let _ = self.backend.stop_machine(&drill_vm.id, true, Some(0)).await;
-        if let Ok(left_disks) = self.backend.remove_machine(&drill_vm.id).await {
-            for d in left_disks {
-                let _ = self.backend.remove_disk(&d).await;
-            }
+        // Always tear down the throwaway drill VM (awaiting settled Stopped before Remove) and delete its scratch disk.
+        if let Err(err) = stop_and_remove_machine_settled(
+            self.backend.as_ref(),
+            &drill_vm.id,
+            true,
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            tracing::warn!(drill_vm = %drill_vm.id, %err, "failed to clean up restore drill VM");
         }
         let _ = self.backend.remove_disk(&scratch_disk).await;
 

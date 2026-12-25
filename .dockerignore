@@ -1,0 +1,10 @@
+# Exclude build artifacts, git metadata, benchmark outputs, and web assets from OCI build contexts.
+target/
+.git/
+.virtax-state-work/
+results/
+web/
+docs/
+*.db
+*.db-wal
+*.db-shm

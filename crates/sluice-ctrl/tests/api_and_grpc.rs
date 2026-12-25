@@ -94,17 +94,18 @@ fn sample_drops_snapshot() -> DropsSnapshot {
     }
 }
 
-async fn send_router_json(
+async fn send_router_json_with_origin(
     router: &axum::Router,
     method: Method,
     uri: &str,
+    origin: &str,
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::ORIGIN, "https://sluice.example.dev")
+        .header(header::ORIGIN, origin)
         .header(header::ACCEPT, "application/json");
     if let Some(tok) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
@@ -124,6 +125,24 @@ async fn send_router_json(
     let raw = res.into_body().collect().await.unwrap().to_bytes();
     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
     (status, headers, parsed)
+}
+
+async fn send_router_json(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    send_router_json_with_origin(
+        router,
+        method,
+        uri,
+        "http://127.0.0.1:5173",
+        token,
+        body,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -151,14 +170,46 @@ async fn rest_api_matches_sluiced_client_contract_cors_auth_and_all_routes() {
     let (status, _, _) = send_router_json(&router, Method::GET, "/v1/health", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 2. GET /v1/health returns fields consumed by web/src/lib/sluicedClient.ts + CORS header.
+    // 2. GET /v1/health returns fields consumed by web/src/lib/sluicedClient.ts + loopback CORS header.
     let (status, headers, health) =
         send_router_json(&router, Method::GET, "/v1/health", Some(token), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    assert_eq!(
+        headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+        "http://127.0.0.1:5173"
+    );
     assert_eq!(health["ok"], json!(true));
     assert!(health["virtax_version"].is_string());
     assert!(health["services"].is_array());
+
+    // 2b. Non-loopback browser origins must NOT receive Access-Control-Allow-Origin.
+    let (status, evil_headers, _) = send_router_json_with_origin(
+        &router,
+        Method::GET,
+        "/v1/health",
+        "https://evil.example.com",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        evil_headers
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "non-loopback origin must not be echoed by CORS"
+    );
+
+    // 2c. SSE /v1/stream rejects query-string ?token= and requires Authorization: Bearer header.
+    let (status, _, _) = send_router_json(
+        &router,
+        Method::GET,
+        &format!("/v1/stream?token={token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // 3. PUT /v1/services/{name} rejects unknown 'mirror' field cleanly.
     let mut bad_spec = serde_json::to_value(test_spec("payments-grpc")).unwrap();

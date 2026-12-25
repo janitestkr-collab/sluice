@@ -46,9 +46,12 @@ jobs:
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release sluice-bench and verify local self-test
+      - name: Build release binaries and verify local self-test
         run: |
-          cargo build --release -p sluice-bench --bin sluice-bench
+          cargo build --release \
+            -p sluice-bench --bin sluice-bench \
+            -p sluice-ctrl --bin sluiced \
+            -p sluice-cli --bin sluice
           tmp_selftest="$(mktemp -d)"
           ./target/release/sluice-bench --mode local-selftest --cutovers 10 --out "${tmp_selftest}"
           (cd "${tmp_selftest}" && sha256sum -c SHA256SUMS)
@@ -56,9 +59,8 @@ jobs:
 
       - name: Validate runner script syntax
         run: |
-          chmod +x infra/virtax-up.sh infra/run-kvm-proofs.sh
-          bash -n infra/virtax-up.sh
-          bash -n infra/run-kvm-proofs.sh
+          chmod +x infra/*.sh
+          bash -n infra/*.sh
 
       - name: Bootstrap Virtax v0.1.20, build musl OCI images, and run P1-P5 KVM proofs
         env:
@@ -76,14 +78,29 @@ jobs:
           key_file="${GITHUB_WORKSPACE}/.virtax-state-work/.virtax-state/api-key"
           if [[ -f "${key_file}" ]]; then
             api_key="$(tr -d '\r\n' < "${key_file}")"
-            echo "::add-mask::${api_key}"
-            if sudo journalctl --no-pager | grep -Fq "${api_key}"; then
+            [[ -n "${api_key}" ]] && echo "::add-mask::${api_key}"
+            if [[ -n "${api_key}" ]] && sudo journalctl --no-pager | grep -Fq "${api_key}"; then
               echo "ERROR: operator API key leaked into journalctl" >&2
               exit 1
             fi
-            if grep -RFq "${api_key}" results/; then
+            if [[ -n "${api_key}" ]] && grep -RFq "${api_key}" results/; then
               echo "ERROR: operator API key leaked into results/" >&2
               exit 1
+            fi
+          fi
+          bench_env="${GITHUB_WORKSPACE}/.virtax-state-work/.bench-env"
+          if [[ -f "${bench_env}" ]]; then
+            beacon_secret="$(sed -n "s/^export SLUICE_BEACON_SECRET='\\(.*\\)'$/\\1/p" "${bench_env}" | head -n 1)"
+            if [[ -n "${beacon_secret}" ]]; then
+              echo "::add-mask::${beacon_secret}"
+              if sudo journalctl --no-pager | grep -Fq "${beacon_secret}"; then
+                echo "ERROR: SLUICE_BEACON_SECRET leaked into journalctl" >&2
+                exit 1
+              fi
+              if grep -RFq "${beacon_secret}" results/; then
+                echo "ERROR: SLUICE_BEACON_SECRET leaked into results/" >&2
+                exit 1
+              fi
             fi
           fi
           (cd results && sha256sum -c SHA256SUMS)
@@ -100,6 +117,16 @@ jobs:
       - name: Collect Virtax diagnostics on failure
         if: failure()
         run: |
+          key_file="${GITHUB_WORKSPACE}/.virtax-state-work/.virtax-state/api-key"
+          if [[ -f "${key_file}" ]]; then
+            api_key="$(tr -d '\r\n' < "${key_file}")"
+            [[ -n "${api_key}" ]] && echo "::add-mask::${api_key}"
+          fi
+          bench_env="${GITHUB_WORKSPACE}/.virtax-state-work/.bench-env"
+          if [[ -f "${bench_env}" ]]; then
+            beacon_secret="$(sed -n "s/^export SLUICE_BEACON_SECRET='\\(.*\\)'$/\\1/p" "${bench_env}" | head -n 1)"
+            [[ -n "${beacon_secret}" ]] && echo "::add-mask::${beacon_secret}"
+          fi
           echo "=== journalctl virtax-* ==="
           sudo journalctl --no-pager -n 300 -u 'virtax-*' || true
           echo "=== sluice-hostd log ==="

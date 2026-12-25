@@ -1334,12 +1334,17 @@ dependencies = [
 name = "sluice-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "clap",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sluice-ctrl",
@@ -1348,6 +1353,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
 ]
 

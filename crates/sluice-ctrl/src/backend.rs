@@ -3,8 +3,9 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use sluice_proto::pb::virtax::cluster::Placed;
+use sluice_proto::pb::virtax::cluster::{Doing, LastCalledOff, Placed};
 use sluice_proto::pb::virtax::control::cluster::{EventsRequest, PoolRequest, VersionRequest, event};
 use sluice_proto::pb::virtax::control::disk::{
     CopyRequest, FromImageRequest, ListRequest as DiskListRequest, ReadyRequest as DiskReadyRequest,
@@ -23,9 +24,9 @@ use sluice_proto::pb::virtax::control::point::{
     ReadyRequest as PointReadyRequest, RemoveRequest as PointRemoveRequest, UnpinRequest,
 };
 use sluice_proto::pb::virtax::machine::{
-    Described, Device, Disk, Egress, FromOci, FromPoint, Labels, Matching, NetDevice, Phase,
-    Pinned, Point, PointDisk, PortOrRange, PortRange, Rule, Rules, Shape, Size, Start, Tags,
-    device, egress, port_or_range, rule, start,
+    Described, Device, Disk, Egress, FromOci, FromPoint, Inside, Labels, Matching, NetDevice,
+    Phase, Pinned, Point, PointDisk, PortOrRange, PortRange, Rule, Rules, Run, Shape, Size, Start,
+    Tags, UsesService, device, egress, port_or_range, rule, start,
 };
 use sluice_proto::{EgressPolicy, VirtaxClient};
 use sluice_proxy::InsideTunnelDialer;
@@ -131,12 +132,22 @@ pub enum ClusterEvent {
     },
 }
 
+/// Guest service attachment threaded into Virtax `FromOci.inside.services` (`UsesService`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestServiceSpec {
+    pub service: String,
+    pub config_json: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineSource {
     OciDisk {
         disk_id: String,
         cpus: u32,
         memory_bytes: u64,
+        command: Vec<String>,
+        args: Vec<String>,
+        guest_services: Vec<GuestServiceSpec>,
     },
     FromPoint {
         point_id: String,
@@ -176,6 +187,7 @@ pub trait VirtaxControlBackend: Send + Sync + 'static {
     fn create_disk_from_image(
         &self,
         image: &str,
+        credential: Option<String>,
         name: Option<String>,
         labels: BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Disk, CtrlError>>;
@@ -278,14 +290,179 @@ pub fn extract_boot_disk_id(placed: &Placed) -> Option<String> {
     None
 }
 
+/// Converts Sluice `stop_machine` millisecond grace timeout into Virtax `StopRequest.grace` seconds.
+///
+/// Virtax interprets `StopRequest.grace` in seconds (`Duration::from_secs`). Force stops send `None`.
+pub fn stop_grace_ms_to_secs(force: bool, grace_ms: Option<u64>) -> Option<u64> {
+    if force {
+        None
+    } else {
+        grace_ms.map(|ms| ms.div_ceil(1_000))
+    }
+}
+
+/// Returns `true` when a Virtax machine has settled at `target` (`phase == target && wanted == target`).
+pub fn is_machine_settled(placed: &Placed, target: Phase) -> bool {
+    placed.phase() == target && placed.wanted() == target
+}
+
+/// Polls `Machine.Get` until a Virtax machine reaches settled `target` phase (`phase == wanted == target`).
+///
+/// Fails fast if waiting for `Phase::Running` and the machine is called off, exits, or settles `Stopped`.
+pub async fn wait_for_machine_phase(
+    backend: &dyn VirtaxControlBackend,
+    machine_id: &str,
+    target: Phase,
+    timeout: Duration,
+) -> Result<Placed, CtrlError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let placed = backend.get_machine(machine_id).await?;
+        if is_machine_settled(&placed, target) {
+            return Ok(placed);
+        }
+        if target == Phase::Running {
+            if let Some(called_off) = placed.called_off {
+                return Err(CtrlError::BackendRpc {
+                    op: "Machine.WaitRunning",
+                    detail: format!(
+                        "machine {machine_id} start was called off: {}",
+                        called_off.why
+                    ),
+                });
+            }
+            if let Some(ended) = placed.ended {
+                return Err(CtrlError::BackendRpc {
+                    op: "Machine.WaitRunning",
+                    detail: format!("machine {machine_id} exited before Running: {ended:?}"),
+                });
+            }
+            if is_machine_settled(&placed, Phase::Stopped) {
+                return Err(CtrlError::BackendRpc {
+                    op: "Machine.WaitRunning",
+                    detail: format!("machine {machine_id} settled Stopped instead of Running"),
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(CtrlError::BackendRpc {
+                op: "Machine.WaitPhase",
+                detail: format!(
+                    "machine {machine_id} did not reach settled {target:?} within {}ms (phase={:?}, wanted={:?})",
+                    timeout.as_millis(),
+                    placed.phase(),
+                    placed.wanted()
+                ),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Stops a Virtax machine, awaits settled `Phase::Stopped`, removes the machine, and deletes any left disks.
+pub async fn stop_and_remove_machine_settled(
+    backend: &dyn VirtaxControlBackend,
+    machine_id: &str,
+    force: bool,
+    grace_ms: Option<u64>,
+    stop_timeout: Duration,
+) -> Result<Vec<String>, CtrlError> {
+    let current = match backend.get_machine(machine_id).await {
+        Ok(m) => m,
+        Err(CtrlError::MachineNotFound(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+
+    if !is_machine_settled(&current, Phase::Stopped) {
+        if let Err(err) = backend.stop_machine(machine_id, force, grace_ms).await
+            && !matches!(err, CtrlError::MachineNotFound(_))
+        {
+            tracing::warn!(machine_id, %err, force, "Machine.Stop returned error during teardown");
+        }
+        if wait_for_machine_phase(backend, machine_id, Phase::Stopped, stop_timeout)
+            .await
+            .is_err()
+            && !force
+        {
+            tracing::warn!(
+                machine_id,
+                "graceful stop did not settle in time; escalating to force stop"
+            );
+            let _ = backend.stop_machine(machine_id, true, None).await;
+            wait_for_machine_phase(backend, machine_id, Phase::Stopped, Duration::from_secs(10))
+                .await?;
+        }
+    }
+
+    let left_disks = match backend.remove_machine(machine_id).await {
+        Ok(disks) => disks,
+        Err(CtrlError::MachineNotFound(_)) => Vec::new(),
+        Err(err) => {
+            tracing::warn!(machine_id, %err, "Machine.Remove failed after stop");
+            return Err(err);
+        }
+    };
+
+    let mut removed_disks = Vec::new();
+    for disk_id in left_disks {
+        match backend.remove_disk(&disk_id).await {
+            Ok(()) => removed_disks.push(disk_id),
+            Err(CtrlError::DiskNotFound(_)) => {}
+            Err(err) => {
+                tracing::warn!(machine_id, %disk_id, %err, "failed to remove left disk after Machine.Remove");
+            }
+        }
+    }
+    Ok(removed_disks)
+}
+
+fn build_inside_oci(
+    command: Vec<String>,
+    args: Vec<String>,
+    guest_services: Vec<GuestServiceSpec>,
+) -> Option<Inside> {
+    let run = if command.is_empty() && args.is_empty() {
+        None
+    } else {
+        Some(Run {
+            command,
+            args,
+            workdir: None,
+            user: None,
+            when_it_ends: None,
+            stop_signal: None,
+        })
+    };
+    let services: Vec<UsesService> = guest_services
+        .into_iter()
+        .filter(|gs| !gs.service.trim().is_empty())
+        .map(|gs| UsesService {
+            service: gs.service,
+            config: gs.config_json,
+        })
+        .collect();
+    if run.is_none() && services.is_empty() {
+        None
+    } else {
+        Some(Inside {
+            run,
+            environment: None,
+            services,
+        })
+    }
+}
+
 /// Converts a Sluice `EgressPolicy` into a Virtax protobuf `Egress` configuration.
+///
+/// Virtax eBPF treats `Egress::Rules([])` as default-ALLOW; deny-all MUST be `Everything(false)`,
+/// and wildcard ports (`0..=0`) MUST be encoded as an empty `ports` vector (not `Port(0)`).
 pub fn to_virtax_egress(policy: &EgressPolicy) -> Egress {
     match policy {
         EgressPolicy::All => Egress {
             egress: Some(egress::Egress::Everything(true)),
         },
         EgressPolicy::None => Egress {
-            egress: Some(egress::Egress::Rules(Rules { rules: Vec::new() })),
+            egress: Some(egress::Egress::Everything(false)),
         },
         EgressPolicy::Rules { rules } => {
             let mapped = rules
@@ -302,7 +479,9 @@ pub fn to_virtax_egress(policy: &EgressPolicy) -> Egress {
                         "icmp" => Some(rule::Protocol::Icmp as i32),
                         _ => None,
                     };
-                    let ports = if r.port_start == r.port_end {
+                    let ports = if r.port_start == 0 && r.port_end == 0 {
+                        Vec::new()
+                    } else if r.port_start == r.port_end {
                         vec![PortOrRange {
                             port_or_range: Some(port_or_range::PortOrRange::Port(u32::from(
                                 r.port_start,
@@ -494,6 +673,7 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
     fn create_disk_from_image(
         &self,
         image: &str,
+        credential: Option<String>,
         name: Option<String>,
         labels: BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
@@ -501,7 +681,7 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         let req = FromImageRequest {
             image: image.to_owned(),
             credentials: None,
-            credential: None,
+            credential: credential.filter(|c| !c.trim().is_empty()),
             described: Some(build_described(name, labels, Vec::new())),
             architecture: None,
         };
@@ -609,6 +789,9 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
                 disk_id,
                 cpus,
                 memory_bytes,
+                command,
+                args,
+                guest_services,
             } => start::From::Oci(FromOci {
                 disk: disk_id,
                 size: Some(Size {
@@ -616,7 +799,7 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
                     memory: memory_bytes,
                     most: None,
                 }),
-                inside: None,
+                inside: build_inside_oci(command, args, guest_services),
                 interrupt_controller: None,
             }),
             MachineSource::FromPoint { point_id, disk_id } => start::From::Point(FromPoint {
@@ -728,7 +911,7 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         let req = StopRequest {
             machine: machine_id.to_owned(),
             force: Some(force),
-            grace: grace_ms,
+            grace: stop_grace_ms_to_secs(force, grace_ms),
         };
         Box::pin(async move {
             client.stop(req).await.map_err(|s| CtrlError::BackendRpc {
@@ -1010,7 +1193,10 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
 pub struct BackendMetrics {
     pub wake_calls: usize,
     pub hibernate_calls: usize,
+    pub start_calls: usize,
     pub stop_calls: usize,
+    pub last_stop_grace_secs: Option<u64>,
+    pub last_disk_credential: Option<String>,
     pub remove_machine_calls: usize,
     pub capture_calls: usize,
     pub pin_calls: usize,
@@ -1031,6 +1217,8 @@ struct InMemoryState {
     version: ClusterVersionInfo,
     pool: PoolUsage,
     default_overlay_ip: Option<Ipv4Addr>,
+    omit_overlay_ip: bool,
+    async_phase_delay: Duration,
     disks: HashMap<String, Disk>,
     machines: HashMap<String, Placed>,
     machine_disks: HashMap<String, Vec<String>>,
@@ -1082,6 +1270,8 @@ impl InMemoryVirtaxBackend {
                     reserve_bytes: 4 * 1024 * 1024 * 1024,
                 },
                 default_overlay_ip: None,
+                omit_overlay_ip: false,
+                async_phase_delay: Duration::ZERO,
                 disks: HashMap::new(),
                 machines: HashMap::new(),
                 machine_disks: HashMap::new(),
@@ -1108,6 +1298,14 @@ impl InMemoryVirtaxBackend {
 
     pub fn set_default_overlay_ip(&self, ip: Option<Ipv4Addr>) {
         self.lock().default_overlay_ip = ip;
+    }
+
+    pub fn set_omit_overlay_ip(&self, omit: bool) {
+        self.lock().omit_overlay_ip = omit;
+    }
+
+    pub fn set_async_phase_delay(&self, delay: Duration) {
+        self.lock().async_phase_delay = delay;
     }
 
     pub fn set_fail_all_restore_drills(&self, reason: Option<String>) {
@@ -1263,11 +1461,13 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     fn create_disk_from_image(
         &self,
         image: &str,
+        credential: Option<String>,
         name: Option<String>,
         labels: BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
         let res = {
             let mut st = self.lock();
+            st.metrics.last_disk_credential = credential.filter(|c| !c.trim().is_empty());
             let id = st.next_id("dsk");
             let disk = Disk {
                 id: id.clone(),
@@ -1375,18 +1575,28 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     }
 
     fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let state_arc = Arc::clone(&self.state);
         let res = {
             let mut st = self.lock();
-            let (cpus, memory, boot_disk_id, from_point_id) = match &spec.source {
+            let (cpus, memory, boot_disk_id, from_point_id, inside) = match &spec.source {
                 MachineSource::OciDisk {
                     disk_id,
                     cpus,
                     memory_bytes,
+                    command,
+                    args,
+                    guest_services,
                 } => {
                     if !st.disks.contains_key(disk_id) {
                         return ready_err(CtrlError::DiskNotFound(disk_id.clone()));
                     }
-                    (*cpus, *memory_bytes, disk_id.clone(), None)
+                    (
+                        *cpus,
+                        *memory_bytes,
+                        disk_id.clone(),
+                        None,
+                        build_inside_oci(command.clone(), args.clone(), guest_services.clone()),
+                    )
                 }
                 MachineSource::FromPoint { point_id, disk_id } => {
                     let Some(pt) = st.points.get(point_id).cloned() else {
@@ -1415,12 +1625,16 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
                         .as_ref()
                         .map(|s| (s.cpus.max(1), s.memory.max(128 * 1024 * 1024)))
                         .unwrap_or((DEFAULT_MACHINE_CPUS, DEFAULT_MACHINE_MEMORY_BYTES));
-                    (cpus, mem, disk_id.clone(), Some(point_id.clone()))
+                    (cpus, mem, disk_id.clone(), Some(point_id.clone()), pt.inside)
                 }
             };
 
             let id = st.next_id("mch");
-            let ip = st.alloc_ip();
+            let ip_opt = if st.omit_overlay_ip {
+                None
+            } else {
+                Some(st.alloc_ip().to_string())
+            };
             let block_dev = Device {
                 kind: Some(device::Kind::Block(
                     sluice_proto::pb::virtax::machine::BlockDevice {
@@ -1434,12 +1648,39 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
                 kind: Some(device::Kind::Net(NetDevice {
                     name: "eth0".to_owned(),
                     network: spec.network_id,
-                    address: Some(ip.to_string()),
+                    address: ip_opt,
                     egress: Some(to_virtax_egress(&spec.egress)),
                     names: Vec::new(),
                     scope: None,
                 })),
             };
+
+            // Simulate Virtax v0.1.20 auto-start (`wanted = Running`) and boot-failure `called_off`.
+            let failure_reason = from_point_id.as_ref().and_then(|origin| {
+                st.fail_drill_points.get(origin).cloned().or_else(|| {
+                    (spec.labels.get(LABEL_ROLE).map(String::as_str) == Some("drill"))
+                        .then(|| st.fail_all_restore_drills.clone())
+                        .flatten()
+                })
+            });
+
+            let delay = st.async_phase_delay;
+            let (initial_phase, initial_wanted, called_off) = if let Some(why) = failure_reason {
+                (
+                    Phase::Stopped,
+                    Phase::Stopped,
+                    Some(LastCalledOff {
+                        doing: Doing::Start as i32,
+                        why,
+                        at: None,
+                    }),
+                )
+            } else if delay.is_zero() {
+                (Phase::Running, Phase::Running, None)
+            } else {
+                (Phase::Stopped, Phase::Running, None)
+            };
+
             let placed = Placed {
                 id: id.clone(),
                 shape: Some(Shape {
@@ -1449,21 +1690,52 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
                     kind: 0,
                     devices: vec![block_dev, net_dev],
                 }),
+                inside,
                 on: spec.on_worker.or_else(|| Some("worker-0".to_owned())),
-                phase: Phase::Stopped as i32,
-                wanted: Phase::Stopped as i32,
+                phase: initial_phase as i32,
+                wanted: initial_wanted as i32,
                 name: spec.name,
                 labels: spec.labels.into_iter().collect(),
                 tags: spec.tags,
                 from: from_point_id,
+                called_off,
                 ..Default::default()
             };
             st.machine_disks.insert(id.clone(), vec![boot_disk_id]);
             st.machines.insert(id.clone(), placed.clone());
             let at = st.next_event_seq();
-            let _ = st
-                .event_tx
-                .send(ClusterEvent::MachineCreated { at, machine: id });
+            let _ = st.event_tx.send(ClusterEvent::MachineCreated {
+                at,
+                machine: id.clone(),
+            });
+            if initial_phase == Phase::Running {
+                let at2 = st.next_event_seq();
+                let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                    at: at2,
+                    machine: id,
+                    from: Phase::Stopped,
+                    to: Phase::Running,
+                });
+            } else if initial_wanted == Phase::Running {
+                let machine_id = id;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(m) = st.machines.get_mut(&machine_id)
+                        && m.wanted() == Phase::Running
+                        && m.phase() == Phase::Stopped
+                    {
+                        m.phase = Phase::Running as i32;
+                        let at2 = st.next_event_seq();
+                        let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                            at: at2,
+                            machine: machine_id,
+                            from: Phase::Stopped,
+                            to: Phase::Running,
+                        });
+                    }
+                });
+            }
             Ok(placed)
         };
         Box::pin(async move { res })
@@ -1503,6 +1775,17 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
             let Some(m) = st.machines.get(machine_id).cloned() else {
                 return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
             };
+            // Match upstream Virtax v0.1.20 `apply.rs:3457`: must be settled AND `wanted == Stopped`.
+            if !is_machine_settled(&m, Phase::Stopped) {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Machine.Start",
+                    detail: format!(
+                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                        m.phase(),
+                        m.wanted()
+                    ),
+                });
+            }
             if let Some(ref origin) = m.from {
                 if let Some(reason) = st.fail_drill_points.get(origin).cloned() {
                     return ready_err(CtrlError::BackendRpc {
@@ -1519,11 +1802,13 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
                     });
                 }
             }
-            let from = Phase::try_from(m.phase).unwrap_or(Phase::Stopped);
+            let from = m.phase();
             if let Some(entry) = st.machines.get_mut(machine_id) {
                 entry.phase = Phase::Running as i32;
                 entry.wanted = Phase::Running as i32;
+                entry.called_off = None;
             }
+            st.metrics.start_calls += 1;
             let at = st.next_event_seq();
             let _ = st.event_tx.send(ClusterEvent::MachinePhase {
                 at,
@@ -1539,25 +1824,57 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     fn stop_machine(
         &self,
         machine_id: &str,
-        _force: bool,
-        _grace_ms: Option<u64>,
+        force: bool,
+        grace_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let state_arc = Arc::clone(&self.state);
         let res = {
             let mut st = self.lock();
-            let Some(m) = st.machines.get_mut(machine_id) else {
-                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            let delay = st.async_phase_delay;
+            let from = {
+                let Some(m) = st.machines.get(machine_id) else {
+                    return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+                };
+                m.phase()
             };
-            let from = Phase::try_from(m.phase).unwrap_or(Phase::Stopped);
-            m.phase = Phase::Stopped as i32;
-            m.wanted = Phase::Stopped as i32;
             st.metrics.stop_calls += 1;
-            let at = st.next_event_seq();
-            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
-                at,
-                machine: machine_id.to_owned(),
-                from,
-                to: Phase::Stopped,
-            });
+            st.metrics.last_stop_grace_secs = stop_grace_ms_to_secs(force, grace_ms);
+            if delay.is_zero() || from == Phase::Stopped {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.phase = Phase::Stopped as i32;
+                    m.wanted = Phase::Stopped as i32;
+                }
+                let at = st.next_event_seq();
+                let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                    at,
+                    machine: machine_id.to_owned(),
+                    from,
+                    to: Phase::Stopped,
+                });
+            } else {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.wanted = Phase::Stopped as i32;
+                }
+                let machine_owned = machine_id.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = st.machines.get_mut(&machine_owned)
+                        && entry.wanted() == Phase::Stopped
+                        && entry.phase() != Phase::Stopped
+                    {
+                        let prev = entry.phase();
+                        entry.phase = Phase::Stopped as i32;
+                        let at = st.next_event_seq();
+                        let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                            at,
+                            machine: machine_owned,
+                            from: prev,
+                            to: Phase::Stopped,
+                        });
+                    }
+                });
+            }
             Ok(())
         };
         Box::pin(async move { res })
@@ -1569,7 +1886,18 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
             let Some(m) = st.machines.get_mut(machine_id) else {
                 return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
             };
-            let from = Phase::try_from(m.phase).unwrap_or(Phase::Running);
+            // Match upstream Virtax v0.1.20 `apply.rs:908`: must be settled `Phase::Running`.
+            if !is_machine_settled(m, Phase::Running) {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Machine.Hibernate",
+                    detail: format!(
+                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                        m.phase(),
+                        m.wanted()
+                    ),
+                });
+            }
+            let from = m.phase();
             m.phase = Phase::Hibernated as i32;
             m.wanted = Phase::Hibernated as i32;
             st.metrics.hibernate_calls += 1;
@@ -1591,7 +1919,17 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
             let Some(m) = st.machines.get_mut(machine_id) else {
                 return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
             };
-            let from = Phase::try_from(m.phase).unwrap_or(Phase::Hibernated);
+            if !is_machine_settled(m, Phase::Hibernated) {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Machine.Wake",
+                    detail: format!(
+                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                        m.phase(),
+                        m.wanted()
+                    ),
+                });
+            }
+            let from = m.phase();
             m.phase = Phase::Running as i32;
             m.wanted = Phase::Running as i32;
             st.metrics.wake_calls += 1;
@@ -1610,9 +1948,21 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     fn remove_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Vec<String>, CtrlError>> {
         let res = {
             let mut st = self.lock();
-            if st.machines.remove(machine_id).is_none() {
+            let Some(m) = st.machines.get(machine_id) else {
                 return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+            };
+            // Match upstream Virtax v0.1.20 `apply.rs:3302`: must be settled `Phase::Stopped`.
+            if !is_machine_settled(m, Phase::Stopped) {
+                return ready_err(CtrlError::BackendRpc {
+                    op: "Machine.Remove",
+                    detail: format!(
+                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                        m.phase(),
+                        m.wanted()
+                    ),
+                });
             }
+            st.machines.remove(machine_id);
             st.metrics.remove_machine_calls += 1;
             let left = st.machine_disks.remove(machine_id).unwrap_or_default();
             let at = st.next_event_seq();

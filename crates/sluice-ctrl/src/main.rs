@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use clap::Parser;
 use sluice_ctrl::{
-    DEFAULT_API_LISTEN_ADDR, GrpcVirtaxBackend, HostKernelTelemetryProvider, InMemoryTelemetryProvider,
-    InMemoryVirtaxBackend, Orchestrator, OrchestratorConfig, StateStore, TelemetryProvider,
-    VirtaxControlBackend, start_api_server,
+    DEFAULT_API_LISTEN_ADDR, GrpcVirtaxBackend, HostKernelTelemetryProvider,
+    InMemoryTelemetryProvider, InMemoryVirtaxBackend, L7HealthDrillProbe, Orchestrator,
+    OrchestratorConfig, RunningPhaseDrillProbe, StateStore, TelemetryProvider,
+    VirtaxControlBackend, start_api_server_with_origins,
 };
 use sluice_proto::{Api, AuthProof, DrainPolicy, VirtaxClient};
 use sluice_proxy::{DirectOverlayConfig, serve_tcp};
@@ -56,6 +57,10 @@ struct SluicedArgs {
     #[arg(long = "beacon-uid")]
     beacon_uids: Vec<u32>,
 
+    /// Allowed peer usernames for dynamic SO_PEERCRED UID resolution (repeatable, defaults to virtax-sluice-hostd).
+    #[arg(long = "beacon-user")]
+    beacon_users: Vec<String>,
+
     /// Optional loopback TCP address for HMAC-SHA256 readiness beacons.
     #[arg(long, env = "SLUICE_BEACON_LOOPBACK")]
     beacon_loopback: Option<SocketAddr>,
@@ -64,9 +69,29 @@ struct SluicedArgs {
     #[arg(long, env = "SLUICE_BEACON_SECRET")]
     beacon_secret: Option<String>,
 
-    /// Optional Bearer token required by REST and SSE API clients.
+    /// Bearer token required by REST and SSE API clients (required unless --allow-unauthenticated is set).
     #[arg(long, env = "SLUICE_API_TOKEN")]
     api_token: Option<String>,
+
+    /// Explicitly allow unauthenticated REST/SSE API access (intended for isolated local development only).
+    #[arg(long, default_value_t = false)]
+    allow_unauthenticated: bool,
+
+    /// Additional CORS origin URLs allowed beyond loopback origins (repeatable).
+    #[arg(long = "cors-origin")]
+    cors_origins: Vec<String>,
+
+    /// Default Virtax registry credential ID for private/local OCI image pulls.
+    #[arg(long = "registry-cred", env = "SLUICE_REGISTRY_CRED")]
+    registry_cred: Option<String>,
+
+    /// Default Virtax guest service name attached to FromOci VMs (defaults to sluice-guestd when beacon mode is active).
+    #[arg(long = "guest-service", env = "SLUICE_GUEST_SERVICE")]
+    guest_service: Option<String>,
+
+    /// Host service base URL passed to sluice-guestd for readiness beacons (default http://10.64.255.205:7490).
+    #[arg(long = "hostd-url", env = "SLUICE_HOSTD_URL", default_value = "http://10.64.255.205:7490")]
+    hostd_url: String,
 
     /// Optional host source IP bound on DirectOverlay upstream dials (e.g. virtax-net0 gateway).
     #[arg(long, env = "SLUICE_OVERLAY_SOURCE_IP")]
@@ -95,6 +120,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = SluicedArgs::parse();
+
+    let api_token = args
+        .api_token
+        .clone()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    if api_token.is_none() && !args.allow_unauthenticated {
+        return Err(
+            "refusing to start unauthenticated operator API: set --api-token / SLUICE_API_TOKEN or pass --allow-unauthenticated explicitly for local development".into(),
+        );
+    }
 
     let store = if args.db_path.as_os_str() == ":memory:" {
         Arc::new(StateStore::open_in_memory()?)
@@ -129,12 +165,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..DirectOverlayConfig::default()
     };
 
+    let default_guest_service = args
+        .guest_service
+        .clone()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!args.in_memory && !args.auto_promote_without_beacon)
+                .then(|| "sluice-guestd".to_owned())
+        });
+
+    let drill_probe: Arc<dyn sluice_ctrl::DrillReadinessProbe> = if args.in_memory {
+        Arc::new(RunningPhaseDrillProbe)
+    } else {
+        Arc::new(L7HealthDrillProbe::default())
+    };
+
     let config = OrchestratorConfig {
         settle_delay: Duration::from_millis(args.settle_delay_ms),
         pool_budget_limit: args.pool_budget_limit,
         overlay_config,
         fallback_to_tunnel: true,
         auto_promote_on_running: args.auto_promote_without_beacon || args.in_memory,
+        drill_probe,
+        default_registry_credential: args
+            .registry_cred
+            .clone()
+            .filter(|c| !c.trim().is_empty()),
+        default_guest_service,
+        hostd_url: Some(args.hostd_url.clone()),
         ..OrchestratorConfig::default()
     };
 
@@ -156,14 +215,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "linux")]
     if let Some(uds_path) = args.beacon_uds {
-        let mut uids = args.beacon_uids.clone();
-        if uids.is_empty() {
-            if let Some(uid) = sluice_sys::beacon::resolve_user_uid("virtax-sluice-hostd") {
-                uids.push(uid);
-            }
-            uids.push(0);
-        }
-        let policy = sluice_sys::beacon::PeerUidPolicy::from_uids(uids);
+        let base_uids = if args.beacon_uids.is_empty() {
+            vec![0]
+        } else {
+            args.beacon_uids.clone()
+        };
+        let usernames = if args.beacon_users.is_empty() && args.beacon_uids.is_empty() {
+            vec!["virtax-sluice-hostd".to_owned()]
+        } else {
+            args.beacon_users.clone()
+        };
+        let policy = sluice_sys::beacon::PeerUidPolicy::from_uids(base_uids)
+            .with_usernames(usernames);
         let bound = orchestrator
             .start_uds_beacon_listener(uds_path, policy)
             .await?;
@@ -172,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(target_os = "linux"))]
     if let Some(uds_path) = args.beacon_uds {
-        let _ = &args.beacon_uids;
+        let _ = (&args.beacon_uids, &args.beacon_users);
         tracing::warn!(
             path = %uds_path.display(),
             "SO_PEERCRED UDS beacon listener is Linux-only; use --beacon-loopback on this OS"
@@ -199,10 +262,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let api_server = start_api_server(
+    let api_server = start_api_server_with_origins(
         args.api_listen,
         Arc::clone(&orchestrator),
-        args.api_token,
+        api_token,
+        args.cors_origins,
     )
     .await?;
     tracing::info!(addr = %api_server.local_addr(), "sluiced operator REST + SSE API listening");

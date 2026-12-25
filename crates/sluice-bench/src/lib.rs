@@ -6,22 +6,34 @@
 //! aggregated `results/receipt-bundle.json` (directly compatible with the Sluice Operator
 //! Workbench `WorkbenchBundle` contract), and deterministic `results/SHA256SUMS`.
 
+#[cfg(feature = "host")]
 pub mod bundle;
+#[cfg(feature = "host")]
 pub mod cli;
+#[cfg(feature = "host")]
 pub mod env;
 pub mod error;
+#[cfg(feature = "host")]
 pub mod kvm;
+#[cfg(feature = "host")]
 pub mod local_selftest;
 pub mod traffic;
 
+#[cfg(feature = "host")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
 use sluice_proto::ProofReport;
 
+#[cfg(feature = "host")]
 use crate::bundle::{WorkbenchBundle, build_workbench_bundle, write_receipts_and_checksums};
+#[cfg(feature = "host")]
 use crate::cli::{BenchConfig, BenchMode, SuiteId};
+#[cfg(feature = "host")]
 use crate::env::collect_environment;
+#[cfg(feature = "host")]
 use crate::error::BenchError;
 
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchRunSummary {
     pub mode: String,
@@ -32,6 +44,7 @@ pub struct BenchRunSummary {
     pub checksummed_files: Vec<(String, String)>,
 }
 
+#[cfg(feature = "host")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuiteOutcome {
     pub suite: String,
@@ -43,6 +56,7 @@ pub struct SuiteOutcome {
 
 /// Executes the configured proof suites, builds the `WorkbenchBundle`, and writes
 /// `proof-p*.json`, `receipt-bundle.json`, and `SHA256SUMS` into `config.out_dir`.
+#[cfg(feature = "host")]
 pub async fn run_bench(config: BenchConfig) -> Result<(BenchRunSummary, WorkbenchBundle), BenchError> {
     if let Some(ref checkpoint_path) = config.sigkill_worker_checkpoint {
         local_selftest::run_internal_sigkill_worker(checkpoint_path)?;

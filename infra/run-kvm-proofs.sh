@@ -9,13 +9,15 @@ POOL_SIZE="${POOL_SIZE:-64GiB}"
 RESULTS_DIR="${RESULTS_DIR:-${PWD}/results}"
 SLUICE_STATE_DIR="${SLUICE_STATE_DIR:-${PWD}/.virtax-state-work}"
 BENCH_BIN="${BENCH_BIN:-${PWD}/target/release/sluice-bench}"
+SLUICED_BIN="${SLUICED_BIN:-${PWD}/target/release/sluiced}"
+SLUICE_CLI_BIN="${SLUICE_CLI_BIN:-${PWD}/target/release/sluice}"
 BENCH_SUITES="${BENCH_SUITES:-all}"
 BENCH_CUTOVERS="${BENCH_CUTOVERS:-50}"
 BENCH_SERVICE="${BENCH_SERVICE:-payments-grpc}"
 SKIP_VIRTAX_UP="${SKIP_VIRTAX_UP:-0}"
 
 log() {
-  printf '[kvm-proofs] %s\n' "$*"
+  printf '[kvm-proofs] %s\n' "$*" >&2
 }
 
 die() {
@@ -27,6 +29,8 @@ require_prereqs() {
   [[ "$(uname -s)" == "Linux" ]] || die "KVM proof runner requires Linux"
   [[ -e /dev/kvm ]] || die "/dev/kvm not present on runner"
   [[ -x "${BENCH_BIN}" ]] || die "Missing sluice-bench binary at ${BENCH_BIN}"
+  [[ -x "${SLUICED_BIN}" ]] || die "Missing sluiced binary at ${SLUICED_BIN}"
+  [[ -x "${SLUICE_CLI_BIN}" ]] || die "Missing sluice CLI binary at ${SLUICE_CLI_BIN}"
   for bin in docker jq sha256sum curl; do
     command -v "${bin}" >/dev/null 2>&1 || die "Missing required command: ${bin}"
   done
@@ -62,8 +66,15 @@ build_and_push_musl_image() {
   local local_tag="127.0.0.1:5000/${name}:v1"
 
   log "Building static musl OCI image ${name} (--provenance=false)"
-  docker build --provenance=false -f "${dockerfile}" -t "${local_tag}" . >/dev/null
-  docker push "${local_tag}" >/dev/null
+  local build_log
+  build_log="$(mktemp)"
+  if ! docker build --provenance=false --progress=plain -f "${dockerfile}" -t "${local_tag}" . >"${build_log}" 2>&1; then
+    cat "${build_log}" >&2
+    rm -f "${build_log}"
+    die "docker build failed for ${name} (${dockerfile})"
+  fi
+  rm -f "${build_log}"
+  docker push "${local_tag}" >/dev/null 2>&1
 
   local digest
   digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${local_tag}" | awk -F'@' '{print $2}')"
@@ -75,23 +86,16 @@ bootstrap_cluster_with_services() {
   mkdir -p "${SLUICE_STATE_DIR}"
   chmod 700 "${SLUICE_STATE_DIR}"
 
-  local beacon_secret
-  beacon_secret="$(head -c 32 /dev/urandom | sha256sum | awk '{print $1}')"
-  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    echo "::add-mask::${beacon_secret}"
-  fi
-  SLUICE_BEACON_SECRET="${beacon_secret}"
-
   local extra_toml="${SLUICE_STATE_DIR}/extra-services.toml"
-  umask 077
-  cat > "${extra_toml}" <<EOF
+  (
+    umask 077
+    cat > "${extra_toml}" <<EOF
 [[cluster.host_services]]
 name = "sluice-hostd"
 at = "10.64.255.205"
 image = "${SLUICE_HOSTD_IMAGE}"
 command = ["/sluice-hostd"]
-config = { port = 7490, uds_beacon_path = "/run/sluice/beacons.sock", loopback_beacon_addr = "127.0.0.1:9481", guest_service_name = "sluice-guestd" }
-variables = { SLUICE_BEACON_SECRET = "${SLUICE_BEACON_SECRET}" }
+config = { port = 7490, uds_beacon_path = "/run/sluice/beacons.sock", guest_service_name = "sluice-guestd" }
 
 [[cluster.guest_services]]
 name = "sluice-guestd"
@@ -99,6 +103,7 @@ image = "${SLUICE_GUESTD_IMAGE}"
 command = ["/sluice-guestd"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 EOF
+  )
   chmod 600 "${extra_toml}"
 
   if [[ "${SKIP_VIRTAX_UP}" != "1" ]]; then
@@ -116,16 +121,19 @@ EOF
   # shellcheck disable=SC1090
   source "${sluice_env}"
 
-  # Wait briefly for virtax-worker to unpack and start sluice-hostd on 10.64.255.205:7490.
+  # Fail fast if virtax-worker does not unpack and start sluice-hostd within 45s.
   local tries=0
   until curl -fsS --max-time 1 "http://10.64.255.205:7490/healthz" >/dev/null 2>&1; do
     tries=$((tries + 1))
-    if (( tries >= 30 )); then
-      log "sluice-hostd healthz not yet reachable after 15s; continuing into sluice-bench"
-      break
+    if (( tries >= 90 )); then
+      log "sluice-hostd unhealthy after 45s; dumping host service log"
+      sudo tail -n 120 /var/lib/virtax/services/host/sluice-hostd/log >&2 2>/dev/null || true
+      sudo journalctl --no-pager -n 60 -u virtax-worker >&2 2>/dev/null || true
+      die "sluice-hostd did not become healthy on http://10.64.255.205:7490/healthz within 45s"
     fi
     sleep 0.5
   done
+  log "sluice-hostd healthy on http://10.64.255.205:7490/healthz (pure SO_PEERCRED UDS mode)"
 }
 
 run_bench_kvm() {
@@ -133,21 +141,25 @@ run_bench_kvm() {
   mkdir -p "${RESULTS_DIR}"
 
   local bench_env="${SLUICE_STATE_DIR}/.bench-env"
-  umask 077
-  {
-    cat "${SLUICE_STATE_DIR}/.sluice-env"
-    printf "export SLUICE_DEMO_IMAGE='%s'\n" "${SLUICE_DEMO_IMAGE}"
-    printf "export SLUICE_GUESTD_IMAGE='%s'\n" "${SLUICE_GUESTD_IMAGE}"
-    printf "export SLUICE_HOSTD_IMAGE='%s'\n" "${SLUICE_HOSTD_IMAGE}"
-    printf "export SLUICE_BEACON_SECRET='%s'\n" "${SLUICE_BEACON_SECRET}"
-    printf "export SLUICE_HOSTD_URL='http://10.64.255.205:7490'\n"
-    if [[ -n "${GITHUB_SHA:-}" ]]; then
-      printf "export GITHUB_SHA='%s'\n" "${GITHUB_SHA}"
-    fi
-    if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
-      printf "export GITHUB_RUN_ID='%s'\n" "${GITHUB_RUN_ID}"
-    fi
-  } > "${bench_env}"
+  (
+    umask 077
+    {
+      cat "${SLUICE_STATE_DIR}/.sluice-env"
+      printf "export SLUICE_DEMO_IMAGE='%s'\n" "${SLUICE_DEMO_IMAGE}"
+      printf "export SLUICE_GUESTD_IMAGE='%s'\n" "${SLUICE_GUESTD_IMAGE}"
+      printf "export SLUICE_HOSTD_IMAGE='%s'\n" "${SLUICE_HOSTD_IMAGE}"
+      printf "export SLUICE_SLUICED_BIN='%s'\n" "${SLUICED_BIN}"
+      printf "export SLUICE_CLI_BIN='%s'\n" "${SLUICE_CLI_BIN}"
+      printf "export SLUICE_BEACON_UDS='/run/sluice/beacons.sock'\n"
+      printf "export SLUICE_HOSTD_URL='http://10.64.255.205:7490'\n"
+      if [[ -n "${GITHUB_SHA:-}" ]]; then
+        printf "export GITHUB_SHA='%s'\n" "${GITHUB_SHA}"
+      fi
+      if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+        printf "export GITHUB_RUN_ID='%s'\n" "${GITHUB_RUN_ID}"
+      fi
+    } > "${bench_env}"
+  )
   chmod 600 "${bench_env}"
 
   log "Executing sluice-bench --mode kvm (suites=${BENCH_SUITES}, cutovers=${BENCH_CUTOVERS})"

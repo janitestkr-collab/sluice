@@ -384,6 +384,7 @@ main() {
     --db-path "${TMP_DIR}/sluiced-p6.db" \
     --settle-delay-ms 3000 \
     --auto-promote-without-beacon \
+    --allow-unauthenticated \
     >"${TMP_DIR}/sluiced.log" 2>&1 &
   SLUICED_PID=$!
 

@@ -11,16 +11,18 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use sluice_ctrl::{
-    BurstRequest, CanaryRequest, CreateMachineSpec, CtrlError, DEFAULT_SETTLE_DELAY,
-    DeployRequest, FS_WRITE_CHUNK_BYTES, InMemoryTelemetryProvider, InMemoryVirtaxBackend,
-    LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource, Orchestrator,
-    OrchestratorConfig, PoolUsage, StateStore, StoredReplica, VerifyPointRequest,
-    VirtaxControlBackend,
+    BurstRequest, CanaryRequest, CreateMachineSpec, CtrlError, CutoverRequest,
+    DEFAULT_SETTLE_DELAY, DeployRequest, FS_WRITE_CHUNK_BYTES, InMemoryTelemetryProvider,
+    InMemoryVirtaxBackend, L7HealthDrillProbe, LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE,
+    LABEL_SERVICE, MachineSource, Orchestrator, OrchestratorConfig, PoolUsage, StateStore,
+    StoredReplica, VerifyPointRequest, VirtaxControlBackend, stop_grace_ms_to_secs,
+    to_virtax_egress,
 };
-use sluice_proto::pb::virtax::machine::{Point, PointDisk};
+use sluice_proto::pb::virtax::machine::{Point, PointDisk, egress};
 use sluice_proto::{
-    BeaconEvent, DrainPolicy, EgressPolicy, MatchRule, ProbeKind, ProbeSpec, ReceiptEventKind,
-    ReplicaPhase, ScalePolicy, ServiceSpec, SloPolicy, TransportMode, UpstreamProtocol,
+    BeaconEvent, DrainPolicy, EgressPolicy, EgressRule, MatchRule, ProbeKind, ProbeSpec,
+    ReceiptEventKind, ReplicaPhase, ScalePolicy, ServiceSpec, SloPolicy, TransportMode,
+    UpstreamProtocol,
 };
 use sluice_proxy::{
     BackendEndpoint, BoxedIo, ConnectFuture, InsideTunnelDialer, ReplicaState, serve_tcp,
@@ -504,6 +506,7 @@ async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
         let drill_disk = shared_backend
             .create_disk_from_image(
                 "billing:v1",
+                None,
                 Some("drill-orphan-disk".to_owned()),
                 BTreeMap::from([
                     (LABEL_MANAGED.to_owned(), "true".to_owned()),
@@ -520,6 +523,9 @@ async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
                     disk_id: drill_disk.id,
                     cpus: 1,
                     memory_bytes: 256 * 1024 * 1024,
+                    command: Vec::new(),
+                    args: Vec::new(),
+                    guest_services: Vec::new(),
                 },
                 network_id: "net_prod".to_owned(),
                 egress: EgressPolicy::None,
@@ -533,13 +539,13 @@ async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
             })
             .await
             .unwrap();
-        shared_backend.start_machine(&drill_vm.id).await.unwrap();
         orphan_drill_id = drill_vm.id;
 
         // Simulate crash mid-cutover: a replica marked Draining in SQLite WAL.
         let leftover_disk = shared_backend
             .create_disk_from_image(
                 "billing:v0",
+                None,
                 None,
                 BTreeMap::from([
                     (LABEL_MANAGED.to_owned(), "true".to_owned()),
@@ -555,6 +561,9 @@ async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
                     disk_id: leftover_disk.id.clone(),
                     cpus: 1,
                     memory_bytes: 256 * 1024 * 1024,
+                    command: Vec::new(),
+                    args: Vec::new(),
+                    guest_services: Vec::new(),
                 },
                 network_id: "net_prod".to_owned(),
                 egress: EgressPolicy::None,
@@ -569,7 +578,6 @@ async fn sigkill_crash_reconciliation_recovers_wal_state_and_purges_orphans() {
             })
             .await
             .unwrap();
-        shared_backend.start_machine(&leftover_vm.id).await.unwrap();
         draining_leftover_id = leftover_vm.id.clone();
         store
             .upsert_replica(&StoredReplica {
@@ -882,7 +890,7 @@ async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop()
 
     // Create backend machines explicitly and wire their ReplicaStates to the two local test servers.
     let v1_disk = backend
-        .create_disk_from_image("checkout:v1", None, BTreeMap::new())
+        .create_disk_from_image("checkout:v1", None, None, BTreeMap::new())
         .await
         .unwrap();
     let v1_vm = backend
@@ -892,6 +900,9 @@ async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop()
                 disk_id: v1_disk.id.clone(),
                 cpus: 1,
                 memory_bytes: 256 * 1024 * 1024,
+                command: Vec::new(),
+                args: Vec::new(),
+                guest_services: Vec::new(),
             },
             network_id: "net_prod".to_owned(),
             egress: EgressPolicy::None,
@@ -905,10 +916,9 @@ async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop()
         })
         .await
         .unwrap();
-    backend.start_machine(&v1_vm.id).await.unwrap();
 
     let v2_disk = backend
-        .create_disk_from_image("checkout:v2", None, BTreeMap::new())
+        .create_disk_from_image("checkout:v2", None, None, BTreeMap::new())
         .await
         .unwrap();
     let v2_vm = backend
@@ -918,6 +928,9 @@ async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop()
                 disk_id: v2_disk.id.clone(),
                 cpus: 1,
                 memory_bytes: 256 * 1024 * 1024,
+                command: Vec::new(),
+                args: Vec::new(),
+                guest_services: Vec::new(),
             },
             network_id: "net_prod".to_owned(),
             egress: EgressPolicy::None,
@@ -931,7 +944,6 @@ async fn slo_auto_rollback_enforces_mechanical_drain_fence_before_machine_stop()
         })
         .await
         .unwrap();
-    backend.start_machine(&v2_vm.id).await.unwrap();
 
     let v1_rep = ReplicaState::new(
         v1_vm.id.clone(),
@@ -1223,4 +1235,495 @@ async fn hibernate_enforces_mechanical_drain_fence_before_machine_hibernate() {
         .expect("hibernate ok");
     assert_eq!(resp.hibernated_machines, vec![mch_id]);
     assert_eq!(backend.metrics().hibernate_calls, 1);
+}
+
+#[test]
+fn virtax_egress_none_encodes_everything_false_and_wildcard_ports_empty_and_grace_ms_to_secs() {
+    // EgressPolicy::None MUST encode as Everything(false) (empty Rules is allow-all in Virtax eBPF).
+    let none = to_virtax_egress(&EgressPolicy::None);
+    assert_eq!(none.egress, Some(egress::Egress::Everything(false)));
+
+    let all = to_virtax_egress(&EgressPolicy::All);
+    assert_eq!(all.egress, Some(egress::Egress::Everything(true)));
+
+    // port_start=0 && port_end=0 MUST encode as empty ports vec (Port(0) is rejected by Virtax).
+    let wildcard = to_virtax_egress(&EgressPolicy::Rules {
+        rules: vec![EgressRule {
+            cidr: "10.0.0.0/8".to_owned(),
+            protocol: "tcp".to_owned(),
+            port_start: 0,
+            port_end: 0,
+            allow: true,
+        }],
+    });
+    let Some(egress::Egress::Rules(rules)) = wildcard.egress else {
+        panic!("expected Rules egress");
+    };
+    assert_eq!(rules.rules.len(), 1);
+    assert!(
+        rules.rules[0].ports.is_empty(),
+        "0..0 wildcard rule must emit empty ports vec"
+    );
+
+    // StopRequest.grace converts ms -> secs (div_ceil) and sends None on force=true.
+    assert_eq!(stop_grace_ms_to_secs(false, Some(15_000)), Some(15));
+    assert_eq!(stop_grace_ms_to_secs(false, Some(1_500)), Some(2));
+    assert_eq!(stop_grace_ms_to_secs(false, Some(0)), Some(0));
+    assert_eq!(stop_grace_ms_to_secs(true, Some(15_000)), None);
+}
+
+#[tokio::test]
+async fn real_virtax_parity_auto_starts_enforces_settled_remove_and_threads_cred_and_guestd() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_async_phase_delay(Duration::from_millis(25));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store.clone(),
+        telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: true,
+            default_registry_credential: Some("rgc_local_01".to_owned()),
+            default_guest_service: Some("sluice-guestd".to_owned()),
+            hostd_url: Some("http://10.64.255.205:7490".to_owned()),
+            ..OrchestratorConfig::default()
+        },
+    );
+
+    orch.upsert_service(sample_spec("parity-svc")).unwrap();
+    let dep = orch
+        .deploy_revision(
+            "parity-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("172.17.0.1:5000/demo:v1".to_owned()),
+                command: vec!["/sluice-demo-app".to_owned()],
+                args: vec!["--revision=v1".to_owned()],
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy must succeed with async_phase_delay and zero post-create start_machine");
+
+    // Zero post-create Machine.Start calls (Virtax auto-starts after Create).
+    assert_eq!(backend.metrics().start_calls, 0);
+    // Registry credential, command/args, and sluice-guestd UsesService threaded through.
+    assert_eq!(
+        backend.metrics().last_disk_credential.as_deref(),
+        Some("rgc_local_01")
+    );
+    let placed = backend.get_machine(&dep.machines[0]).await.unwrap();
+    let inside = placed.inside.expect("FromOci.inside must be populated");
+    assert_eq!(inside.run.as_ref().unwrap().command, vec!["/sluice-demo-app"]);
+    assert_eq!(inside.run.as_ref().unwrap().args, vec!["--revision=v1"]);
+    assert_eq!(inside.services.len(), 1);
+    assert_eq!(inside.services[0].service, "sluice-guestd");
+    assert!(
+        inside.services[0]
+            .config
+            .as_deref()
+            .unwrap()
+            .contains("10.64.255.205:7490/v1/ready")
+    );
+
+    // Verify InMemoryVirtaxBackend rejects post-create Machine.Start and premature Machine.Remove.
+    assert!(backend.start_machine(&dep.machines[0]).await.is_err());
+    assert!(backend.remove_machine(&dep.machines[0]).await.is_err());
+
+    // Cutover with stop_old=true awaits settled Stopped, removes old VM/disk & SQLite row.
+    let v1_id = dep.machines[0].clone();
+    let cut = orch
+        .cutover(
+            "parity-svc",
+            CutoverRequest {
+                to_revision: "v2".to_owned(),
+                image: Some("172.17.0.1:5000/demo:v2".to_owned()),
+                stop_old: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cutover with stop_old=true");
+    assert_eq!(cut.new_revision, "v2");
+    assert!(backend.get_machine(&v1_id).await.is_err(), "old VM must be removed");
+    assert_eq!(
+        store.list_replicas(Some("parity-svc")).unwrap().len(),
+        1,
+        "stale SQLite replica row must be deleted"
+    );
+    assert_eq!(backend.metrics().last_stop_grace_secs, Some(3));
+}
+
+#[tokio::test]
+async fn oscillating_keep_old_cutovers_reactivate_quiesced_replicas_without_provisioning() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("oscillate-svc")).unwrap();
+    let dep_v1 = orch
+        .deploy_revision(
+            "oscillate-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                replicas: Some(1),
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dep_v2 = orch
+        .deploy_revision(
+            "oscillate-svc",
+            DeployRequest {
+                revision: "v2".to_owned(),
+                image: Some("demo:v2".to_owned()),
+                replicas: Some(1),
+                cutover: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let v1_id = dep_v1.machines[0].clone();
+    let v2_id = dep_v2.machines[0].clone();
+    assert_eq!(backend.machine_count(), 2);
+
+    // Cutover #1: v1 -> v2 with --keep-old (v1 transitions to Quiesced).
+    let c1 = orch
+        .cutover(
+            "oscillate-svc",
+            CutoverRequest {
+                to_revision: "v2".to_owned(),
+                stop_old: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cutover #1 to v2");
+    assert_eq!(c1.new_machines, vec![v2_id.clone()]);
+    assert_eq!(
+        orch.get_replica_state("oscillate-svc", &v1_id).unwrap().phase(),
+        ReplicaPhase::Quiesced
+    );
+    assert_eq!(backend.machine_count(), 2);
+
+    // Cutover #2: v2 -> v1 with --keep-old MUST reactivate kept Quiesced v1 without provisioning.
+    let c2 = orch
+        .cutover(
+            "oscillate-svc",
+            CutoverRequest {
+                to_revision: "v1".to_owned(),
+                stop_old: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cutover #2 back to v1");
+    assert_eq!(c2.new_machines, vec![v1_id.clone()]);
+    assert_eq!(
+        orch.get_replica_state("oscillate-svc", &v1_id).unwrap().phase(),
+        ReplicaPhase::Healthy
+    );
+    assert_eq!(
+        orch.get_replica_state("oscillate-svc", &v2_id).unwrap().phase(),
+        ReplicaPhase::Quiesced
+    );
+    assert_eq!(
+        backend.machine_count(),
+        2,
+        "oscillating --keep-old cutovers must not provision duplicate VMs"
+    );
+
+    // Cutover #3: v1 -> v2 with --keep-old reactivates v2 cleanly too.
+    let c3 = orch
+        .cutover(
+            "oscillate-svc",
+            CutoverRequest {
+                to_revision: "v2".to_owned(),
+                stop_old: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cutover #3 back to v2");
+    assert_eq!(c3.new_machines, vec![v2_id]);
+    assert_eq!(backend.machine_count(), 2);
+}
+
+#[tokio::test]
+async fn slo_tracker_preserved_across_rebuild_sticky_persists_and_missing_overlay_ip_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("sticky.db");
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open(&db_path).unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(true));
+
+    orch.upsert_service(sample_spec("svc-a")).unwrap();
+    orch.deploy_revision(
+        "svc-a",
+        DeployRequest {
+            revision: "v1".to_owned(),
+            image: Some("demo:v1".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    orch.set_canary(
+        "svc-a",
+        CanaryRequest {
+            revision: "v2".to_owned(),
+            weight: 20,
+            sticky_header: Some("x-tenant".to_owned()),
+            sticky_mode: Some("hash".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Record samples into svc-a's canary SloTracker, then mutate an unrelated service svc-b.
+    let snap_before = orch.routing().load_full();
+    let canary_slo = snap_before
+        .services
+        .iter()
+        .find(|s| s.spec.name == "svc-a")
+        .unwrap()
+        .pools
+        .iter()
+        .find(|p| p.revision_id == "v2")
+        .unwrap()
+        .slo
+        .clone();
+    canary_slo.record_outcome(500, None, 1_000, false);
+    canary_slo.record_outcome(500, None, 1_000, false);
+    assert_eq!(canary_slo.snapshot().total_samples, 2);
+
+    // Unrelated upsert_service triggers rebuild_routing_snapshot; canary SloTracker MUST survive.
+    orch.upsert_service(sample_spec("svc-b")).unwrap();
+    let snap_after = orch.routing().load_full();
+    let preserved_slo = snap_after
+        .services
+        .iter()
+        .find(|s| s.spec.name == "svc-a")
+        .unwrap()
+        .pools
+        .iter()
+        .find(|p| p.revision_id == "v2")
+        .unwrap()
+        .slo
+        .clone();
+    assert_eq!(
+        preserved_slo.snapshot().total_samples,
+        2,
+        "unrelated service rebuild must not wipe active canary SloTracker"
+    );
+
+    // Missing overlay IP MUST return hard error instead of falling back to 127.0.0.1.
+    backend.set_omit_overlay_ip(true);
+    let ip_err = orch
+        .deploy_revision(
+            "svc-b",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("missing overlay IP must fail");
+    assert!(ip_err.to_string().contains("IPv4 overlay address"));
+    backend.set_omit_overlay_ip(false);
+
+    // Restart from same SQLite WAL DB and verify sticky affinity is preserved.
+    drop(orch);
+    let store2 = Arc::new(StateStore::open(&db_path).unwrap());
+    let orch2 = Orchestrator::new(
+        backend,
+        store2,
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(true),
+    );
+    orch2.reconcile_after_restart().await.unwrap();
+    let snap2 = orch2.routing().load_full();
+    let restored_svc_a = snap2
+        .services
+        .iter()
+        .find(|s| s.spec.name == "svc-a")
+        .unwrap();
+    let sticky = restored_svc_a
+        .sticky
+        .as_ref()
+        .expect("sticky affinity must be restored from SQLite WAL");
+    assert_eq!(sticky.header_name, "x-tenant");
+    assert_eq!(sticky.mode, sluice_proxy::StickyMode::ConsistentHash);
+}
+
+#[tokio::test]
+async fn cutover_waits_for_healthy_before_replacing_live_replicas_and_l7_drill_probe_enforces_http() {
+    let (ok_addr, ok_task) = spawn_http_backend(StatusCode::OK, "ok").await;
+    let (bad_addr, bad_task) = spawn_http_backend(StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_default_overlay_ip(Some(Ipv4Addr::LOCALHOST));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store,
+        telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: false,
+            readiness_timeout: Duration::from_millis(200),
+            drill_probe: Arc::new(L7HealthDrillProbe {
+                overall_timeout: Duration::from_millis(1_500),
+            }),
+            ..OrchestratorConfig::default()
+        },
+    );
+
+    let mut spec = sample_spec("l7-svc");
+    spec.app_port = ok_addr.port();
+    spec.health_probe.interval_ms = 50;
+    spec.health_probe.timeout_ms = 500;
+    orch.upsert_service(spec.clone()).unwrap();
+
+    // Deploy v1 with real L7 HTTP health probe drill -> passes against 200 OK server.
+    let dep = orch
+        .deploy_revision(
+            "l7-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("L7 drill must pass against healthy 200 OK backend");
+    let v1_id = dep.machines[0].clone();
+    let v1_golden = dep.golden_point_id.clone().unwrap();
+
+    // Promote v1 to Healthy via verified beacon.
+    orch.process_beacon(BeaconEvent {
+        machine_id: v1_id.clone(),
+        overlay_ip: Ipv4Addr::LOCALHOST,
+        app_port: ok_addr.port(),
+        app_ready: true,
+        restored_seq: 0,
+        restored_why: "boot".to_owned(),
+        labels: BTreeMap::new(),
+        verified_at_ns: 1,
+    })
+    .unwrap();
+    assert!(orch.routing().has_healthy_replica("l7-svc"));
+
+    // Attempt rolling cutover to v2 WITHOUT sending a readiness beacon for v2 -> MUST time out and keep v1 live!
+    let cut_err = orch
+        .cutover(
+            "l7-svc",
+            CutoverRequest {
+                to_revision: "v2".to_owned(),
+                image: Some("demo:v2".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("cutover must not replace live Healthy v1 with Warming v2");
+    assert!(matches!(cut_err, CtrlError::ReadinessTimeout { .. }));
+    assert_eq!(orch.service_status("l7-svc").unwrap().active_revision, "v1");
+
+    // Point health_probe at failing 500 server -> L7HealthDrillProbe MUST fail #2058 drill & preserve v1 golden!
+    let mut bad_spec = spec;
+    bad_spec.app_port = bad_addr.port();
+    orch.upsert_service(bad_spec).unwrap();
+    let drill_err = orch
+        .capture_golden_point("l7-svc", &v1_id, "v2-unhealthy")
+        .await
+        .expect_err("L7 drill must reject HTTP 500 backend");
+    assert!(matches!(drill_err, CtrlError::RestoreDrillFailed { .. }));
+    assert_eq!(
+        orch.service_status("l7-svc")
+            .unwrap()
+            .golden_point_id
+            .as_deref(),
+        Some(v1_golden.as_str())
+    );
+
+    ok_task.abort();
+    bad_task.abort();
+}
+
+#[tokio::test]
+async fn background_maintenance_triggers_autoscale_and_idle_hibernation() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store,
+        telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: true,
+            maintenance_interval: Duration::from_millis(50),
+            ..OrchestratorConfig::default()
+        },
+    );
+
+    let mut spec = sample_spec("auto-svc");
+    spec.scale.target_concurrency = 1;
+    spec.scale.max_replicas = 3;
+    spec.scale.idle_hibernate_after_s = 1;
+    orch.upsert_service(spec).unwrap();
+
+    let dep = orch
+        .deploy_revision(
+            "auto-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rep = orch.get_replica_state("auto-svc", &dep.machines[0]).unwrap();
+
+    // Hold 2 active streams (> target_concurrency=1) so background evaluate_autoscale forks a burst replica.
+    let g1 = rep.try_acquire_stream().unwrap();
+    let g2 = rep.try_acquire_stream().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while orch.service_status("auto-svc").unwrap().replicas.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("background evaluate_autoscale should fork burst replica");
+    drop(g1);
+    drop(g2);
+
+    // Wait for idle_hibernate_after_s = 1s -> background loop must hibernate all healthy replicas.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while backend.metrics().hibernate_calls < 2 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("background idle_hibernate_after_s loop should hibernate idle replicas");
 }

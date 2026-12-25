@@ -934,6 +934,7 @@ EOF
     --proxy-listen "127.0.0.1:${proxy_port}" \
     --db-path "${tmp_dir}/sluiced-ebpf.db" \
     --auto-promote-without-beacon \
+    --allow-unauthenticated \
     >"${tmp_dir}/sluiced.log" 2>&1 &
   sluiced_pid=$!
 

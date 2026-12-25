@@ -11,20 +11,26 @@ name = "sluice"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sluice-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 sluice-ctrl.workspace = true
 sluice-proxy.workspace = true
 tempfile.workspace = true

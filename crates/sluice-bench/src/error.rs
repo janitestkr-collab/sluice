@@ -30,20 +30,26 @@ pub enum BenchError {
     #[error("Virtax RPC failed ({op}): {detail}")]
     VirtaxRpc { op: String, detail: String },
 
+    #[cfg(feature = "host")]
     #[error("proxy error: {0}")]
     Proxy(#[from] sluice_proxy::ProxyError),
 
     #[error("demo app error: {0}")]
     DemoApp(#[from] sluice_demo_app::DemoAppError),
 
+    #[cfg(feature = "host")]
     #[error("hostd error: {0}")]
     Hostd(#[from] sluice_hostd::HostdError),
 
+    #[cfg(feature = "host")]
     #[error("sys telemetry error: {0}")]
     Sys(#[from] sluice_sys::SysError),
 
     #[error("traffic driver failed ({context}): {detail}")]
     Traffic { context: String, detail: String },
+
+    #[error("command {cmd} failed: {detail}")]
+    CommandFailed { cmd: String, detail: String },
 
     #[error("checksum verification failed: {0}")]
     ChecksumMismatch(String),

@@ -10,6 +10,9 @@ on:
       - 'infra/**'
       - '.github/workflows/spike-assumptions.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: spike-assumptions-${{ github.ref }}
   cancel-in-progress: true
@@ -72,6 +75,11 @@ jobs:
       - name: Collect Virtax diagnostics on failure
         if: failure()
         run: |
+          key_file="${GITHUB_WORKSPACE}/.virtax-state-work/.virtax-state/api-key"
+          if [[ -f "${key_file}" ]]; then
+            api_key="$(tr -d '\r\n' < "${key_file}")"
+            [[ -n "${api_key}" ]] && echo "::add-mask::${api_key}"
+          fi
           echo "=== journalctl virtax-* ==="
           sudo journalctl --no-pager -n 300 -u 'virtax-*' || true
           echo "=== dmesg tail ==="

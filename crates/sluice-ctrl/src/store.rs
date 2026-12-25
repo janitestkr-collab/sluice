@@ -14,6 +14,8 @@ pub struct StoredService {
     pub active_revision: String,
     pub canary_revision: Option<String>,
     pub canary_weight: u32,
+    pub sticky_header: Option<String>,
+    pub sticky_mode: Option<String>,
     pub golden_point_id: Option<String>,
     pub golden_source_disk_id: Option<String>,
     pub base_image: String,
@@ -102,6 +104,8 @@ impl StateStore {
                 active_revision TEXT NOT NULL,
                 canary_revision TEXT,
                 canary_weight INTEGER NOT NULL DEFAULT 0,
+                sticky_header TEXT,
+                sticky_mode TEXT,
                 golden_point_id TEXT,
                 golden_source_disk_id TEXT,
                 base_image TEXT NOT NULL DEFAULT '',
@@ -157,6 +161,27 @@ impl StateStore {
             ",
         )?;
 
+        // Idempotent migration for pre-existing WAL databases created before sticky columns existed.
+        let mut has_sticky_header = false;
+        let mut has_sticky_mode = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(services)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols {
+                match col?.as_str() {
+                    "sticky_header" => has_sticky_header = true,
+                    "sticky_mode" => has_sticky_mode = true,
+                    _ => {}
+                }
+            }
+        }
+        if !has_sticky_header {
+            conn.execute("ALTER TABLE services ADD COLUMN sticky_header TEXT", [])?;
+        }
+        if !has_sticky_mode {
+            conn.execute("ALTER TABLE services ADD COLUMN sticky_mode TEXT", [])?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -179,13 +204,16 @@ impl StateStore {
             "
             INSERT INTO services (
                 name, spec_json, active_revision, canary_revision, canary_weight,
+                sticky_header, sticky_mode,
                 golden_point_id, golden_source_disk_id, base_image, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(name) DO UPDATE SET
                 spec_json = excluded.spec_json,
                 active_revision = excluded.active_revision,
                 canary_revision = excluded.canary_revision,
                 canary_weight = excluded.canary_weight,
+                sticky_header = excluded.sticky_header,
+                sticky_mode = excluded.sticky_mode,
                 golden_point_id = excluded.golden_point_id,
                 golden_source_disk_id = excluded.golden_source_disk_id,
                 base_image = excluded.base_image,
@@ -197,6 +225,8 @@ impl StateStore {
                 svc.active_revision,
                 svc.canary_revision,
                 svc.canary_weight,
+                svc.sticky_header,
+                svc.sticky_mode,
                 svc.golden_point_id,
                 svc.golden_source_disk_id,
                 svc.base_image,
@@ -212,6 +242,7 @@ impl StateStore {
             .query_row(
                 "
                 SELECT spec_json, active_revision, canary_revision, canary_weight,
+                       sticky_header, sticky_mode,
                        golden_point_id, golden_source_disk_id, base_image, updated_at_ms
                 FROM services WHERE name = ?1
                 ",
@@ -224,8 +255,10 @@ impl StateStore {
                         r.get::<_, u32>(3)?,
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, i64>(7)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
                     ))
                 },
             )
@@ -236,6 +269,8 @@ impl StateStore {
                 active_revision,
                 canary_revision,
                 canary_weight,
+                sticky_header,
+                sticky_mode,
                 golden_point_id,
                 golden_source_disk_id,
                 base_image,
@@ -247,6 +282,8 @@ impl StateStore {
                     active_revision,
                     canary_revision,
                     canary_weight,
+                    sticky_header,
+                    sticky_mode,
                     golden_point_id,
                     golden_source_disk_id,
                     base_image,
@@ -262,6 +299,7 @@ impl StateStore {
         let mut stmt = conn.prepare(
             "
             SELECT spec_json, active_revision, canary_revision, canary_weight,
+                   sticky_header, sticky_mode,
                    golden_point_id, golden_source_disk_id, base_image, updated_at_ms
             FROM services ORDER BY name ASC
             ",
@@ -274,8 +312,10 @@ impl StateStore {
                 r.get::<_, u32>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -285,6 +325,8 @@ impl StateStore {
                 active_revision,
                 canary_revision,
                 canary_weight,
+                sticky_header,
+                sticky_mode,
                 golden_point_id,
                 golden_source_disk_id,
                 base_image,
@@ -296,6 +338,8 @@ impl StateStore {
                 active_revision,
                 canary_revision,
                 canary_weight,
+                sticky_header,
+                sticky_mode,
                 golden_point_id,
                 golden_source_disk_id,
                 base_image,
