@@ -24,12 +24,21 @@ RUN cargo build --release --locked \
         --target x86_64-unknown-linux-musl \
         --package sluice-demo-app \
         --bin sluice-demo-app \
+    && cargo build --release --locked \
+        --target x86_64-unknown-linux-musl \
+        --package sluice-bench \
+        --no-default-features \
+        --bin sluice-guest-probe \
     && ! readelf -l target/x86_64-unknown-linux-musl/release/sluice-demo-app | grep -q INTERP \
     && ! readelf -d target/x86_64-unknown-linux-musl/release/sluice-demo-app | grep -q NEEDED \
+    && ! readelf -l target/x86_64-unknown-linux-musl/release/sluice-guest-probe | grep -q INTERP \
+    && ! readelf -d target/x86_64-unknown-linux-musl/release/sluice-guest-probe | grep -q NEEDED \
     && install -D -m 0755 target/x86_64-unknown-linux-musl/release/sluice-demo-app /out/sluice-demo-app \
-    && touch -d '@0' /out/sluice-demo-app
+    && install -D -m 0755 target/x86_64-unknown-linux-musl/release/sluice-guest-probe /out/sluice-guest-probe \
+    && touch -d '@0' /out/sluice-demo-app /out/sluice-guest-probe
 
 FROM scratch
 COPY --from=builder /out/sluice-demo-app /sluice-demo-app
+COPY --from=builder /out/sluice-guest-probe /sluice-guest-probe
 EXPOSE 8080
 ENTRYPOINT ["/sluice-demo-app"]

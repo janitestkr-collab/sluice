@@ -102,6 +102,9 @@ pub struct BenchConfig {
     pub host_addr: Option<String>,
     pub port_range: String,
     pub hostd_url: String,
+    pub sluiced_bin: Option<PathBuf>,
+    pub sluice_cli_bin: Option<PathBuf>,
+    pub beacon_uds_path: PathBuf,
     pub commit_sha: Option<String>,
     pub gha_run_id: Option<String>,
     pub virtax_version: String,
@@ -132,6 +135,19 @@ impl Default for BenchConfig {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_HOSTD_URL.to_owned()),
+            sluiced_bin: std::env::var("SLUICE_SLUICED_BIN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+            sluice_cli_bin: std::env::var("SLUICE_CLI_BIN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+            beacon_uds_path: std::env::var("SLUICE_BEACON_UDS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/run/sluice/beacons.sock")),
             commit_sha: std::env::var("GITHUB_SHA")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
@@ -270,6 +286,16 @@ where
         } else if arg == "--hostd-url" {
             let val = next_flag_value(&raw, &mut idx, "--hostd-url")?;
             cfg.hostd_url = val.to_owned();
+        } else if let Some(val) = arg.strip_prefix("--sluiced-bin=") {
+            cfg.sluiced_bin = Some(PathBuf::from(val));
+        } else if arg == "--sluiced-bin" {
+            let val = next_flag_value(&raw, &mut idx, "--sluiced-bin")?;
+            cfg.sluiced_bin = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--sluice-cli-bin=") {
+            cfg.sluice_cli_bin = Some(PathBuf::from(val));
+        } else if arg == "--sluice-cli-bin" {
+            let val = next_flag_value(&raw, &mut idx, "--sluice-cli-bin")?;
+            cfg.sluice_cli_bin = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--commit-sha=") {
             cfg.commit_sha = Some(val.to_owned());
         } else if arg == "--commit-sha" {

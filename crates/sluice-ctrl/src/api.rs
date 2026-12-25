@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,7 +17,7 @@ use sluice_proto::ServiceSpec;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::error::CtrlError;
 use crate::orchestrator::{
@@ -52,7 +52,29 @@ pub struct EventsQuery {
 #[derive(Debug, Default, Deserialize)]
 pub struct StreamQuery {
     pub after: Option<u64>,
-    pub token: Option<String>,
+}
+
+/// Returns `true` if `origin` is a valid loopback HTTP(S) origin (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    if uri.path_and_query().is_some_and(|pq| pq.as_str() != "/") {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -67,11 +89,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
-fn verify_auth(
-    expected: Option<&str>,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
-) -> Result<(), Response> {
+fn verify_auth(expected: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
     let Some(secret) = expected else {
         return Ok(());
     };
@@ -79,12 +97,6 @@ fn verify_auth(
     if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
         && let Some(token) = auth_header.strip_prefix("Bearer ")
         && constant_time_eq(token.as_bytes(), secret.as_bytes())
-    {
-        return Ok(());
-    }
-
-    if let Some(tok) = query_token
-        && constant_time_eq(tok.as_bytes(), secret.as_bytes())
     {
         return Ok(());
     }
@@ -130,15 +142,42 @@ fn ctrl_error_response(err: CtrlError) -> Response {
         .into_response()
 }
 
-/// Constructs the `axum::Router` for `sluiced` with CORS and all `/v1/*` REST + SSE endpoints.
+/// Constructs the `axum::Router` for `sluiced` restricting CORS strictly to loopback origins.
 pub fn build_router(orchestrator: Arc<Orchestrator>, bearer_token: Option<String>) -> Router {
+    build_router_with_origins(orchestrator, bearer_token, Vec::new())
+}
+
+/// Constructs the `axum::Router` for `sluiced` allowing loopback origins plus any explicitly configured origins.
+pub fn build_router_with_origins(
+    orchestrator: Arc<Orchestrator>,
+    bearer_token: Option<String>,
+    extra_allowed_origins: Vec<String>,
+) -> Router {
     let state = ApiState {
         orchestrator,
         bearer_token: bearer_token.filter(|t| !t.trim().is_empty()),
     };
 
+    let explicit_origins: Arc<Vec<String>> = Arc::new(
+        extra_allowed_origins
+            .into_iter()
+            .map(|o| o.trim().trim_end_matches('/').to_owned())
+            .filter(|o| !o.is_empty())
+            .collect(),
+    );
+    let allow_origin = AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
+        let Ok(raw) = origin.to_str() else {
+            return false;
+        };
+        let normalized = raw.trim().trim_end_matches('/');
+        is_loopback_origin(normalized)
+            || explicit_origins
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(normalized))
+    });
+
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(allow_origin)
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -173,7 +212,7 @@ pub fn build_router(orchestrator: Arc<Orchestrator>, bearer_token: Option<String
 }
 
 async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let virtax_version = state.orchestrator.cluster_version_string().await;
@@ -188,7 +227,7 @@ async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Respon
 }
 
 async fn list_services(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let services = state.orchestrator.list_services();
@@ -200,7 +239,7 @@ async fn get_service(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.service_status(&name) {
@@ -215,7 +254,7 @@ async fn put_service(
     Path(name): Path<String>,
     Json(spec): Json<ServiceSpec>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     if spec.name != name {
@@ -236,7 +275,7 @@ async fn post_deploy(
     Path(name): Path<String>,
     Json(req): Json<DeployRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.deploy_revision(&name, req).await {
@@ -251,7 +290,7 @@ async fn post_cutover(
     Path(name): Path<String>,
     Json(req): Json<CutoverRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.cutover(&name, req).await {
@@ -266,7 +305,7 @@ async fn post_canary(
     Path(name): Path<String>,
     Json(req): Json<CanaryRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.set_canary(&name, req).await {
@@ -281,7 +320,7 @@ async fn post_rollback(
     Path(name): Path<String>,
     body: Option<Json<RollbackRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let req = body.map(|Json(r)| r).unwrap_or_default();
@@ -296,7 +335,7 @@ async fn post_hibernate(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.hibernate_service(&name).await {
@@ -311,7 +350,7 @@ async fn post_burst(
     Path(name): Path<String>,
     body: Option<Json<BurstRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let req = body.map(|Json(r)| r).unwrap_or_default();
@@ -327,7 +366,7 @@ async fn post_verify_point(
     Path(name): Path<String>,
     body: Option<Json<VerifyPointRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let req = body.map(|Json(r)| r).unwrap_or_default();
@@ -338,7 +377,7 @@ async fn post_verify_point(
 }
 
 async fn get_telemetry_cow(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.read_cow_telemetry() {
@@ -348,7 +387,7 @@ async fn get_telemetry_cow(State(state): State<ApiState>, headers: HeaderMap) ->
 }
 
 async fn get_telemetry_drops(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     match state.orchestrator.read_drops_telemetry() {
@@ -362,7 +401,7 @@ async fn get_events(
     headers: HeaderMap,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
     let limit = q.limit.unwrap_or(200);
@@ -380,7 +419,7 @@ async fn get_event_stream(
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, q.token.as_deref()) {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
 
@@ -461,9 +500,18 @@ pub async fn start_api_server(
     orchestrator: Arc<Orchestrator>,
     bearer_token: Option<String>,
 ) -> Result<RunningApiServer, CtrlError> {
+    start_api_server_with_origins(listen_addr, orchestrator, bearer_token, Vec::new()).await
+}
+
+pub async fn start_api_server_with_origins(
+    listen_addr: SocketAddr,
+    orchestrator: Arc<Orchestrator>,
+    bearer_token: Option<String>,
+    extra_allowed_origins: Vec<String>,
+) -> Result<RunningApiServer, CtrlError> {
     let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
-    let router = build_router(orchestrator, bearer_token);
+    let router = build_router_with_origins(orchestrator, bearer_token, extra_allowed_origins);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     })

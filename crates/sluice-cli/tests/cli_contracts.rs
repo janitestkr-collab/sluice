@@ -12,7 +12,10 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use sluice_cli::{Cli, execute_cli, parse_service_spec_str};
+use sluice_cli::{
+    Cli, DEFAULT_MUTATING_TIMEOUT_S, DEFAULT_READONLY_TIMEOUT_S, effective_timeout_secs,
+    execute_cli, parse_service_spec_str,
+};
 use sluice_ctrl::{
     InMemoryTelemetryProvider, InMemoryVirtaxBackend, Orchestrator, OrchestratorConfig,
     StateStore, start_api_server,
@@ -333,4 +336,210 @@ async fn all_cli_subcommands_work_end_to_end_in_json_and_human_modes() {
 
     bench_srv.abort();
     server.shutdown();
+}
+
+#[tokio::test]
+async fn cli_timeouts_burst_registry_cred_egress_telemetry_errors_and_bench_halfway_trigger() {
+    // 1. Default timeouts: 180s for mutating commands, 30s for status/health, explicit --timeout-s override.
+    let cli_deploy = Cli::parse_from(["sluice", "deploy", "svc-a"]);
+    assert_eq!(effective_timeout_secs(&cli_deploy).unwrap(), DEFAULT_MUTATING_TIMEOUT_S);
+    let cli_status = Cli::parse_from(["sluice", "status"]);
+    assert_eq!(effective_timeout_secs(&cli_status).unwrap(), DEFAULT_READONLY_TIMEOUT_S);
+    let cli_override = Cli::parse_from(["sluice", "--timeout-s", "42", "deploy", "svc-a"]);
+    assert_eq!(effective_timeout_secs(&cli_override).unwrap(), 42);
+    let cli_zero = Cli::parse_from(["sluice", "--timeout-s", "0", "status"]);
+    assert!(effective_timeout_secs(&cli_zero).is_err());
+
+    // Start sluiced with NO telemetry snapshots to prove `status --telemetry` surfaces errors cleanly.
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let telemetry = Arc::new(InMemoryTelemetryProvider::default());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store,
+        telemetry,
+        OrchestratorConfig {
+            settle_delay: Duration::from_millis(1),
+            auto_promote_on_running: true,
+            ..OrchestratorConfig::default()
+        },
+    );
+    let server = start_api_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&orch), None)
+        .await
+        .unwrap();
+    let api = format!("http://{}", server.local_addr());
+
+    // 2. `sluice up --service ... --egress all`
+    let out = execute_cli(Cli::parse_from([
+        "sluice", "--api", &api, "--json", "up", "--service", "edge-api", "--network", "net_1",
+        "--egress", "all",
+    ]))
+    .await
+    .expect("up --egress all");
+    assert_eq!(out.exit_code, 0);
+    let up_json: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(up_json["spec"]["egress_mode"]["mode"], json!("all"));
+
+    // 3. `sluice deploy --registry-cred ... --capture-point`
+    let out = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "deploy",
+        "edge-api",
+        "--revision",
+        "v1",
+        "--image",
+        "172.17.0.1:5000/demo:v1",
+        "--registry-cred",
+        "rgc_cli_test",
+        "--capture-point",
+    ]))
+    .await
+    .expect("deploy with --registry-cred");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        backend.metrics().last_disk_credential.as_deref(),
+        Some("rgc_cli_test")
+    );
+
+    // 4. `sluice burst edge-api --count 2 --json`
+    let out = execute_cli(Cli::parse_from([
+        "sluice", "--api", &api, "--json", "burst", "edge-api", "--count", "2",
+    ]))
+    .await
+    .expect("sluice burst");
+    assert_eq!(out.exit_code, 0);
+    let burst_json: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(burst_json["forks"].as_array().unwrap().len(), 2);
+
+    // 5. `sluice status --telemetry --json` surfaces cow_error and drops_error.
+    let out = execute_cli(Cli::parse_from([
+        "sluice", "--api", &api, "--json", "status", "--telemetry",
+    ]))
+    .await
+    .expect("status --telemetry");
+    let st_json: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(st_json["cow_error"].is_string());
+    assert!(st_json["drops_error"].is_string());
+
+    // 6. `sluice bench` triggers --burst halfway and surfaces action errors with non-zero exit code.
+    let (bench_addr, bench_srv) = spawn_ok_target().await;
+    let bench_url = format!("http://{bench_addr}/work");
+    let ok_bench = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "bench",
+        "--url",
+        &bench_url,
+        "-n",
+        "12",
+        "-c",
+        "2",
+        "--service",
+        "edge-api",
+        "--burst",
+        "1",
+    ]))
+    .await
+    .expect("bench with halfway burst");
+    assert_eq!(ok_bench.exit_code, 0);
+    let ok_json: Value = serde_json::from_str(&ok_bench.stdout).unwrap();
+    assert!(ok_json["action_triggered_at_request"].as_u64().unwrap() >= 6);
+    assert!(ok_json["action_result"].is_object());
+    assert!(ok_json.get("action_error").is_none());
+
+    let bad_bench = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "bench",
+        "--url",
+        &bench_url,
+        "-n",
+        "6",
+        "-c",
+        "2",
+        "--service",
+        "nonexistent-svc",
+        "--burst",
+        "1",
+    ]))
+    .await
+    .expect("bench with failing action returns structured report");
+    assert_eq!(bad_bench.exit_code, 1);
+    let bad_json: Value = serde_json::from_str(&bad_bench.stdout).unwrap();
+    assert!(bad_json["action_error"].is_string());
+
+    bench_srv.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn cli_https_tls_client_roundtrips_with_custom_ca_cert() {
+    use base64::Engine as _;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+        .expect("generate self-signed cert");
+    let cert_b64 = base64::engine::general_purpose::STANDARD.encode(cert.cert.der().as_ref());
+    let cert_pem = format!("-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n");
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await
+            && let Ok(tls_stream) = acceptor.accept(stream).await
+        {
+            let io = TokioIo::new(tls_stream);
+            let svc = service_fn(|_req: Request<Incoming>| async {
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"ok":true,"sluiced_version":"0.1.0","virtax_version":"0.1.20","services":[],"uptime_ms":5}"#,
+                        )))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ca_file = tmp.path().join("ca.pem");
+    std::fs::write(&ca_file, cert_pem.as_bytes()).unwrap();
+    let ca_path = ca_file.to_string_lossy().into_owned();
+    let https_api = format!("https://127.0.0.1:{}", addr.port());
+
+    let out = execute_cli(Cli::parse_from([
+        "sluice", "--api", &https_api, "--ca-cert", &ca_path, "--json", "up",
+    ]))
+    .await
+    .expect("https:// CLI request must succeed");
+    assert_eq!(out.exit_code, 0);
+    let health: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(health["ok"], json!(true));
+    assert_eq!(health["virtax_version"], json!("0.1.20"));
+
+    srv.abort();
 }

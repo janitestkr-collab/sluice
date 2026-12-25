@@ -7,7 +7,7 @@ pub mod client;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -19,11 +19,13 @@ use sluice_proto::{
     SloPolicy, SpecError, TransportMode, UpstreamProtocol,
 };
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
-use crate::client::{HttpClientError, SluicedHttpClient, send_http_request};
+use crate::client::{HttpClientError, SluicedHttpClient, send_http_request_with_options};
 
 pub const DEFAULT_SLUICED_API: &str = "http://127.0.0.1:9480";
+pub const DEFAULT_MUTATING_TIMEOUT_S: u64 = 180;
+pub const DEFAULT_READONLY_TIMEOUT_S: u64 = 30;
 
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -58,13 +60,21 @@ pub enum CliError {
     about = "Zero-downtime L7/gRPC ingress and warm-Point burst CLI for Virtax"
 )]
 pub struct Cli {
-    /// Base URL of the sluiced operator API.
+    /// Base URL of the sluiced operator API (http:// or https://).
     #[arg(long, env = "SLUICE_API", default_value = DEFAULT_SLUICED_API, global = true)]
     pub api: String,
 
     /// Optional Bearer authentication token for sluiced.
     #[arg(long, env = "SLUICE_API_TOKEN", global = true)]
     pub token: Option<String>,
+
+    /// HTTP request timeout in seconds (defaults to 180s for mutating commands, 30s for status/health).
+    #[arg(long = "timeout-s", env = "SLUICE_TIMEOUT_S", global = true)]
+    pub timeout_s: Option<u64>,
+
+    /// Optional custom PEM CA certificate file for https:// endpoints.
+    #[arg(long = "ca-cert", env = "SLUICE_CA_CERT", global = true)]
+    pub ca_cert: Option<PathBuf>,
 
     /// Emit machine-readable JSON output instead of human summary lines.
     #[arg(long, global = true, default_value_t = false)]
@@ -88,12 +98,29 @@ pub enum Command {
     Rollback(RollbackArgs),
     /// Drain active streams and hibernate a service for scale-to-zero HoldGate wake.
     Hibernate(HibernateArgs),
+    /// Fork warm-Point burst replicas for a service via DiskBank.
+    Burst(BurstArgs),
     /// Inspect sluiced cluster health, service pools, replicas, and optional kernel telemetry.
     Status(StatusArgs),
     /// Execute a mandatory dry-boot restore drill against a Point.
     VerifyPoint(VerifyPointArgs),
     /// Run a concurrent HTTP benchmark against a service endpoint (optionally during cutover/burst).
     Bench(BenchArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EgressModeArg {
+    None,
+    All,
+}
+
+impl From<EgressModeArg> for EgressPolicy {
+    fn from(value: EgressModeArg) -> Self {
+        match value {
+            EgressModeArg::None => EgressPolicy::None,
+            EgressModeArg::All => EgressPolicy::All,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -146,6 +173,10 @@ pub struct UpArgs {
     /// Upstream protocol for inline service registration.
     #[arg(long, value_enum, default_value_t = ProtocolArg::AutoHttp)]
     pub protocol: ProtocolArg,
+
+    /// Outbound egress policy for inline service registration (none or all).
+    #[arg(long, value_enum, default_value_t = EgressModeArg::None)]
+    pub egress: EgressModeArg,
 }
 
 #[derive(Debug, Args)]
@@ -160,6 +191,10 @@ pub struct DeployArgs {
     /// Optional OCI image reference to create boot disks from.
     #[arg(long)]
     pub image: Option<String>,
+
+    /// Optional Virtax registry credential ID for private/local OCI pulls.
+    #[arg(long = "registry-cred")]
+    pub registry_cred: Option<String>,
 
     /// Optional existing Virtax disk ID to clone.
     #[arg(long)]
@@ -188,6 +223,18 @@ pub struct DeployArgs {
     /// Optional memory size in MiB for newly created machines.
     #[arg(long)]
     pub memory_mib: Option<u64>,
+
+    /// Optional entrypoint command override for FromOci machines (repeatable).
+    #[arg(long)]
+    pub command: Vec<String>,
+
+    /// Optional workload argument override for FromOci machines (repeatable).
+    #[arg(long)]
+    pub args: Vec<String>,
+
+    /// Optional Virtax guest service name attached to FromOci machines (e.g. sluice-guestd).
+    #[arg(long)]
+    pub guest_service: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -207,6 +254,10 @@ pub struct CutoverArgs {
     #[arg(long)]
     pub image: Option<String>,
 
+    /// Optional Virtax registry credential ID for private/local OCI pulls.
+    #[arg(long = "registry-cred")]
+    pub registry_cred: Option<String>,
+
     /// Optional existing disk ID when provisioning target replicas.
     #[arg(long)]
     pub disk: Option<String>,
@@ -218,6 +269,18 @@ pub struct CutoverArgs {
     /// Keep old revision machines running after drain instead of stopping them.
     #[arg(long, default_value_t = false)]
     pub keep_old: bool,
+
+    /// Optional entrypoint command override when provisioning target replicas.
+    #[arg(long)]
+    pub command: Vec<String>,
+
+    /// Optional workload argument override when provisioning target replicas.
+    #[arg(long)]
+    pub args: Vec<String>,
+
+    /// Optional Virtax guest service name attached when provisioning target replicas.
+    #[arg(long)]
+    pub guest_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -255,9 +318,25 @@ pub struct CanaryArgs {
     #[arg(long)]
     pub image: Option<String>,
 
+    /// Optional Virtax registry credential ID for private/local OCI pulls.
+    #[arg(long = "registry-cred")]
+    pub registry_cred: Option<String>,
+
     /// Optional Point ID for canary replicas.
     #[arg(long)]
     pub point: Option<String>,
+
+    /// Optional entrypoint command override for canary replicas.
+    #[arg(long)]
+    pub command: Vec<String>,
+
+    /// Optional workload argument override for canary replicas.
+    #[arg(long)]
+    pub args: Vec<String>,
+
+    /// Optional Virtax guest service name attached to canary replicas.
+    #[arg(long)]
+    pub guest_service: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -278,6 +357,20 @@ pub struct RollbackArgs {
 pub struct HibernateArgs {
     /// Service name to drain and hibernate.
     pub service: String,
+}
+
+#[derive(Debug, Args)]
+pub struct BurstArgs {
+    /// Service name registered in sluiced.
+    pub service: String,
+
+    /// Number of warm-Point burst replicas to fork (defaults to 1).
+    #[arg(long, default_value_t = 1)]
+    pub count: usize,
+
+    /// Optional timeout in milliseconds to await readiness beacon promotion.
+    #[arg(long)]
+    pub wait_ready_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -345,6 +438,14 @@ pub struct BenchArgs {
     /// Optional target revision cutover triggered halfway through the benchmark.
     #[arg(long)]
     pub cutover_to: Option<String>,
+
+    /// Optional Bearer token sent on benchmark requests to --url.
+    #[arg(long)]
+    pub target_token: Option<String>,
+
+    /// Additional HTTP headers sent on benchmark requests (repeatable, "Name: Value").
+    #[arg(long = "header")]
+    pub headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,7 +465,11 @@ pub struct BenchReport {
     pub p99_ms: f64,
     pub max_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_triggered_at_request: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_error: Option<String>,
 }
 
 /// Structured command output containing rendered text and process exit code.
@@ -407,9 +512,41 @@ fn encode_segment(segment: &str) -> String {
     out
 }
 
+/// Computes the effective CLI HTTP timeout: explicit `--timeout-s`, else `180s` for mutating
+/// control-plane commands and `30s` for read-only status/health checks.
+pub fn effective_timeout_secs(cli: &Cli) -> Result<u64, CliError> {
+    if let Some(secs) = cli.timeout_s {
+        if secs == 0 {
+            return Err(CliError::InvalidArg(
+                "--timeout-s must be >= 1".to_owned(),
+            ));
+        }
+        return Ok(secs);
+    }
+    let is_readonly = match &cli.command {
+        Command::Status(_) => true,
+        Command::Up(up) => up.spec.is_none() && up.service.is_none(),
+        _ => false,
+    };
+    Ok(if is_readonly {
+        DEFAULT_READONLY_TIMEOUT_S
+    } else {
+        DEFAULT_MUTATING_TIMEOUT_S
+    })
+}
+
 /// Executes a parsed `Cli` command against `sluiced` (or target URL for `bench`).
 pub async fn execute_cli(cli: Cli) -> Result<CliOutput, CliError> {
-    let client = SluicedHttpClient::new(&cli.api, cli.token.clone())?;
+    let timeout_s = effective_timeout_secs(&cli)?;
+    let mut client = SluicedHttpClient::new(&cli.api, cli.token.clone())?
+        .with_timeout(Duration::from_secs(timeout_s));
+    if let Some(ref ca_path) = cli.ca_cert {
+        let pem = std::fs::read(ca_path).map_err(|source| CliError::ReadSpec {
+            path: ca_path.display().to_string(),
+            source,
+        })?;
+        client = client.with_ca_cert_pem(pem);
+    }
     let json_mode = cli.json;
 
     match cli.command {
@@ -419,6 +556,7 @@ pub async fn execute_cli(cli: Cli) -> Result<CliOutput, CliError> {
         Command::Canary(args) => run_canary(&client, args, json_mode).await,
         Command::Rollback(args) => run_rollback(&client, args, json_mode).await,
         Command::Hibernate(args) => run_hibernate(&client, args, json_mode).await,
+        Command::Burst(args) => run_burst(&client, args, json_mode).await,
         Command::Status(args) => run_status(&client, args, json_mode).await,
         Command::VerifyPoint(args) => run_verify_point(&client, args, json_mode).await,
         Command::Bench(args) => run_bench(&client, args, json_mode).await,
@@ -467,7 +605,7 @@ async fn run_up(
             protocol: args.protocol.into(),
             app_port: args.app_port,
             network_id: args.network,
-            egress_mode: EgressPolicy::None,
+            egress_mode: args.egress.into(),
             health_probe: ProbeSpec {
                 probe: ProbeKind::Http {
                     path: "/health".to_owned(),
@@ -516,6 +654,7 @@ async fn run_deploy(
     let body = json!({
         "revision": args.revision,
         "image": args.image,
+        "registry_credential": args.registry_cred,
         "disk_id": args.disk,
         "point_id": args.point,
         "replicas": args.replicas,
@@ -523,6 +662,9 @@ async fn run_deploy(
         "cutover": !args.no_cutover,
         "cpus": args.cpus,
         "memory_bytes": args.memory_mib.map(|m| m.saturating_mul(1024 * 1024)),
+        "command": args.command,
+        "args": args.args,
+        "guest_service": args.guest_service,
     });
     let path = format!("/v1/services/{}/deploy", encode_segment(&args.service));
     let res: Value = client.post_json(&path, Some(&body)).await?;
@@ -552,9 +694,13 @@ async fn run_cutover(
         "to_revision": args.to_revision,
         "replicas": args.replicas,
         "image": args.image,
+        "registry_credential": args.registry_cred,
         "disk_id": args.disk,
         "point_id": args.point,
         "stop_old": !args.keep_old,
+        "command": args.command,
+        "args": args.args,
+        "guest_service": args.guest_service,
     });
     let path = format!("/v1/services/{}/cutover", encode_segment(&args.service));
     let res: Value = client.post_json(&path, Some(&body)).await?;
@@ -595,7 +741,11 @@ async fn run_canary(
         "sticky_mode": sticky_mode,
         "replicas": args.replicas,
         "image": args.image,
+        "registry_credential": args.registry_cred,
         "point_id": args.point,
+        "command": args.command,
+        "args": args.args,
+        "guest_service": args.guest_service,
     });
     let path = format!("/v1/services/{}/canary", encode_segment(&args.service));
     let res: Value = client.post_json(&path, Some(&body)).await?;
@@ -658,6 +808,41 @@ async fn run_hibernate(
     format_output(json_mode, &res, human, 0)
 }
 
+async fn run_burst(
+    client: &SluicedHttpClient,
+    args: BurstArgs,
+    json_mode: bool,
+) -> Result<CliOutput, CliError> {
+    if args.count == 0 {
+        return Err(CliError::InvalidArg(
+            "burst --count must be >= 1".to_owned(),
+        ));
+    }
+    let body = json!({
+        "count": args.count,
+        "wait_ready_ms": args.wait_ready_ms,
+    });
+    let path = format!("/v1/services/{}/burst", encode_segment(&args.service));
+    let res: Value = client.post_json(&path, Some(&body)).await?;
+    let forks = res
+        .get("forks")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let golden = res
+        .get("golden_point_id")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let bank = res
+        .get("disk_bank_remaining")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let human = format!(
+        "burst service={} golden_point={golden} forks={forks} disk_bank_remaining={bank}",
+        args.service
+    );
+    format_output(json_mode, &res, human, 0)
+}
+
 async fn run_status(
     client: &SluicedHttpClient,
     args: StatusArgs,
@@ -706,25 +891,39 @@ async fn run_status(
     }
 
     if args.telemetry {
-        if let Ok(cow) = client.get_json::<Value>("/v1/telemetry/cow").await {
-            let in_mem_mib = cow
-                .get("in_memory_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                / (1024 * 1024);
-            let _ = writeln!(&mut human, "telemetry.cow in_memory_mib={in_mem_mib}");
-            combined.insert("cow".to_owned(), cow);
-        }
-        if let Ok(drops) = client.get_json::<Value>("/v1/telemetry/drops").await {
-            let _ = writeln!(
-                &mut human,
-                "telemetry.drops cpus={}",
-                drops
-                    .get("num_possible_cpus")
+        match client.get_json::<Value>("/v1/telemetry/cow").await {
+            Ok(cow) => {
+                let in_mem_mib = cow
+                    .get("in_memory_bytes")
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
-            );
-            combined.insert("drops".to_owned(), drops);
+                    / (1024 * 1024);
+                let _ = writeln!(&mut human, "telemetry.cow in_memory_mib={in_mem_mib}");
+                combined.insert("cow".to_owned(), cow);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = writeln!(&mut human, "telemetry.cow=unavailable ({msg})");
+                combined.insert("cow_error".to_owned(), json!(msg));
+            }
+        }
+        match client.get_json::<Value>("/v1/telemetry/drops").await {
+            Ok(drops) => {
+                let _ = writeln!(
+                    &mut human,
+                    "telemetry.drops cpus={}",
+                    drops
+                        .get("num_possible_cpus")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                );
+                combined.insert("drops".to_owned(), drops);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = writeln!(&mut human, "telemetry.drops=unavailable ({msg})");
+                combined.insert("drops_error".to_owned(), json!(msg));
+            }
         }
     }
 
@@ -830,12 +1029,35 @@ async fn run_bench(
         .parse()
         .map_err(|e| CliError::InvalidArg(format!("invalid HTTP method: {e}")))?;
 
+    let mut extra_headers = Vec::with_capacity(args.headers.len());
+    for raw in &args.headers {
+        let Some((name, val)) = raw.split_once(':') else {
+            return Err(CliError::InvalidArg(format!(
+                "invalid --header {raw:?}: expected 'Name: Value'"
+            )));
+        };
+        extra_headers.push((name.trim().to_owned(), val.trim().to_owned()));
+    }
+    let extra_headers = Arc::new(extra_headers);
+    let target_token = Arc::new(
+        args.target_token
+            .clone()
+            .filter(|t| !t.trim().is_empty()),
+    );
+    let ca_cert_pem = Arc::new(client.ca_cert_pem().map(ToOwned::to_owned));
+
     let total = args.requests;
     let concurrency = args.concurrency.min(total);
     let timeout = Duration::from_millis(args.timeout_ms.max(100));
     let url = Arc::new(args.url.clone());
 
     let next_idx = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let halfway_target = (total / 2).max(1);
+    let halfway_triggered = Arc::new(AtomicBool::new(false));
+    let halfway_triggered_at = Arc::new(AtomicUsize::new(0));
+    let halfway_notify = Arc::new(Notify::new());
+
     let ok_2xx = Arc::new(AtomicUsize::new(0));
     let err_5xx = Arc::new(AtomicUsize::new(0));
     let other_status = Arc::new(AtomicUsize::new(0));
@@ -844,22 +1066,28 @@ async fn run_bench(
 
     let started = Instant::now();
 
-    // Optional mid-benchmark control-plane action (burst or cutover).
+    // Optional mid-benchmark control-plane action (burst or cutover) triggered halfway through.
     let action_handle = if let Some(ref svc) = args.service {
         if let Some(burst_n) = args.burst {
             let c = client.clone();
             let path = format!("/v1/services/{}/burst", encode_segment(svc));
+            let notify = Arc::clone(&halfway_notify);
             Some(tokio::spawn(async move {
+                notify.notified().await;
                 c.post_json::<Value, Value>(&path, Some(&json!({ "count": burst_n })))
                     .await
-                    .ok()
+                    .map_err(|e| e.to_string())
             }))
         } else if let Some(ref rev) = args.cutover_to {
             let c = client.clone();
             let path = format!("/v1/services/{}/cutover", encode_segment(svc));
             let body = json!({ "to_revision": rev });
+            let notify = Arc::clone(&halfway_notify);
             Some(tokio::spawn(async move {
-                c.post_json::<Value, Value>(&path, Some(&body)).await.ok()
+                notify.notified().await;
+                c.post_json::<Value, Value>(&path, Some(&body))
+                    .await
+                    .map_err(|e| e.to_string())
             }))
         } else {
             None
@@ -871,6 +1099,10 @@ async fn run_bench(
     let mut workers = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
         let next_idx = Arc::clone(&next_idx);
+        let completed = Arc::clone(&completed);
+        let halfway_triggered = Arc::clone(&halfway_triggered);
+        let halfway_triggered_at = Arc::clone(&halfway_triggered_at);
+        let halfway_notify = Arc::clone(&halfway_notify);
         let ok_2xx = Arc::clone(&ok_2xx);
         let err_5xx = Arc::clone(&err_5xx);
         let other_status = Arc::clone(&other_status);
@@ -878,6 +1110,9 @@ async fn run_bench(
         let latencies_us = Arc::clone(&latencies_us);
         let url = Arc::clone(&url);
         let method = method.clone();
+        let target_token = Arc::clone(&target_token);
+        let extra_headers = Arc::clone(&extra_headers);
+        let ca_cert_pem = Arc::clone(&ca_cert_pem);
 
         workers.push(tokio::spawn(async move {
             let mut local_latencies = Vec::new();
@@ -887,7 +1122,17 @@ async fn run_bench(
                     break;
                 }
                 let req_start = Instant::now();
-                match send_http_request(method.clone(), &url, None, None, timeout).await {
+                match send_http_request_with_options(
+                    method.clone(),
+                    &url,
+                    target_token.as_deref(),
+                    &extra_headers,
+                    None,
+                    timeout,
+                    ca_cert_pem.as_deref(),
+                )
+                .await
+                {
                     Ok(resp) => {
                         local_latencies.push(req_start.elapsed().as_micros() as u64);
                         if resp.status.is_success() {
@@ -902,6 +1147,11 @@ async fn run_bench(
                         transport_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
+                if done >= halfway_target && !halfway_triggered.swap(true, Ordering::AcqRel) {
+                    halfway_triggered_at.store(done, Ordering::Release);
+                    halfway_notify.notify_one();
+                }
             }
             latencies_us.lock().await.extend(local_latencies);
         }));
@@ -910,11 +1160,22 @@ async fn run_bench(
     for worker in workers {
         let _ = worker.await;
     }
+    if action_handle.is_some() && !halfway_triggered.swap(true, Ordering::AcqRel) {
+        halfway_triggered_at.store(completed.load(Ordering::Acquire), Ordering::Release);
+        halfway_notify.notify_one();
+    }
 
-    let action_result = match action_handle {
-        Some(h) => h.await.ok().flatten(),
-        None => None,
-    };
+    let mut action_result = None;
+    let mut action_error = None;
+    let mut action_triggered_at_request = None;
+    if let Some(h) = action_handle {
+        action_triggered_at_request = Some(halfway_triggered_at.load(Ordering::Acquire));
+        match h.await {
+            Ok(Ok(val)) => action_result = Some(val),
+            Ok(Err(err)) => action_error = Some(err),
+            Err(join_err) => action_error = Some(format!("bench action task panicked: {join_err}")),
+        }
+    }
 
     let elapsed = started.elapsed();
     let duration_ms = elapsed.as_millis().max(1) as u64;
@@ -953,15 +1214,24 @@ async fn run_bench(
         p95_ms: pct(0.95),
         p99_ms: pct(0.99),
         max_ms: samples.last().copied().unwrap_or(0) as f64 / 1_000.0,
+        action_triggered_at_request,
         action_result,
+        action_error: action_error.clone(),
     };
 
     let payload = serde_json::to_value(&report)?;
-    let human = format!(
+    let mut human = format!(
         "bench total={total} ok_2xx={succ} err_5xx={s5xx} transport_err={terr} dropped={dropped} rps={:.1} p50={:.2}ms p95={:.2}ms p99={:.2}ms",
         report.rps, report.p50_ms, report.p95_ms, report.p99_ms
     );
-    let exit_code = if dropped == 0 { 0 } else { 1 };
+    if let Some(ref err) = action_error {
+        let _ = write!(&mut human, " action_error={err:?}");
+    }
+    let exit_code = if dropped == 0 && action_error.is_none() {
+        0
+    } else {
+        1
+    };
     format_output(json_mode, &payload, human, exit_code)
 }
 

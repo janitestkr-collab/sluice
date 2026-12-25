@@ -6,6 +6,29 @@ license.workspace = true
 repository.workspace = true
 description = "5-proof real-KVM and local self-test benchmark harness for Sluice on stock Virtax v0.1.20"
 
+[features]
+default = ["host"]
+host = [
+    "dep:sluice-hostd",
+    "dep:sluice-proxy",
+    "dep:sluice-sys",
+    "dep:tempfile",
+    "sluice-proto/client",
+]
+
+[[bin]]
+name = "sluice-bench"
+path = "src/main.rs"
+required-features = ["host"]
+
+[[bin]]
+name = "sluice-guest-probe"
+path = "src/bin/sluice_guest_probe.rs"
+
+[[test]]
+name = "bench_contracts"
+required-features = ["host"]
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
@@ -18,11 +41,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sluice-demo-app.workspace = true
-sluice-hostd.workspace = true
-sluice-proto.workspace = true
-sluice-proxy.workspace = true
-sluice-sys.workspace = true
-tempfile.workspace = true
+sluice-hostd = { workspace = true, optional = true }
+sluice-proto = { path = "../sluice-proto", default-features = false }
+sluice-proxy = { workspace = true, optional = true }
+sluice-sys = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

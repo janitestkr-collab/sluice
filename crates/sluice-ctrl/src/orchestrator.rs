@@ -26,8 +26,9 @@ use tokio::task::AbortHandle;
 
 use crate::backend::{
     CreateMachineSpec, DEFAULT_MACHINE_CPUS, DEFAULT_MACHINE_MEMORY_BYTES, FsWriteReport,
-    LABEL_APP_PORT, LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource,
-    VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip,
+    GuestServiceSpec, LABEL_APP_PORT, LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE,
+    MachineSource, VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip,
+    stop_and_remove_machine_settled, wait_for_machine_phase,
 };
 use crate::error::CtrlError;
 use crate::events::{EventBus, now_unix_ms};
@@ -48,6 +49,10 @@ pub struct OrchestratorConfig {
     pub auto_promote_on_running: bool,
     pub readiness_timeout: Duration,
     pub drill_probe: Arc<dyn DrillReadinessProbe>,
+    pub default_registry_credential: Option<String>,
+    pub default_guest_service: Option<String>,
+    pub hostd_url: Option<String>,
+    pub maintenance_interval: Duration,
 }
 
 impl Default for OrchestratorConfig {
@@ -60,6 +65,10 @@ impl Default for OrchestratorConfig {
             auto_promote_on_running: false,
             readiness_timeout: Duration::from_secs(15),
             drill_probe: Arc::new(RunningPhaseDrillProbe),
+            default_registry_credential: None,
+            default_guest_service: None,
+            hostd_url: None,
+            maintenance_interval: Duration::from_secs(1),
         }
     }
 }
@@ -69,6 +78,8 @@ pub struct DeployRequest {
     pub revision: String,
     #[serde(default)]
     pub image: Option<String>,
+    #[serde(default)]
+    pub registry_credential: Option<String>,
     #[serde(default)]
     pub disk_id: Option<String>,
     #[serde(default)]
@@ -83,6 +94,12 @@ pub struct DeployRequest {
     pub cpus: Option<u32>,
     #[serde(default)]
     pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub guest_service: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -109,11 +126,19 @@ pub struct CutoverRequest {
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
+    pub registry_credential: Option<String>,
+    #[serde(default)]
     pub disk_id: Option<String>,
     #[serde(default)]
     pub point_id: Option<String>,
     #[serde(default = "default_true")]
     pub stop_old: bool,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub guest_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,9 +172,17 @@ pub struct CanaryRequest {
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
+    pub registry_credential: Option<String>,
+    #[serde(default)]
     pub disk_id: Option<String>,
     #[serde(default)]
     pub point_id: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub guest_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,11 +314,67 @@ struct ServiceRuntime {
     golden_point_id: Option<String>,
     golden_source_disk_id: Option<String>,
     base_image: String,
+    registry_credential: Option<String>,
+    base_command: Vec<String>,
+    base_args: Vec<String>,
+    guest_service: Option<String>,
     hold_gate: Arc<HoldGate>,
+    slo_trackers: HashMap<String, Arc<SloTracker>>,
+    last_activity_at: Instant,
+    last_observed_requests: u64,
     replicas: HashMap<String, Arc<ReplicaState>>,
     replica_roles: HashMap<String, String>,
     replica_origin_points: HashMap<String, Option<String>>,
     replica_boot_disks: HashMap<String, Option<String>>,
+}
+
+impl ServiceRuntime {
+    fn slo_for_revision(&mut self, revision_id: &str) -> Arc<SloTracker> {
+        if let Some(existing) = self.slo_trackers.get(revision_id) {
+            return Arc::clone(existing);
+        }
+        let created = SloTracker::new(self.spec.canary_slo);
+        self.slo_trackers
+            .insert(revision_id.to_owned(), Arc::clone(&created));
+        created
+    }
+
+    fn to_stored_service(&self) -> StoredService {
+        let (sticky_header, sticky_mode) = match &self.sticky {
+            Some(st) => (
+                Some(st.header_name.clone()),
+                Some(match st.mode {
+                    StickyMode::ExactRevision => "exact".to_owned(),
+                    StickyMode::ConsistentHash => "hash".to_owned(),
+                }),
+            ),
+            None => (None, None),
+        };
+        StoredService {
+            spec: self.spec.clone(),
+            active_revision: self.active_revision.clone(),
+            canary_revision: self.canary_revision.clone(),
+            canary_weight: self.canary_weight,
+            sticky_header,
+            sticky_mode,
+            golden_point_id: self.golden_point_id.clone(),
+            golden_source_disk_id: self.golden_source_disk_id.clone(),
+            base_image: self.base_image.clone(),
+            updated_at_ms: now_unix_ms(),
+        }
+    }
+}
+
+fn sticky_from_stored(header: Option<String>, mode: Option<String>) -> Option<StickyAffinity> {
+    let header_name = header.filter(|h| !h.trim().is_empty())?;
+    let parsed_mode = match mode.as_deref() {
+        Some("hash") | Some("consistent_hash") => StickyMode::ConsistentHash,
+        _ => StickyMode::ExactRevision,
+    };
+    Some(StickyAffinity {
+        header_name,
+        mode: parsed_mode,
+    })
 }
 
 /// Concurrency-bounded Point-fork autoscaler respecting `max_concurrent_forks` and `max_replicas`.
@@ -399,6 +488,7 @@ pub struct Orchestrator {
     autoscaler: Arc<BurstAutoscaler>,
     config: OrchestratorConfig,
     services: Mutex<HashMap<String, ServiceRuntime>>,
+    service_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_wakes: Mutex<HashSet<String>>,
     wake_tx: mpsc::UnboundedSender<String>,
     wake_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
@@ -470,6 +560,7 @@ impl Orchestrator {
             autoscaler: Arc::new(BurstAutoscaler::new()),
             config,
             services: Mutex::new(HashMap::new()),
+            service_locks: Mutex::new(HashMap::new()),
             in_flight_wakes: Mutex::new(HashSet::new()),
             wake_tx,
             wake_rx: Mutex::new(Some(wake_rx)),
@@ -533,6 +624,40 @@ impl Orchestrator {
         })
         .abort_handle();
         self.register_task(slo_handle);
+
+        // 3) Periodic background autoscaler (`evaluate_autoscale`) and idle-hibernation (`idle_hibernate_after_s`).
+        let tick = self.config.maintenance_interval;
+        if !tick.is_zero() {
+            let orch = Arc::clone(self);
+            let maint_handle = tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + tick;
+                let mut interval = tokio::time::interval_at(start, tick);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let names = orch.service_names();
+                    for svc in names {
+                        if let Err(err) = orch.evaluate_autoscale(&svc).await
+                            && !matches!(
+                                err,
+                                CtrlError::NoGoldenPoint(_)
+                                    | CtrlError::MaxReplicasReached { .. }
+                                    | CtrlError::ServiceNotFound(_)
+                            )
+                        {
+                            tracing::debug!(service = %svc, %err, "background autoscale tick skipped");
+                        }
+                        if let Err(err) = orch.evaluate_idle_hibernation(&svc).await
+                            && !matches!(err, CtrlError::ServiceNotFound(_))
+                        {
+                            tracing::debug!(service = %svc, %err, "background idle-hibernate tick skipped");
+                        }
+                    }
+                }
+            })
+            .abort_handle();
+            self.register_task(maint_handle);
+        }
     }
 
     fn register_task(&self, handle: AbortHandle) {
@@ -718,6 +843,17 @@ impl Orchestrator {
         self.services.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn service_lock(&self, service_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .service_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(service_name.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     fn build_hold_gate(&self, spec: &ServiceSpec) -> Arc<HoldGate> {
         let wake_tx = self.wake_tx.clone();
         let svc_name = spec.name.clone();
@@ -731,10 +867,10 @@ impl Orchestrator {
     }
 
     fn rebuild_routing_snapshot(&self) {
-        let services = self.lock_services();
+        let mut services = self.lock_services();
         let mut routes = Vec::with_capacity(services.len());
 
-        for runtime in services.values() {
+        for runtime in services.values_mut() {
             let mut by_rev: BTreeMap<String, Vec<Arc<ReplicaState>>> = BTreeMap::new();
             for rep in runtime.replicas.values() {
                 if !matches!(
@@ -755,27 +891,33 @@ impl Orchestrator {
                 .map_or(0, |_| runtime.canary_weight.min(100));
             let primary_weight = 100u32.saturating_sub(canary_weight);
 
-            let primary_replicas = by_rev
-                .remove(&runtime.active_revision)
-                .unwrap_or_default();
+            let active_rev = runtime.active_revision.clone();
+            let canary_rev_opt = runtime.canary_revision.clone();
+            runtime.slo_trackers.retain(|rev, _| {
+                rev == &active_rev || canary_rev_opt.as_deref() == Some(rev.as_str())
+            });
+
+            let primary_replicas = by_rev.remove(&active_rev).unwrap_or_default();
+            let primary_slo = runtime.slo_for_revision(&active_rev);
             pools.push(RevisionPool {
-                revision_id: runtime.active_revision.clone(),
+                revision_id: active_rev,
                 weight: primary_weight,
                 is_canary: false,
                 replicas: primary_replicas,
-                slo: SloTracker::new(runtime.spec.canary_slo),
+                slo: primary_slo,
             });
 
-            if let Some(ref canary_rev) = runtime.canary_revision
+            if let Some(canary_rev) = canary_rev_opt
                 && canary_weight > 0
             {
-                let canary_replicas = by_rev.remove(canary_rev).unwrap_or_default();
+                let canary_replicas = by_rev.remove(&canary_rev).unwrap_or_default();
+                let canary_slo = runtime.slo_for_revision(&canary_rev);
                 pools.push(RevisionPool {
-                    revision_id: canary_rev.clone(),
+                    revision_id: canary_rev,
                     weight: canary_weight,
                     is_canary: true,
                     replicas: canary_replicas,
-                    slo: SloTracker::new(runtime.spec.canary_slo),
+                    slo: canary_slo,
                 });
             }
 
@@ -829,11 +971,21 @@ impl Orchestrator {
                         active_revision: svc.active_revision.clone(),
                         canary_revision: svc.canary_revision.clone(),
                         canary_weight: svc.canary_weight,
-                        sticky: None,
+                        sticky: sticky_from_stored(
+                            svc.sticky_header.clone(),
+                            svc.sticky_mode.clone(),
+                        ),
                         golden_point_id: svc.golden_point_id.clone(),
                         golden_source_disk_id: svc.golden_source_disk_id.clone(),
                         base_image: svc.base_image.clone(),
+                        registry_credential: self.config.default_registry_credential.clone(),
+                        base_command: Vec::new(),
+                        base_args: Vec::new(),
+                        guest_service: self.config.default_guest_service.clone(),
                         hold_gate,
+                        slo_trackers: HashMap::new(),
+                        last_activity_at: Instant::now(),
+                        last_observed_requests: 0,
                         replicas: HashMap::new(),
                         replica_roles: HashMap::new(),
                         replica_origin_points: HashMap::new(),
@@ -945,7 +1097,14 @@ impl Orchestrator {
                     .get(LABEL_REVISION)
                     .cloned()
                     .unwrap_or_else(|| "v1".to_owned());
-                let overlay_ip = extract_overlay_ip(&placed).unwrap_or(Ipv4Addr::LOCALHOST);
+                let Some(overlay_ip) = extract_overlay_ip(&placed) else {
+                    tracing::warn!(
+                        %machine_id,
+                        service = %svc_name,
+                        "skipping adoption of managed machine missing IPv4 overlay address"
+                    );
+                    continue;
+                };
                 let phase = match Phase::try_from(placed.phase).unwrap_or(Phase::Running) {
                     Phase::Hibernated => ReplicaPhase::Hibernated,
                     _ => ReplicaPhase::Healthy,
@@ -1002,17 +1161,25 @@ impl Orchestrator {
             }
         }
 
-        // 4. Clean up all identified orphan/drill/leftover machines and their disks.
+        // 4. Clean up all identified orphan/drill/leftover machines (awaiting settled Stopped before Remove) and their disks.
         for orphan_id in orphan_machines_to_clean {
-            let _ = self.backend.stop_machine(&orphan_id, true, Some(0)).await;
-            if let Ok(left_disks) = self.backend.remove_machine(&orphan_id).await {
-                for disk_id in left_disks {
-                    if self.backend.remove_disk(&disk_id).await.is_ok() {
-                        report.removed_orphan_disks.push(disk_id);
-                    }
+            match stop_and_remove_machine_settled(
+                self.backend.as_ref(),
+                &orphan_id,
+                true,
+                None,
+                Duration::from_secs(20),
+            )
+            .await
+            {
+                Ok(removed_disks) => {
+                    report.removed_orphan_disks.extend(removed_disks);
+                    report.removed_orphan_machines.push(orphan_id);
+                }
+                Err(err) => {
+                    tracing::warn!(%orphan_id, %err, "failed to stop/remove orphan machine during reconciliation");
                 }
             }
-            report.removed_orphan_machines.push(orphan_id);
         }
 
         // 5. Reconcile Points & orphan disks across all persisted services and unknown services.
@@ -1117,24 +1284,25 @@ impl Orchestrator {
                     golden_point_id: None,
                     golden_source_disk_id: None,
                     base_image: String::new(),
+                    registry_credential: self.config.default_registry_credential.clone(),
+                    base_command: Vec::new(),
+                    base_args: Vec::new(),
+                    guest_service: self.config.default_guest_service.clone(),
                     hold_gate,
+                    slo_trackers: HashMap::new(),
+                    last_activity_at: Instant::now(),
+                    last_observed_requests: 0,
                     replicas: HashMap::new(),
                     replica_roles: HashMap::new(),
                     replica_origin_points: HashMap::new(),
                     replica_boot_disks: HashMap::new(),
                 }
             });
-            entry.spec = spec.clone();
-            StoredService {
-                spec: entry.spec.clone(),
-                active_revision: entry.active_revision.clone(),
-                canary_revision: entry.canary_revision.clone(),
-                canary_weight: entry.canary_weight,
-                golden_point_id: entry.golden_point_id.clone(),
-                golden_source_disk_id: entry.golden_source_disk_id.clone(),
-                base_image: entry.base_image.clone(),
-                updated_at_ms: now_unix_ms(),
+            if entry.spec.canary_slo != spec.canary_slo {
+                entry.slo_trackers.clear();
             }
+            entry.spec = spec.clone();
+            entry.to_stored_service()
         };
 
         self.store.upsert_service(&stored)?;
@@ -1412,7 +1580,8 @@ impl Orchestrator {
         }
     }
 
-    /// Mechanically fences `in_flight == 0 && active_ws == 0` before calling `Machine.Stop`.
+    /// Mechanically fences `in_flight == 0 && active_ws == 0` before calling `Machine.Stop`,
+    /// awaiting settled `Phase::Stopped` before `Machine.Remove` and disk/SQLite cleanup.
     pub async fn fence_and_stop_replica(
         &self,
         replica: &Arc<ReplicaState>,
@@ -1424,19 +1593,34 @@ impl Orchestrator {
 
         // Mechanical drain fence: only stop the VM AFTER drain completes (or times out).
         let force = !summary.drained;
-        let _ = self
-            .backend
-            .stop_machine(&replica.id, force, Some(drain_policy.drain_timeout_ms))
-            .await;
+        let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)
+            .clamp(Duration::from_secs(10), Duration::from_secs(30));
 
         if remove_after_stop {
-            if let Ok(left_disks) = self.backend.remove_machine(&replica.id).await {
-                for disk_id in left_disks {
-                    let _ = self.backend.remove_disk(&disk_id).await;
-                }
+            if let Err(err) = stop_and_remove_machine_settled(
+                self.backend.as_ref(),
+                &replica.id,
+                force,
+                Some(drain_policy.drain_timeout_ms),
+                stop_timeout,
+            )
+            .await
+            {
+                tracing::warn!(machine_id = %replica.id, %err, "failed to remove stopped replica");
             }
             let _ = self.store.delete_replica(&replica.id);
         } else {
+            let _ = self
+                .backend
+                .stop_machine(&replica.id, force, Some(drain_policy.drain_timeout_ms))
+                .await;
+            let _ = wait_for_machine_phase(
+                self.backend.as_ref(),
+                &replica.id,
+                Phase::Stopped,
+                stop_timeout,
+            )
+            .await;
             let _ = self
                 .store
                 .update_replica_phase(&replica.id, ReplicaPhase::Quiesced);
@@ -1455,18 +1639,82 @@ impl Orchestrator {
             role,
             count,
             image,
+            registry_credential,
             disk_id,
             point_id,
             cpus,
             memory_bytes,
+            command,
+            args,
+            guest_service,
         } = req;
-        let (spec, fallback_image) = {
+        let (
+            spec,
+            fallback_image,
+            fallback_cred,
+            fallback_cmd,
+            fallback_args,
+            fallback_guest_svc,
+        ) = {
             let services = self.lock_services();
             let rt = services
                 .get(service_name)
                 .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            (rt.spec.clone(), rt.base_image.clone())
+            (
+                rt.spec.clone(),
+                rt.base_image.clone(),
+                rt.registry_credential
+                    .clone()
+                    .or_else(|| self.config.default_registry_credential.clone()),
+                rt.base_command.clone(),
+                rt.base_args.clone(),
+                rt.guest_service
+                    .clone()
+                    .or_else(|| self.config.default_guest_service.clone()),
+            )
         };
+
+        let resolved_cred = registry_credential
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(fallback_cred);
+        let resolved_cmd = if command.is_empty() {
+            fallback_cmd
+        } else {
+            command.to_vec()
+        };
+        let resolved_args = if args.is_empty() {
+            fallback_args
+        } else {
+            args.to_vec()
+        };
+        let resolved_guest_svc = guest_service
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(fallback_guest_svc);
+        let guest_services: Vec<GuestServiceSpec> = resolved_guest_svc
+            .as_ref()
+            .map(|svc_name| {
+                let hostd_base = self
+                    .config
+                    .hostd_url
+                    .as_deref()
+                    .unwrap_or("http://10.64.255.205:7490")
+                    .trim_end_matches('/');
+                vec![GuestServiceSpec {
+                    service: svc_name.clone(),
+                    config_json: Some(
+                        json!({
+                            "app_port": spec.app_port,
+                            "hostd_url": format!("{hostd_base}/v1/ready"),
+                        })
+                        .to_string(),
+                    ),
+                }]
+            })
+            .unwrap_or_default();
 
         let count = count.max(1);
         let mut created = Vec::with_capacity(count as usize);
@@ -1519,6 +1767,7 @@ impl Orchestrator {
                         .backend
                         .create_disk_from_image(
                             img,
+                            resolved_cred.clone(),
                             Some(format!("{vm_name}-disk")),
                             disk_labels,
                         )
@@ -1541,6 +1790,9 @@ impl Orchestrator {
                             disk_id: resolved_disk_id.clone(),
                             cpus: cpus.unwrap_or(DEFAULT_MACHINE_CPUS),
                             memory_bytes: memory_bytes.unwrap_or(DEFAULT_MACHINE_MEMORY_BYTES),
+                            command: resolved_cmd.clone(),
+                            args: resolved_args.clone(),
+                            guest_services: guest_services.clone(),
                         },
                         network_id: spec.network_id.clone(),
                         egress: spec.egress_mode.clone(),
@@ -1552,8 +1804,23 @@ impl Orchestrator {
                 (placed, Some(resolved_disk_id), None)
             };
 
-            self.backend.start_machine(&placed.id).await?;
-            let overlay_ip = extract_overlay_ip(&placed).unwrap_or(Ipv4Addr::LOCALHOST);
+            // Virtax Machine.Create auto-starts with wanted=Running; await settled Running instead of calling Machine.Start.
+            let running = wait_for_machine_phase(
+                self.backend.as_ref(),
+                &placed.id,
+                Phase::Running,
+                Duration::from_secs(45),
+            )
+            .await?;
+            let overlay_ip = extract_overlay_ip(&running)
+                .or_else(|| extract_overlay_ip(&placed))
+                .ok_or_else(|| CtrlError::BackendRpc {
+                    op: "extract_overlay_ip",
+                    detail: format!(
+                        "machine {} has no assigned IPv4 overlay address",
+                        placed.id
+                    ),
+                })?;
             let initial_phase = if self.config.auto_promote_on_running {
                 ReplicaPhase::Healthy
             } else {
@@ -1594,6 +1861,19 @@ impl Orchestrator {
                     {
                         rt.base_image = img.to_owned();
                     }
+                    if resolved_cred.is_some() {
+                        rt.registry_credential = resolved_cred.clone();
+                    }
+                    if !command.is_empty() {
+                        rt.base_command = command.to_vec();
+                    }
+                    if !args.is_empty() {
+                        rt.base_args = args.to_vec();
+                    }
+                    if guest_service.is_some() {
+                        rt.guest_service = resolved_guest_svc.clone();
+                    }
+                    rt.last_activity_at = Instant::now();
                     rt.replicas.insert(placed.id.clone(), Arc::clone(&replica));
                     rt.replica_roles.insert(placed.id.clone(), role.to_owned());
                     rt.replica_origin_points
@@ -1619,6 +1899,9 @@ impl Orchestrator {
                 "revision must not be empty".to_owned(),
             ));
         }
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
+
         let spec = {
             let services = self.lock_services();
             let rt = services
@@ -1635,10 +1918,14 @@ impl Orchestrator {
                 role: "primary",
                 count: replica_count,
                 image: req.image.as_deref(),
+                registry_credential: req.registry_credential.as_deref(),
                 disk_id: req.disk_id.as_deref(),
                 point_id: req.point_id.as_deref(),
                 cpus: req.cpus,
                 memory_bytes: req.memory_bytes,
+                command: &req.command,
+                args: &req.args,
+                guest_service: req.guest_service.as_deref(),
             })
             .await?;
 
@@ -1694,13 +1981,15 @@ impl Orchestrator {
                 "to_revision must not be empty".to_owned(),
             ));
         }
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
 
-        let (spec, existing_target) = {
+        let (spec, existing_active, existing_quiesced) = {
             let services = self.lock_services();
             let rt = services
                 .get(service_name)
                 .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            let existing: Vec<Arc<ReplicaState>> = rt
+            let active: Vec<Arc<ReplicaState>> = rt
                 .replicas
                 .values()
                 .filter(|r| {
@@ -1709,11 +1998,56 @@ impl Orchestrator {
                 })
                 .cloned()
                 .collect();
-            (rt.spec.clone(), existing)
+            let quiesced: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| {
+                    r.revision_id == req.to_revision && r.phase() == ReplicaPhase::Quiesced
+                })
+                .cloned()
+                .collect();
+            (rt.spec.clone(), active, quiesced)
         };
 
-        let target_replicas = if !existing_target.is_empty() && req.replicas.is_none() {
-            existing_target
+        let target_replicas = if !existing_active.is_empty() && req.replicas.is_none() {
+            existing_active
+        } else if !existing_quiesced.is_empty() && req.replicas.is_none() {
+            // Reactivate kept (--keep-old) Quiesced replicas whose Virtax VMs are still Running.
+            let mut reactivated = Vec::with_capacity(existing_quiesced.len());
+            for rep in existing_quiesced {
+                let alive = self
+                    .backend
+                    .get_machine(&rep.id)
+                    .await
+                    .is_ok_and(|placed| placed.phase() == Phase::Running);
+                if alive {
+                    rep.set_phase(ReplicaPhase::Healthy);
+                    self.store
+                        .update_replica_phase(&rep.id, ReplicaPhase::Healthy)?;
+                    reactivated.push(rep);
+                }
+            }
+            if !reactivated.is_empty() {
+                reactivated
+            } else {
+                let count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+                self.provision_revision_replicas(ProvisionRequest {
+                    service_name,
+                    revision: &req.to_revision,
+                    role: "primary",
+                    count,
+                    image: req.image.as_deref(),
+                    registry_credential: req.registry_credential.as_deref(),
+                    disk_id: req.disk_id.as_deref(),
+                    point_id: req.point_id.as_deref(),
+                    cpus: None,
+                    memory_bytes: None,
+                    command: &req.command,
+                    args: &req.args,
+                    guest_service: req.guest_service.as_deref(),
+                })
+                .await?
+            }
         } else {
             let count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
             self.provision_revision_replicas(ProvisionRequest {
@@ -1722,10 +2056,14 @@ impl Orchestrator {
                 role: "primary",
                 count,
                 image: req.image.as_deref(),
+                registry_credential: req.registry_credential.as_deref(),
                 disk_id: req.disk_id.as_deref(),
                 point_id: req.point_id.as_deref(),
                 cpus: None,
                 memory_bytes: None,
+                command: &req.command,
+                args: &req.args,
+                guest_service: req.guest_service.as_deref(),
             })
             .await?
         };
@@ -1746,13 +2084,41 @@ impl Orchestrator {
         new_replicas: Vec<Arc<ReplicaState>>,
         stop_old: bool,
     ) -> Result<CutoverResponse, CtrlError> {
-        let drain_policy = {
+        let (drain_policy, old_replicas_to_stop, old_boot_disks) = {
             let services = self.lock_services();
             let rt = services
                 .get(service_name)
                 .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            rt.spec.drain
+            let retained_ids: HashSet<&str> = new_replicas.iter().map(|r| r.id.as_str()).collect();
+            let old_reps: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| !retained_ids.contains(r.id.as_str()))
+                .cloned()
+                .collect();
+            let old_disks: HashMap<String, Option<String>> = old_reps
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        rt.replica_boot_disks.get(&r.id).cloned().flatten(),
+                    )
+                })
+                .collect();
+            (rt.spec.drain, old_reps, old_disks)
         };
+
+        // Prevent production blackout under beacon mode: when replacing live Healthy replicas,
+        // wait until every target replica reaches Healthy BEFORE swapping the RoutingSnapshot.
+        let has_existing_healthy = old_replicas_to_stop
+            .iter()
+            .any(|r| r.phase() == ReplicaPhase::Healthy);
+        if has_existing_healthy {
+            for rep in &new_replicas {
+                self.wait_for_replica_healthy(rep, self.config.readiness_timeout)
+                    .await?;
+            }
+        }
 
         let new_machine_ids: Vec<String> = new_replicas.iter().map(|r| r.id.clone()).collect();
         let _ = self.events.emit(
@@ -1765,19 +2131,6 @@ impl Orchestrator {
                 "new_machines": new_machine_ids,
             }),
         );
-
-        let old_replicas_to_stop: Vec<Arc<ReplicaState>> = {
-            let services = self.lock_services();
-            let rt = services
-                .get(service_name)
-                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            let retained_ids: HashSet<&str> = new_replicas.iter().map(|r| r.id.as_str()).collect();
-            rt.replicas
-                .values()
-                .filter(|r| !retained_ids.contains(r.id.as_str()))
-                .cloned()
-                .collect()
-        };
 
         // Atomic ArcSwap cutover + graceful drain fence across all replaced replicas.
         let report = self
@@ -1797,13 +2150,29 @@ impl Orchestrator {
             .collect();
 
         // Mechanically fenced: old replicas have ALREADY completed drain (in_flight == 0 && active_ws == 0).
+        let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)
+            .clamp(Duration::from_secs(10), Duration::from_secs(30));
         if stop_old {
             for old in &old_replicas_to_stop {
                 let force = !old.is_drained();
-                let _ = self
-                    .backend
-                    .stop_machine(&old.id, force, Some(drain_policy.drain_timeout_ms))
-                    .await;
+                if let Err(err) = stop_and_remove_machine_settled(
+                    self.backend.as_ref(),
+                    &old.id,
+                    force,
+                    Some(drain_policy.drain_timeout_ms),
+                    stop_timeout,
+                )
+                .await
+                {
+                    tracing::warn!(machine_id = %old.id, %err, "failed to stop/remove replaced cutover replica");
+                }
+                if let Some(Some(boot_disk)) = old_boot_disks.get(&old.id) {
+                    let _ = self.backend.remove_disk(boot_disk).await;
+                }
+                let _ = self.store.delete_replica(&old.id);
+            }
+        } else {
+            for old in &old_replicas_to_stop {
                 let _ = self
                     .store
                     .update_replica_phase(&old.id, ReplicaPhase::Quiesced);
@@ -1819,6 +2188,7 @@ impl Orchestrator {
             rt.active_revision = new_revision.to_owned();
             rt.canary_revision = None;
             rt.canary_weight = 0;
+            rt.last_activity_at = Instant::now();
             if stop_old {
                 for old in &old_replicas_to_stop {
                     rt.replicas.remove(&old.id);
@@ -1830,16 +2200,7 @@ impl Orchestrator {
             for rep in &new_replicas {
                 rt.replicas.insert(rep.id.clone(), Arc::clone(rep));
             }
-            StoredService {
-                spec: rt.spec.clone(),
-                active_revision: rt.active_revision.clone(),
-                canary_revision: rt.canary_revision.clone(),
-                canary_weight: rt.canary_weight,
-                golden_point_id: rt.golden_point_id.clone(),
-                golden_source_disk_id: rt.golden_source_disk_id.clone(),
-                base_image: rt.base_image.clone(),
-                updated_at_ms: now_unix_ms(),
-            }
+            rt.to_stored_service()
         };
         self.store.upsert_service(&stored_svc)?;
 
@@ -1882,6 +2243,8 @@ impl Orchestrator {
                 req.weight
             )));
         }
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
 
         let existing_canary: Vec<Arc<ReplicaState>> = {
             let services = self.lock_services();
@@ -1907,10 +2270,14 @@ impl Orchestrator {
                 role: "canary",
                 count: req.replicas.unwrap_or(1),
                 image: req.image.as_deref(),
+                registry_credential: req.registry_credential.as_deref(),
                 disk_id: req.disk_id.as_deref(),
                 point_id: req.point_id.as_deref(),
                 cpus: None,
                 memory_bytes: None,
+                command: &req.command,
+                args: &req.args,
+                guest_service: req.guest_service.as_deref(),
             })
             .await?
         };
@@ -1935,18 +2302,9 @@ impl Orchestrator {
             };
             rt.canary_weight = req.weight;
             rt.sticky = sticky;
+            rt.last_activity_at = Instant::now();
             let primary = rt.active_revision.clone();
-            let stored = StoredService {
-                spec: rt.spec.clone(),
-                active_revision: rt.active_revision.clone(),
-                canary_revision: rt.canary_revision.clone(),
-                canary_weight: rt.canary_weight,
-                golden_point_id: rt.golden_point_id.clone(),
-                golden_source_disk_id: rt.golden_source_disk_id.clone(),
-                base_image: rt.base_image.clone(),
-                updated_at_ms: now_unix_ms(),
-            };
-            (primary, stored)
+            (primary, rt.to_stored_service())
         };
 
         self.store.upsert_service(&stored_svc)?;
@@ -1968,6 +2326,9 @@ impl Orchestrator {
         service_name: &str,
         req: RollbackRequest,
     ) -> Result<RollbackResponse, CtrlError> {
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
+
         let (drain_policy, active_rev, canary_rev, canary_replicas) = {
             let services = self.lock_services();
             let rt = services
@@ -2003,7 +2364,7 @@ impl Orchestrator {
         for rep in &canary_replicas {
             if rep.revision_id != fallback_revision {
                 let summary = self
-                    .fence_and_stop_replica(rep, drain_policy, false)
+                    .fence_and_stop_replica(rep, drain_policy, true)
                     .await?;
                 drained.push(summary);
             }
@@ -2020,18 +2381,12 @@ impl Orchestrator {
             for rep in &canary_replicas {
                 if rep.revision_id != fallback_revision {
                     rt.replicas.remove(&rep.id);
+                    rt.replica_roles.remove(&rep.id);
+                    rt.replica_origin_points.remove(&rep.id);
+                    rt.replica_boot_disks.remove(&rep.id);
                 }
             }
-            StoredService {
-                spec: rt.spec.clone(),
-                active_revision: rt.active_revision.clone(),
-                canary_revision: None,
-                canary_weight: 0,
-                golden_point_id: rt.golden_point_id.clone(),
-                golden_source_disk_id: rt.golden_source_disk_id.clone(),
-                base_image: rt.base_image.clone(),
-                updated_at_ms: now_unix_ms(),
-            }
+            rt.to_stored_service()
         };
         self.store.upsert_service(&stored_svc)?;
         self.rebuild_routing_snapshot();
@@ -2058,6 +2413,9 @@ impl Orchestrator {
     }
 
     async fn handle_slo_trip_event(&self, event: SloTripEvent) {
+        let svc_lock = self.service_lock(&event.service);
+        let _svc_guard = svc_lock.lock().await;
+
         let _ = self.events.emit(
             &event.service,
             ReceiptEventKind::CanarySloTripped,
@@ -2078,6 +2436,9 @@ impl Orchestrator {
             let Some(rt) = services.get(&event.service) else {
                 return;
             };
+            if rt.canary_revision.as_deref() != Some(event.canary_revision.as_str()) {
+                return;
+            }
             let reps: Vec<Arc<ReplicaState>> = rt
                 .replicas
                 .values()
@@ -2089,9 +2450,9 @@ impl Orchestrator {
 
         let mut drained = Vec::new();
         for replica in &canary_replicas {
-            // Mechanically fence in_flight == 0 && active_ws == 0 BEFORE calling Machine.Stop.
+            // Mechanically fence in_flight == 0 && active_ws == 0 BEFORE calling Machine.Stop & Remove.
             if let Ok(summary) = self
-                .fence_and_stop_replica(replica, drain_policy, false)
+                .fence_and_stop_replica(replica, drain_policy, true)
                 .await
             {
                 drained.push(summary);
@@ -2105,17 +2466,11 @@ impl Orchestrator {
                 rt.canary_weight = 0;
                 for rep in &canary_replicas {
                     rt.replicas.remove(&rep.id);
+                    rt.replica_roles.remove(&rep.id);
+                    rt.replica_origin_points.remove(&rep.id);
+                    rt.replica_boot_disks.remove(&rep.id);
                 }
-                Some(StoredService {
-                    spec: rt.spec.clone(),
-                    active_revision: rt.active_revision.clone(),
-                    canary_revision: None,
-                    canary_weight: 0,
-                    golden_point_id: rt.golden_point_id.clone(),
-                    golden_source_disk_id: rt.golden_source_disk_id.clone(),
-                    base_image: rt.base_image.clone(),
-                    updated_at_ms: now_unix_ms(),
-                })
+                Some(rt.to_stored_service())
             } else {
                 None
             }
@@ -2139,12 +2494,15 @@ impl Orchestrator {
         );
     }
 
-    /// Gracefully drains all active replicas (`in_flight == 0 && active_ws == 0`) and hibernates
-    /// them so subsequent requests coalesce in `HoldGate` and trigger a single `Machine.Wake`.
+    /// Gracefully drains all active replicas (`in_flight == 0 && active_ws == 0`), awaits settled
+    /// `Phase::Running`, and hibernates them so subsequent requests coalesce in `HoldGate`.
     pub async fn hibernate_service(
         &self,
         service_name: &str,
     ) -> Result<HibernateResponse, CtrlError> {
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
+
         let (drain_policy, active_replicas) = {
             let services = self.lock_services();
             let rt = services
@@ -2153,7 +2511,7 @@ impl Orchestrator {
             let reps: Vec<Arc<ReplicaState>> = rt
                 .replicas
                 .values()
-                .filter(|r| matches!(r.phase(), ReplicaPhase::Healthy | ReplicaPhase::Warming))
+                .filter(|r| r.phase() == ReplicaPhase::Healthy)
                 .cloned()
                 .collect();
             (rt.spec.drain, reps)
@@ -2165,11 +2523,19 @@ impl Orchestrator {
             self.proxy.retire_replica(&rep.id);
         }
 
-        // Mechanical drain fence: never call Machine.Hibernate until in_flight == 0 && active_ws == 0.
+        // Mechanical drain fence: never call Machine.Hibernate until in_flight == 0 && active_ws == 0
+        // and the Virtax machine is settled in Phase::Running.
         let mut hibernated = Vec::with_capacity(active_replicas.len());
         for rep in &active_replicas {
             match rep.drain(drain_policy).await {
                 DrainOutcome::Drained { .. } => {
+                    wait_for_machine_phase(
+                        self.backend.as_ref(),
+                        &rep.id,
+                        Phase::Running,
+                        Duration::from_secs(15),
+                    )
+                    .await?;
                     rep.set_phase(ReplicaPhase::Hibernated);
                     self.backend.hibernate_machine(&rep.id).await?;
                     self.store
@@ -2290,7 +2656,16 @@ impl Orchestrator {
         }
 
         if let Some(rep) = hibernated_replica {
+            let svc_lock = self.service_lock(service_name);
+            let _svc_guard = svc_lock.lock().await;
             self.backend.wake_machine(&rep.id).await?;
+            let _ = wait_for_machine_phase(
+                self.backend.as_ref(),
+                &rep.id,
+                Phase::Running,
+                Duration::from_secs(30),
+            )
+            .await?;
             let next_phase = if self.config.auto_promote_on_running {
                 ReplicaPhase::Healthy
             } else {
@@ -2298,6 +2673,12 @@ impl Orchestrator {
             };
             rep.set_phase(next_phase);
             self.store.update_replica_phase(&rep.id, next_phase)?;
+            {
+                let mut services = self.lock_services();
+                if let Some(rt) = services.get_mut(service_name) {
+                    rt.last_activity_at = Instant::now();
+                }
+            }
             self.rebuild_routing_snapshot();
             if next_phase == ReplicaPhase::Healthy {
                 hold_gate.notify_ready();
@@ -2328,6 +2709,9 @@ impl Orchestrator {
         service_name: &str,
         req: BurstRequest,
     ) -> Result<BurstResponse, CtrlError> {
+        let svc_lock = self.service_lock(service_name);
+        let _svc_guard = svc_lock.lock().await;
+
         let (spec, active_revision, golden_point_id, current_count, hold_gate) = {
             let services = self.lock_services();
             let rt = services
@@ -2412,9 +2796,16 @@ impl Orchestrator {
                         backend.as_ref(),
                     )
                     .await?;
-                backend.start_machine(&fork.placed.id).await?;
+                // Virtax Machine.Create(FromPoint) auto-starts with wanted=Running; await settled Running.
+                let running = wait_for_machine_phase(
+                    backend.as_ref(),
+                    &fork.placed.id,
+                    Phase::Running,
+                    Duration::from_secs(30),
+                )
+                .await?;
                 let fork_ms = started.elapsed().as_millis() as u64;
-                Ok::<_, CtrlError>((fork, fork_ms))
+                Ok::<_, CtrlError>((fork, running, fork_ms))
             }));
         }
 
@@ -2424,8 +2815,24 @@ impl Orchestrator {
 
         for handle in handles {
             match handle.await {
-                Ok(Ok((fork, fork_ms))) => {
-                    let overlay_ip = extract_overlay_ip(&fork.placed).unwrap_or(Ipv4Addr::LOCALHOST);
+                Ok(Ok((fork, running, fork_ms))) => {
+                    let overlay_ip = match extract_overlay_ip(&running)
+                        .or_else(|| extract_overlay_ip(&fork.placed))
+                    {
+                        Some(ip) => ip,
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(CtrlError::BackendRpc {
+                                    op: "extract_overlay_ip",
+                                    detail: format!(
+                                        "burst machine {} has no assigned IPv4 overlay address",
+                                        fork.placed.id
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
+                    };
                     let initial_phase = if self.config.auto_promote_on_running {
                         ReplicaPhase::Healthy
                     } else {
@@ -2565,11 +2972,17 @@ impl Orchestrator {
             let rt = services
                 .get(service_name)
                 .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            if rt.golden_point_id.is_none() {
+                return Ok(None);
+            }
             let healthy: Vec<&Arc<ReplicaState>> = rt
                 .replicas
                 .values()
                 .filter(|r| r.phase() == ReplicaPhase::Healthy)
                 .collect();
+            if healthy.is_empty() {
+                return Ok(None);
+            }
             let total_active: usize = healthy.iter().map(|r| r.total_active()).sum();
             let total_live = rt
                 .replicas
@@ -2601,6 +3014,48 @@ impl Orchestrator {
         )
         .await
         .map(Some)
+    }
+
+    /// Evaluates `ServiceSpec.scale.idle_hibernate_after_s` and hibernates idle healthy services.
+    pub async fn evaluate_idle_hibernation(
+        &self,
+        service_name: &str,
+    ) -> Result<Option<HibernateResponse>, CtrlError> {
+        let should_hibernate = {
+            let mut services = self.lock_services();
+            let rt = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let idle_after_s = rt.spec.scale.idle_hibernate_after_s;
+            if idle_after_s == 0 {
+                return Ok(None);
+            }
+            let mut has_healthy = false;
+            let mut total_active = 0usize;
+            let mut total_requests = 0u64;
+            for rep in rt.replicas.values() {
+                if rep.phase() == ReplicaPhase::Healthy {
+                    has_healthy = true;
+                }
+                total_active = total_active.saturating_add(rep.total_active());
+                total_requests = total_requests.saturating_add(rep.total_requests());
+            }
+            if !has_healthy {
+                return Ok(None);
+            }
+            if total_active > 0 || total_requests != rt.last_observed_requests {
+                rt.last_observed_requests = total_requests;
+                rt.last_activity_at = Instant::now();
+                false
+            } else {
+                rt.last_activity_at.elapsed() >= Duration::from_secs(idle_after_s)
+            }
+        };
+
+        if !should_hibernate {
+            return Ok(None);
+        }
+        self.hibernate_service(service_name).await.map(Some)
     }
 
     /// Runs a dry-boot restore drill on an existing Point or captures+drills a new golden candidate.
@@ -2728,10 +3183,14 @@ struct ProvisionRequest<'a> {
     role: &'a str,
     count: u32,
     image: Option<&'a str>,
+    registry_credential: Option<&'a str>,
     disk_id: Option<&'a str>,
     point_id: Option<&'a str>,
     cpus: Option<u32>,
     memory_bytes: Option<u64>,
+    command: &'a [String],
+    args: &'a [String],
+    guest_service: Option<&'a str>,
 }
 
 fn drain_outcome_to_summary(machine_id: &str, outcome: DrainOutcome) -> DrainedReplicaSummary {

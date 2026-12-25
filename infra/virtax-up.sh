@@ -133,7 +133,15 @@ EOF
   if ! sudo iptables -C FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
     sudo iptables -I FORWARD -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
   fi
-  log "Host networking configured: rp_filter=2 + iptables FORWARD ACCEPT for 10.64.0.0/10"
+  if sudo iptables -nL DOCKER-USER >/dev/null 2>&1; then
+    if ! sudo iptables -C DOCKER-USER -s 10.64.0.0/10 -j ACCEPT 2>/dev/null; then
+      sudo iptables -I DOCKER-USER 1 -s 10.64.0.0/10 -j ACCEPT
+    fi
+    if ! sudo iptables -C DOCKER-USER -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+      sudo iptables -I DOCKER-USER 1 -d 10.64.0.0/10 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    fi
+  fi
+  log "Host networking configured: rp_filter=2 + iptables FORWARD/DOCKER-USER ACCEPT for 10.64.0.0/10"
 }
 
 install_pinned_virtax_binaries() {
@@ -197,9 +205,12 @@ ensure_local_registry() {
 
 write_cluster_toml_and_up() {
   mkdir -p "${SLUICE_STATE_DIR}"
+  chmod 700 "${SLUICE_STATE_DIR}"
   CLUSTER_TOML="${SLUICE_STATE_DIR}/cluster.toml"
 
-  cat > "${CLUSTER_TOML}" <<EOF
+  (
+    umask 077
+    cat > "${CLUSTER_TOML}" <<EOF
 [release]
 url = "${VIRTAX_RELEASE_URL}"
 version = "${VIRTAX_VERSION}"
@@ -238,14 +249,16 @@ name = "ingress-0"
 addresses = ["${HOST_ADDR}"]
 EOF
 
-  if [[ -n "${EXTRA_CLUSTER_TOML}" ]]; then
-    [[ -f "${EXTRA_CLUSTER_TOML}" ]] || die "EXTRA_CLUSTER_TOML not found: ${EXTRA_CLUSTER_TOML}"
-    if grep -q 'BEGIN CERTIFICATE' "${EXTRA_CLUSTER_TOML}"; then
-      die "EXTRA_CLUSTER_TOML contains raw PEM headers; base64-encode certs to avoid virtax-install PEM scanner conflict"
+    if [[ -n "${EXTRA_CLUSTER_TOML}" ]]; then
+      [[ -f "${EXTRA_CLUSTER_TOML}" ]] || die "EXTRA_CLUSTER_TOML not found: ${EXTRA_CLUSTER_TOML}"
+      if grep -q 'BEGIN CERTIFICATE' "${EXTRA_CLUSTER_TOML}"; then
+        die "EXTRA_CLUSTER_TOML contains raw PEM headers; base64-encode certs to avoid virtax-install PEM scanner conflict"
+      fi
+      printf '\n' >> "${CLUSTER_TOML}"
+      cat "${EXTRA_CLUSTER_TOML}" >> "${CLUSTER_TOML}"
     fi
-    printf '\n' >> "${CLUSTER_TOML}"
-    cat "${EXTRA_CLUSTER_TOML}" >> "${CLUSTER_TOML}"
-  fi
+  )
+  chmod 600 "${CLUSTER_TOML}"
 
   log "Running virtax-install up ${CLUSTER_TOML} (POOL_SIZE=${POOL_SIZE})"
   (

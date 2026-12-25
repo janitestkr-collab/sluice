@@ -2,18 +2,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http::{Method, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 use sluice_hostd::WorkerHostedClient;
 use sluice_proto::pb::virtax::cluster::{Placed, Protocol, Target};
 use sluice_proto::pb::virtax::control::cluster::{PoolRequest, VersionRequest};
 use sluice_proto::pb::virtax::control::disk::{
-    CopyRequest, FromImageRequest, ReadyRequest as DiskReadyRequest,
+    CopyRequest, FromImageRequest, ListRequest as DiskListRequest, ReadyRequest as DiskReadyRequest,
     RemoveRequest as DiskRemoveRequest, UnpinRequest as DiskUnpinRequest,
+};
+use sluice_proto::pb::virtax::control::inside::{
+    Exec, ExecRequest, ExecStart, Typed, Written, exec_request, exited, typed, written,
 };
 use sluice_proto::pb::virtax::control::machine::{
     CaptureRequest, CreateRequest as MachineCreateRequest, GetRequest as MachineGetRequest,
@@ -24,22 +29,22 @@ use sluice_proto::pb::virtax::control::network::{
     CreateRequest as NetworkCreateRequest, RemoveRequest as NetworkRemoveRequest,
 };
 use sluice_proto::pb::virtax::control::point::{
-    PinRequest as PointPinRequest, ReadyRequest as PointReadyRequest,
-    RemoveRequest as PointRemoveRequest, UnpinRequest as PointUnpinRequest,
+    ListRequest as PointListRequest, PinRequest as PointPinRequest,
+    ReadyRequest as PointReadyRequest, RemoveRequest as PointRemoveRequest,
+    UnpinRequest as PointUnpinRequest,
 };
 use sluice_proto::pb::virtax::control::port::{
     AllocateRequest as PortAllocateRequest, PointRequest as PortPointRequest,
     ReleaseRequest as PortReleaseRequest,
 };
 use sluice_proto::pb::virtax::machine::{
-    Described, Device, Egress, FromOci, FromPoint, Inside, Labels, NetDevice, Phase, Run, Size,
-    Start, UsesService, device, egress, start,
+    Described, Device, Egress, FromOci, FromPoint, Inside, Labels, Matching, NetDevice, Phase, Run,
+    Size, Start, UsesService, device, egress, start,
 };
 use sluice_proto::{
     DrainPolicy, EgressPolicy, MatchRule, PROOF_SCHEMA_VERSION, ProbeKind, ProbeSpec, ProofCheck,
-    ProofEnvironment, ProofReport, ReadyBeaconRequest, ReceiptEvent, ReceiptEventKind,
-    ReplicaPhase, ScalePolicy, ServiceSpec, SloPolicy, TransportMode, UpstreamProtocol,
-    VirtaxClient,
+    ProofEnvironment, ProofReport, ReceiptEvent, ReceiptEventKind, ReplicaPhase, ScalePolicy,
+    ServiceSpec, SloPolicy, TransportMode, UpstreamProtocol, VirtaxClient,
 };
 use sluice_proxy::{
     BackendEndpoint, DirectOverlayConfig, DirectOverlayConnector, DrainOutcome, HoldGate,
@@ -47,15 +52,13 @@ use sluice_proxy::{
     SluiceProxy, serve_tcp,
 };
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::bundle::{BurstStepPoint, ContinuityTick};
 use crate::cli::{BenchConfig, SuiteId};
 use crate::env::{compute_latency_stats, now_rfc3339_utc, now_unix_ms};
 use crate::error::BenchError;
-use crate::local_selftest::{
-    evaluate_pool_budget_guard, run_hostd_whois_spoof_verification,
-    run_real_sigkill_recovery_exercise,
-};
 use crate::traffic::{
     http1_request, run_grpc_bidi_stream, run_websocket_stream, set_demo_fault_rate,
     wait_http_health,
@@ -64,6 +67,7 @@ use crate::traffic::{
 const VM_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 const DEMO_APP_PORT: u16 = 8080;
 const POST_BOOT_SETTLE: Duration = Duration::from_secs(3);
+const WORKER_HOSTED_SOCK: &str = "/var/lib/virtax/services/host/sluice-hostd/worker.sock";
 
 #[derive(Default)]
 struct ResourceTracker {
@@ -72,6 +76,7 @@ struct ResourceTracker {
     points: Vec<String>,
     disks: Vec<String>,
     networks: Vec<String>,
+    services_to_sweep: Vec<String>,
 }
 
 struct KvmHarness {
@@ -87,9 +92,54 @@ struct KvmHarness {
 #[derive(Debug, Clone)]
 struct RunningVm {
     id: String,
+    disk_id: String,
     overlay_ip: Ipv4Addr,
     addr: SocketAddr,
     boot_ms: f64,
+}
+
+struct ChildProcessGuard {
+    child: Option<Child>,
+}
+
+impl ChildProcessGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    fn kill_and_wait(&mut self) -> Result<std::process::ExitStatus, BenchError> {
+        let Some(mut child) = self.child.take() else {
+            return Err(BenchError::CommandFailed {
+                cmd: "sluiced".to_owned(),
+                detail: "child process already terminated".to_owned(),
+            });
+        };
+        child.kill().map_err(|source| BenchError::Io {
+            context: "SIGKILL sluiced".to_owned(),
+            source,
+        })?;
+        child.wait().map_err(|source| BenchError::Io {
+            context: "wait sluiced after SIGKILL".to_owned(),
+            source,
+        })
+    }
+
+    fn stop_quietly(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        self.stop_quietly();
+    }
 }
 
 impl KvmHarness {
@@ -98,10 +148,9 @@ impl KvmHarness {
             .demo_image
             .clone()
             .ok_or_else(|| BenchError::MissingConfig("--demo-image or SLUICE_DEMO_IMAGE".to_owned()))?;
-        let host_addr_raw = config
-            .host_addr
-            .clone()
-            .ok_or_else(|| BenchError::MissingConfig("--host-addr or SLUICE_HOST_ADDR / VIRTAX_API".to_owned()))?;
+        let host_addr_raw = config.host_addr.clone().ok_or_else(|| {
+            BenchError::MissingConfig("--host-addr or SLUICE_HOST_ADDR / VIRTAX_API".to_owned())
+        })?;
         let host_ip: IpAddr = host_addr_raw.parse().map_err(|e| BenchError::InvalidCliArg {
             flag: "--host-addr".to_owned(),
             detail: format!("invalid IP address {host_addr_raw:?}: {e}"),
@@ -232,6 +281,29 @@ impl KvmHarness {
         egress_none: bool,
         attach_guestd: bool,
     ) -> Result<RunningVm, BenchError> {
+        self.spawn_oci_vm_with_labels(
+            name,
+            revision,
+            cow_mib,
+            egress_none,
+            attach_guestd,
+            &self.config.service_name.clone(),
+            "workload",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_oci_vm_with_labels(
+        &mut self,
+        name: &str,
+        revision: &str,
+        cow_mib: usize,
+        egress_none: bool,
+        attach_guestd: bool,
+        service_label: &str,
+        role_label: &str,
+    ) -> Result<RunningVm, BenchError> {
         let t0 = Instant::now();
         let disk_id = self
             .copy_disk(&self.base_disk_id.clone(), &format!("{name}-disk"))
@@ -257,7 +329,7 @@ impl KvmHarness {
             .create(MachineCreateRequest {
                 start: Some(Start {
                     from: Some(start::From::Oci(FromOci {
-                        disk: disk_id,
+                        disk: disk_id.clone(),
                         size: Some(Size {
                             cpus: 1,
                             memory: VM_MEMORY_BYTES,
@@ -287,8 +359,9 @@ impl KvmHarness {
                     name,
                     [
                         ("sluice.managed", "true"),
-                        ("sluice.service", &self.config.service_name),
+                        ("sluice.service", service_label),
                         ("sluice.revision", revision),
+                        ("sluice.role", role_label),
                         ("sluice.bench", &self.run_tag),
                     ],
                 )),
@@ -313,6 +386,7 @@ impl KvmHarness {
 
         Ok(RunningVm {
             id: running.id,
+            disk_id,
             overlay_ip,
             addr,
             boot_ms,
@@ -370,6 +444,7 @@ impl KvmHarness {
 
         Ok(RunningVm {
             id: running.id,
+            disk_id: disk_id.to_owned(),
             overlay_ip,
             addr,
             boot_ms,
@@ -441,6 +516,7 @@ impl KvmHarness {
         Ok((ready.id, frozen_disk))
     }
 
+    /// Polls `Machine.Get` until the machine reaches settled `target` (`phase == wanted == target`).
     async fn wait_machine_phase(
         &self,
         machine_id: &str,
@@ -461,20 +537,38 @@ impl KvmHarness {
                     detail: s.to_string(),
                 })?
                 .into_inner();
-            if placed.phase() == target {
+            if placed.phase() == target && placed.wanted() == target {
                 return Ok(placed);
+            }
+            if target == Phase::Running {
+                if let Some(called_off) = placed.called_off {
+                    return Err(BenchError::VirtaxRpc {
+                        op: "Machine.WaitRunning".to_owned(),
+                        detail: format!(
+                            "machine {machine_id} start was called off: {}",
+                            called_off.why
+                        ),
+                    });
+                }
+                if let Some(ended) = placed.ended {
+                    return Err(BenchError::VirtaxRpc {
+                        op: "Machine.WaitRunning".to_owned(),
+                        detail: format!("machine {machine_id} exited prematurely: {ended:?}"),
+                    });
+                }
             }
             if Instant::now() >= deadline {
                 return Err(BenchError::Timeout(format!(
-                    "machine {machine_id} reaching phase {target:?} (stuck in {:?})",
-                    placed.phase()
+                    "machine {machine_id} reaching settled phase {target:?} (phase={:?}, wanted={:?})",
+                    placed.phase(),
+                    placed.wanted()
                 )));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    async fn stop_and_remove_machine(&self, machine_id: &str) {
+    async fn stop_and_remove_machine(&self, machine_id: &str, disk_id: Option<&str>) {
         let _ = self
             .client
             .machine()
@@ -487,18 +581,204 @@ impl KvmHarness {
         let _ = self
             .wait_machine_phase(machine_id, Phase::Stopped, Duration::from_secs(20))
             .await;
-        let _ = self
+        if let Ok(resp) = self
             .client
             .machine()
             .remove(MachineRemoveRequest {
                 machine: machine_id.to_owned(),
             })
+            .await
+        {
+            for left_disk in resp.into_inner().left {
+                let _ = self
+                    .client
+                    .disk()
+                    .remove(DiskRemoveRequest { disk: left_disk })
+                    .await;
+            }
+        }
+        if let Some(d) = disk_id {
+            let _ = self
+                .client
+                .disk()
+                .remove(DiskRemoveRequest { disk: d.to_owned() })
+                .await;
+        }
+    }
+
+    /// Executes a command inside a running Virtax guest VM over `Inside.Exec` and returns `(exit_code, stdout, stderr)`.
+    async fn exec_oneshot(
+        &self,
+        machine_id: &str,
+        command: Vec<String>,
+        timeout_s: u64,
+    ) -> Result<(i32, String, String), BenchError> {
+        let (tx, mut rx) = self
+            .start_interactive_exec(machine_id, command, timeout_s)
+            .await?;
+        let _ = tx
+            .send(ExecRequest {
+                request: Some(exec_request::Request::Typed(Typed {
+                    typed: Some(typed::Typed::End(true)),
+                })),
+            })
             .await;
+        drop(tx);
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut exit_code: Option<i32> = None;
+
+        let collect = async {
+            while let Some(msg) = rx.message().await.map_err(|s| BenchError::VirtaxRpc {
+                op: "Inside.Exec(recv)".to_owned(),
+                detail: s.to_string(),
+            })? {
+                match msg.written {
+                    Some(written::Written::Output(b)) => stdout_buf.extend_from_slice(&b),
+                    Some(written::Written::Errors(b)) => stderr_buf.extend_from_slice(&b),
+                    Some(written::Written::Exited(ex)) => {
+                        exit_code = match ex.exited {
+                            Some(exited::Exited::Code(c)) => Some(c),
+                            Some(exited::Exited::Signal(_)) | None => Some(-1),
+                        };
+                    }
+                    Some(written::Written::Taken(_)) | None => {}
+                }
+            }
+            Ok::<_, BenchError>(())
+        };
+
+        tokio::time::timeout(Duration::from_secs(timeout_s + 5), collect)
+            .await
+            .map_err(|_| BenchError::Timeout(format!("Inside.Exec on {machine_id}")))??;
+
+        Ok((
+            exit_code.unwrap_or(-1),
+            String::from_utf8_lossy(&stdout_buf).into_owned(),
+            String::from_utf8_lossy(&stderr_buf).into_owned(),
+        ))
+    }
+
+    async fn start_interactive_exec(
+        &self,
+        machine_id: &str,
+        command: Vec<String>,
+        timeout_s: u64,
+    ) -> Result<(mpsc::Sender<ExecRequest>, tonic::Streaming<Written>), BenchError> {
+        let (tx, rx) = mpsc::channel::<ExecRequest>(32);
+        tx.send(ExecRequest {
+            request: Some(exec_request::Request::Start(ExecStart {
+                machine: machine_id.to_owned(),
+                exec: Some(Exec {
+                    command,
+                    cwd: None,
+                    env: HashMap::new(),
+                    user: None,
+                    terminal: None,
+                    timeout: Some(timeout_s),
+                    r#as: None,
+                    keep: None,
+                }),
+            })),
+        })
+        .await
+        .map_err(|e| BenchError::VirtaxRpc {
+            op: "Inside.Exec(start)".to_owned(),
+            detail: e.to_string(),
+        })?;
+
+        let stream = self
+            .client
+            .inside()
+            .exec(ReceiverStream::new(rx))
+            .await
+            .map_err(|s| BenchError::VirtaxRpc {
+                op: "Inside.Exec".to_owned(),
+                detail: s.to_string(),
+            })?
+            .into_inner();
+        Ok((tx, stream))
+    }
+
+    async fn cleanup_service_resources(&self, service_name: &str) {
+        let match_svc = Some(Matching {
+            name: None,
+            labels: HashMap::from([("sluice.service".to_owned(), service_name.to_owned())]),
+            tags: Vec::new(),
+        });
+        if let Ok(resp) = self
+            .client
+            .machine()
+            .list(MachineListRequest {
+                on: None,
+                phase: None,
+                kind: None,
+                network: None,
+                disk: None,
+                matching: match_svc.clone(),
+            })
+            .await
+        {
+            for m in resp.into_inner().machines {
+                self.stop_and_remove_machine(&m.id, None).await;
+            }
+        }
+        if let Ok(resp) = self
+            .client
+            .point()
+            .list(PointListRequest {
+                of: None,
+                matching: match_svc.clone(),
+            })
+            .await
+        {
+            for pt in resp.into_inner().points {
+                let _ = self
+                    .client
+                    .point()
+                    .unpin(PointUnpinRequest {
+                        point: pt.id.clone(),
+                    })
+                    .await;
+                let _ = self
+                    .client
+                    .point()
+                    .remove(PointRemoveRequest { point: pt.id })
+                    .await;
+            }
+        }
+        if let Ok(resp) = self
+            .client
+            .disk()
+            .list(DiskListRequest {
+                frozen: None,
+                unused: None,
+                matching: match_svc,
+            })
+            .await
+        {
+            for d in resp.into_inner().disks {
+                let _ = self
+                    .client
+                    .disk()
+                    .unpin(DiskUnpinRequest { disk: d.id.clone() })
+                    .await;
+                let _ = self
+                    .client
+                    .disk()
+                    .remove(DiskRemoveRequest { disk: d.id })
+                    .await;
+            }
+        }
     }
 
     async fn cleanup(&self) {
         if self.config.keep_resources {
             return;
+        }
+        for svc in &self.tracked.services_to_sweep {
+            self.cleanup_service_resources(svc).await;
         }
         for port in &self.tracked.ports {
             let _ = self
@@ -508,7 +788,7 @@ impl KvmHarness {
                 .await;
         }
         for machine in &self.tracked.machines {
-            self.stop_and_remove_machine(machine).await;
+            self.stop_and_remove_machine(machine, None).await;
         }
         for point in &self.tracked.points {
             let _ = self
@@ -582,7 +862,7 @@ fn extract_placed_ipv4(placed: &Placed) -> Result<Ipv4Addr, BenchError> {
         for dev in &shape.devices {
             if let Some(device::Kind::Net(net)) = &dev.kind
                 && let Some(addr) = &net.address
-                && let Ok(ip) = addr.parse::<Ipv4Addr>()
+                && let Ok(ip) = addr.split('/').next().unwrap_or(addr).parse::<Ipv4Addr>()
             {
                 return Ok(ip);
             }
@@ -592,6 +872,219 @@ fn extract_placed_ipv4(placed: &Placed) -> Result<Ipv4Addr, BenchError> {
         op: "extract_placed_ipv4".to_owned(),
         detail: format!("machine {} has no assigned IPv4 overlay address", placed.id),
     })
+}
+
+fn resolve_companion_binary(
+    override_path: Option<&Path>,
+    bin_name: &str,
+) -> Result<PathBuf, BenchError> {
+    if let Some(p) = override_path
+        && p.is_file()
+    {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let ext = exe
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let candidate = parent.join(format!("{bin_name}{ext}"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if let Some(grandparent) = parent.parent() {
+            let sibling = grandparent.join(format!("{bin_name}{ext}"));
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    Err(BenchError::MissingConfig(format!(
+        "companion binary {bin_name:?} not found (build release binaries or pass --{bin_name}-bin)"
+    )))
+}
+
+async fn alloc_ephemeral_loopback_port() -> Result<u16, BenchError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|source| BenchError::Io {
+            context: "allocate ephemeral loopback port".to_owned(),
+            source,
+        })?;
+    let port = listener
+        .local_addr()
+        .map_err(|source| BenchError::Io {
+            context: "ephemeral loopback local_addr".to_owned(),
+            source,
+        })?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+async fn run_sluice_cli(
+    cli_bin: &Path,
+    api_url: &str,
+    token: &str,
+    args: &[&str],
+) -> Result<(i32, Value, String), BenchError> {
+    let cli_bin = cli_bin.to_path_buf();
+    let api = api_url.to_owned();
+    let tok = token.to_owned();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(&cli_bin)
+            .arg("--api")
+            .arg(&api)
+            .arg("--token")
+            .arg(&tok)
+            .arg("--json")
+            .args(&owned_args)
+            .output()
+    })
+    .await
+    .map_err(|e| BenchError::CommandFailed {
+        cmd: "sluice".to_owned(),
+        detail: format!("join error: {e}"),
+    })?
+    .map_err(|source| BenchError::Io {
+        context: "spawn sluice CLI".to_owned(),
+        source,
+    })?;
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+    Ok((code, parsed, stderr))
+}
+
+async fn wait_sluiced_healthy(
+    api_addr: SocketAddr,
+    token: &str,
+    timeout: Duration,
+) -> Result<bool, BenchError> {
+    let deadline = Instant::now() + timeout;
+    let mut saw_unauth_401 = false;
+    loop {
+        if !saw_unauth_401
+            && let Ok(resp) = http1_request(
+                api_addr,
+                Method::GET,
+                "/v1/health",
+                None,
+                Duration::from_millis(500),
+            )
+            .await
+            && resp.status == StatusCode::UNAUTHORIZED
+        {
+            saw_unauth_401 = true;
+        }
+
+        let auth_check = async {
+            let stream = tokio::net::TcpStream::connect(api_addr).await.ok()?;
+            let _ = stream.set_nodelay(true);
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await
+                    .ok()?;
+            let task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/health")
+                .header(http::header::HOST, api_addr.to_string())
+                .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(http::header::CONNECTION, "close")
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .ok()?;
+            let resp = sender.send_request(req).await.ok()?;
+            let status = resp.status();
+            task.abort();
+            Some(status)
+        }
+        .await;
+
+        if auth_check == Some(StatusCode::OK) {
+            return Ok(saw_unauth_401);
+        }
+        if Instant::now() >= deadline {
+            return Err(BenchError::Timeout(format!(
+                "sluiced /v1/health on {api_addr}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn read_exec_prefixed_json_line(
+    rx: &mut tonic::Streaming<Written>,
+    buf: &mut String,
+    stderr_acc: &mut String,
+    prefix: &str,
+    timeout: Duration,
+) -> Result<Value, BenchError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_owned();
+            buf.drain(..=nl);
+            if let Some(rest) = line.strip_prefix(prefix) {
+                return serde_json::from_str(rest.trim()).map_err(|source| BenchError::Json {
+                    context: format!("parse {prefix} JSON line from helper VM"),
+                    source,
+                });
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(BenchError::Timeout(format!(
+                "helper VM {prefix} line (stderr={stderr_acc:?})"
+            )));
+        }
+        match tokio::time::timeout(rem, rx.message()).await {
+            Ok(Ok(Some(msg))) => match msg.written {
+                Some(written::Written::Output(b)) => {
+                    buf.push_str(&String::from_utf8_lossy(&b));
+                }
+                Some(written::Written::Errors(b)) => {
+                    stderr_acc.push_str(&String::from_utf8_lossy(&b));
+                }
+                Some(written::Written::Exited(ex)) => {
+                    return Err(BenchError::CommandFailed {
+                        cmd: "sluice-guest-probe".to_owned(),
+                        detail: format!(
+                            "exited before emitting {prefix} (exited={ex:?}, stderr={stderr_acc:?})"
+                        ),
+                    });
+                }
+                Some(written::Written::Taken(_)) | None => {}
+            },
+            Ok(Ok(None)) => {
+                return Err(BenchError::CommandFailed {
+                    cmd: "sluice-guest-probe".to_owned(),
+                    detail: format!(
+                        "stream closed before emitting {prefix} (stderr={stderr_acc:?})"
+                    ),
+                });
+            }
+            Ok(Err(status)) => {
+                return Err(BenchError::VirtaxRpc {
+                    op: "Inside.Exec(read)".to_owned(),
+                    detail: status.to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(BenchError::Timeout(format!(
+                    "helper VM {prefix} line (stderr={stderr_acc:?})"
+                )));
+            }
+        }
+    }
 }
 
 fn kvm_service_spec(name: &str, port: u16, net_id: &str, protocol: UpstreamProtocol) -> ServiceSpec {
@@ -658,14 +1151,19 @@ async fn run_kvm_p1_cutover(
     harness: &mut KvmHarness,
     environment: &ProofEnvironment,
 ) -> Result<ProofReport, BenchError> {
-    let vm_v1 = harness
-        .spawn_oci_vm(&format!("p1-v1-{}", harness.run_tag), "v1", 64, true, false)
+    let vm_v1_tpl = harness
+        .spawn_oci_vm(&format!("p1-v1-tpl-{}", harness.run_tag), "v1", 32, true, false)
         .await?;
-    let vm_v2 = harness
-        .spawn_oci_vm(&format!("p1-v2-{}", harness.run_tag), "v2", 64, true, false)
+    let vm_v2_tpl = harness
+        .spawn_oci_vm(&format!("p1-v2-tpl-{}", harness.run_tag), "v2", 32, true, false)
+        .await?;
+    // Helper client VM with egress=all so traffic to $HOST_ADDR:$public_port enters
+    // Virtax single-node `handed_across -> vx-ingress` identically to external callers.
+    let helper_vm = harness
+        .spawn_oci_vm(&format!("p1-helper-{}", harness.run_tag), "helper", 8, false, false)
         .await?;
 
-    // 1. Stock Virtax baseline: allocate a real PublicPort and flip Port.Point under live traffic.
+    // 1. Stock Virtax baseline driven from INSIDE helper_vm across `handed_across -> vx-ingress`.
     let public_port = harness
         .client
         .port()
@@ -675,7 +1173,7 @@ async fn run_kvm_p1_cutover(
             address: Some(harness.host_ip.to_string()),
             port: None,
             to: Some(Target {
-                machine: vm_v1.id.clone(),
+                machine: vm_v1_tpl.id.clone(),
                 net: "eth0".to_owned(),
                 port: u32::from(DEMO_APP_PORT),
             }),
@@ -694,54 +1192,44 @@ async fn run_kvm_p1_cutover(
     harness.tracked.ports.push(public_port.id.clone());
 
     let stock_ip: IpAddr = public_port.address.parse().unwrap_or(harness.host_ip);
-    let stock_addr = SocketAddr::new(stock_ip, public_port.port as u16);
+    let stock_target = format!("{stock_ip}:{}", public_port.port);
 
-    let stock_stop = Arc::new(AtomicBool::new(false));
-    let stock_http_errors = Arc::new(AtomicU64::new(0));
-    let stock_grpc = tokio::spawn(run_grpc_bidi_stream(
-        stock_addr,
-        Arc::clone(&stock_stop),
-        Duration::from_millis(40),
-        80,
-    ));
-    let stock_ws = tokio::spawn(run_websocket_stream(
-        stock_addr,
-        Arc::clone(&stock_stop),
-        Duration::from_millis(40),
-        80,
-    ));
-    let stock_http = tokio::spawn({
-        let stop = Arc::clone(&stock_stop);
-        let errs = Arc::clone(&stock_http_errors);
-        async move {
-            while !stop.load(Ordering::Acquire) {
-                match http1_request(
-                    stock_addr,
-                    Method::GET,
-                    "/slow?delay_ms=120",
-                    None,
-                    Duration::from_secs(2),
-                )
-                .await
-                {
-                    Ok(resp) if resp.status == StatusCode::OK => {}
-                    _ => {
-                        errs.fetch_add(1, Ordering::AcqRel);
-                    }
-                }
-            }
-        }
-    });
+    let (exec_tx, mut exec_rx) = harness
+        .start_interactive_exec(
+            &helper_vm.id,
+            vec![
+                "/sluice-guest-probe".to_owned(),
+                "stock-p1".to_owned(),
+                "--target".to_owned(),
+                stock_target.clone(),
+            ],
+            90,
+        )
+        .await?;
 
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let mut exec_stdout = String::new();
+    let mut exec_stderr = String::new();
+    // Assert HTTP 200 + gRPC bidi + WebSocket baseline succeeded BEFORE flip #1.
+    let ready_json = read_exec_prefixed_json_line(
+        &mut exec_rx,
+        &mut exec_stdout,
+        &mut exec_stderr,
+        "READY ",
+        Duration::from_secs(20),
+    )
+    .await?;
+    let pre_flip_http_200 = ready_json["pre_flip_http_200"].as_u64().unwrap_or(0);
+    let pre_flip_grpc_frames = ready_json["pre_flip_grpc_frames"].as_u64().unwrap_or(0);
+    let pre_flip_ws_frames = ready_json["pre_flip_ws_frames"].as_u64().unwrap_or(0);
+
     let stock_flips = 10usize;
     let mut stock_tick_dropped = Vec::with_capacity(stock_flips);
+    let mut prev_http_errs = 0u64;
     for flip in 0..stock_flips {
-        let before_errs = stock_http_errors.load(Ordering::Acquire);
         let target_mch = if flip % 2 == 0 {
-            vm_v2.id.clone()
+            vm_v2_tpl.id.clone()
         } else {
-            vm_v1.id.clone()
+            vm_v1_tpl.id.clone()
         };
         harness
             .client
@@ -760,18 +1248,99 @@ async fn run_kvm_p1_cutover(
                 detail: s.to_string(),
             })?;
         tokio::time::sleep(Duration::from_millis(180)).await;
-        let after_errs = stock_http_errors.load(Ordering::Acquire);
-        stock_tick_dropped.push(after_errs > before_errs);
+        let _ = exec_tx
+            .send(ExecRequest {
+                request: Some(exec_request::Request::Typed(Typed {
+                    typed: Some(typed::Typed::Bytes(b"mark\n".to_vec())),
+                })),
+            })
+            .await;
+        let mark_json = read_exec_prefixed_json_line(
+            &mut exec_rx,
+            &mut exec_stdout,
+            &mut exec_stderr,
+            "MARK ",
+            Duration::from_secs(5),
+        )
+        .await?;
+        let now_errs = mark_json["http_errors"].as_u64().unwrap_or(prev_http_errs);
+        stock_tick_dropped.push(now_errs > prev_http_errs);
+        prev_http_errs = now_errs;
     }
 
-    stock_stop.store(true, Ordering::Release);
-    let stock_grpc_res = stock_grpc.await.unwrap_or_default();
-    let stock_ws_res = stock_ws.await.unwrap_or_default();
-    let _ = stock_http.await;
-    let stock_tcp_resets =
-        stock_http_errors.load(Ordering::Acquire) + stock_grpc_res.resets + stock_ws_res.drops;
+    let _ = exec_tx
+        .send(ExecRequest {
+            request: Some(exec_request::Request::Typed(Typed {
+                typed: Some(typed::Typed::Bytes(b"stop\n".to_vec())),
+            })),
+        })
+        .await;
+    let _ = exec_tx
+        .send(ExecRequest {
+            request: Some(exec_request::Request::Typed(Typed {
+                typed: Some(typed::Typed::End(true)),
+            })),
+        })
+        .await;
+    drop(exec_tx);
 
-    // 2. Sluice hitless 50 rolling cutovers over DirectOverlay to real KVM VMs.
+    let result_json = read_exec_prefixed_json_line(
+        &mut exec_rx,
+        &mut exec_stdout,
+        &mut exec_stderr,
+        "RESULT ",
+        Duration::from_secs(15),
+    )
+    .await?;
+    let stock_http_ok = result_json["http_ok"].as_u64().unwrap_or(0);
+    let stock_http_errors = result_json["http_errors"].as_u64().unwrap_or(0);
+    let stock_grpc_resets = result_json["grpc_resets"].as_u64().unwrap_or(0);
+    let stock_ws_drops = result_json["ws_drops"].as_u64().unwrap_or(0);
+    let stock_tcp_resets = stock_http_errors + stock_grpc_resets + stock_ws_drops;
+
+    // Tear down helper VM & PublicPort before running Sluice cutovers.
+    harness
+        .stop_and_remove_machine(&helper_vm.id, Some(&helper_vm.disk_id))
+        .await;
+    let _ = harness
+        .client
+        .port()
+        .release(PortReleaseRequest {
+            port: public_port.id.clone(),
+        })
+        .await;
+
+    // 2. Capture & pin v1/v2 warm Points so every rolling cutover spawns a real fresh VM,
+    // drains active streams to zero, and stops+removes the replaced VM and its disk.
+    tokio::time::sleep(POST_BOOT_SETTLE).await;
+    let (pt_v1, frozen_v1) = harness
+        .capture_and_pin_point(&vm_v1_tpl.id, &format!("p1-pt-v1-{}", harness.run_tag))
+        .await?;
+    let (pt_v2, frozen_v2) = harness
+        .capture_and_pin_point(&vm_v2_tpl.id, &format!("p1-pt-v2-{}", harness.run_tag))
+        .await?;
+    harness
+        .stop_and_remove_machine(&vm_v1_tpl.id, Some(&vm_v1_tpl.disk_id))
+        .await;
+    harness
+        .stop_and_remove_machine(&vm_v2_tpl.id, Some(&vm_v2_tpl.disk_id))
+        .await;
+
+    let init_disk = harness
+        .copy_disk(&frozen_v1, &format!("p1-run-0-{}", harness.run_tag))
+        .await?;
+    let mut current_vm = harness
+        .spawn_from_point(
+            &pt_v1,
+            &init_disk,
+            &format!("p1-run-0-{}", harness.run_tag),
+            "v1",
+            true,
+        )
+        .await?;
+    let first_v1_id = current_vm.id.clone();
+    let mut last_v2_id = current_vm.id.clone();
+
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|source| BenchError::Io {
@@ -787,17 +1356,16 @@ async fn run_kvm_p1_cutover(
     );
 
     let initial_replica = ReplicaState::new(
-        format!("{}_0", vm_v1.id),
+        current_vm.id.clone(),
         "v1",
         BackendEndpoint {
-            addr: vm_v1.addr,
-            machine_id: vm_v1.id.clone(),
+            addr: current_vm.addr,
+            machine_id: current_vm.id.clone(),
             transport: TransportMode::DirectOverlay,
             protocol: UpstreamProtocol::AutoHttp,
         },
         ReplicaPhase::Healthy,
     );
-
     let routing = RoutingTable::new(RoutingSnapshot {
         generation: 1,
         services: vec![ServiceRoute {
@@ -925,6 +1493,7 @@ async fn run_kvm_p1_cutover(
     let mut swap_latencies_ms = Vec::with_capacity(harness.config.cutovers);
     let mut drain_latencies_ms = Vec::with_capacity(harness.config.cutovers);
     let mut drain_timeouts = 0u64;
+    let mut vms_stopped_and_removed = 0usize;
     let mut events = Vec::new();
     let mut seq = 0u64;
     let mut continuity_ticks = Vec::with_capacity(harness.config.cutovers);
@@ -932,13 +1501,34 @@ async fn run_kvm_p1_cutover(
     for step in 1..=harness.config.cutovers {
         let to_v2 = step % 2 == 1;
         let rev = if to_v2 { "v2" } else { "v1" };
-        let vm = if to_v2 { &vm_v2 } else { &vm_v1 };
+        let (pt, frozen) = if to_v2 {
+            (&pt_v2, &frozen_v2)
+        } else {
+            (&pt_v1, &frozen_v1)
+        };
+
+        let next_disk = harness
+            .copy_disk(frozen, &format!("p1-run-{step}-disk-{}", harness.run_tag))
+            .await?;
+        let next_vm = harness
+            .spawn_from_point(
+                pt,
+                &next_disk,
+                &format!("p1-run-{step}-{}", harness.run_tag),
+                rev,
+                true,
+            )
+            .await?;
+        if to_v2 {
+            last_v2_id = next_vm.id.clone();
+        }
+
         let next_replica = ReplicaState::new(
-            format!("{}_{step}", vm.id),
+            next_vm.id.clone(),
             rev,
             BackendEndpoint {
-                addr: vm.addr,
-                machine_id: vm.id.clone(),
+                addr: next_vm.addr,
+                machine_id: next_vm.id.clone(),
                 transport: TransportMode::DirectOverlay,
                 protocol: UpstreamProtocol::AutoHttp,
             },
@@ -992,6 +1582,13 @@ async fn run_kvm_p1_cutover(
             }
         }
 
+        // Stop and remove the replaced VM + its scratch disk AFTER Sluice drain completes.
+        harness
+            .stop_and_remove_machine(&current_vm.id, Some(&current_vm.disk_id))
+            .await;
+        vms_stopped_and_removed += 1;
+        current_vm = next_vm;
+
         let stock_dropped = stock_tick_dropped
             .get((step - 1) % stock_tick_dropped.len().max(1))
             .copied()
@@ -1009,6 +1606,9 @@ async fn run_kvm_p1_cutover(
         let _ = task.await;
     }
     server.shutdown(spec.drain).await?;
+    harness
+        .stop_and_remove_machine(&current_vm.id, Some(&current_vm.disk_id))
+        .await;
 
     let total_http_ok = http_ok.load(Ordering::Acquire);
     let total_http_err = http_err.load(Ordering::Acquire);
@@ -1026,28 +1626,44 @@ async fn run_kvm_p1_cutover(
     let checks = vec![
         ProofCheck {
             name: "stock_vx_port_route_causes_resets".to_owned(),
-            passed: stock_tcp_resets > 0,
+            passed: pre_flip_http_200 >= 1
+                && pre_flip_grpc_frames >= 1
+                && pre_flip_ws_frames >= 1
+                && stock_tcp_resets > 0,
             observed: json!({
+                "driver": "helper_vm_handed_across_vx_ingress",
                 "public_port": public_port.port,
+                "pre_flip_http_200": pre_flip_http_200,
+                "pre_flip_grpc_frames": pre_flip_grpc_frames,
+                "pre_flip_ws_frames": pre_flip_ws_frames,
                 "port_point_flips": stock_flips,
+                "stock_http_ok": stock_http_ok,
+                "stock_http_errors": stock_http_errors,
+                "stock_grpc_resets": stock_grpc_resets,
+                "stock_ws_drops": stock_ws_drops,
                 "stock_tcp_resets": stock_tcp_resets,
-                "stock_grpc_resets": stock_grpc_res.resets,
-                "stock_ws_drops": stock_ws_res.drops,
             }),
-            expected: json!({ "stock_tcp_resets": ">= 1" }),
+            expected: json!({
+                "pre_flip_http_200": ">= 1",
+                "pre_flip_grpc_frames": ">= 1",
+                "pre_flip_ws_frames": ">= 1",
+                "stock_tcp_resets": ">= 1",
+            }),
             notes: Some(
-                "Stock Virtax Port.Point flips stateless eBPF DNAT and disrupts active TCP/gRPC/WS connections."
+                "Driven from helper VM through Virtax single-node handed_across -> vx-ingress; confirmed HTTP 200 + gRPC + WS before first Port.Point flip."
                     .to_owned(),
             ),
         },
         ProofCheck {
             name: "sluice_50_cutovers_zero_dropped_streams".to_owned(),
             passed: sluice_dropped_streams == 0
+                && vms_stopped_and_removed == harness.config.cutovers
                 && total_http_ok > 0
                 && total_grpc_ok > 0
                 && total_ws_ok > 0,
             observed: json!({
                 "rolling_cutovers": harness.config.cutovers,
+                "vms_stopped_and_removed": vms_stopped_and_removed,
                 "dropped_streams": sluice_dropped_streams,
                 "http_ok": total_http_ok,
                 "grpc_streams_ok": total_grpc_ok,
@@ -1057,9 +1673,13 @@ async fn run_kvm_p1_cutover(
                 "arc_swap_ms": swap_stats,
                 "drain_ms": drain_stats,
             }),
-            expected: json!({ "dropped_streams": 0, "rolling_cutovers": harness.config.cutovers }),
+            expected: json!({
+                "dropped_streams": 0,
+                "rolling_cutovers": harness.config.cutovers,
+                "vms_stopped_and_removed": harness.config.cutovers,
+            }),
             notes: Some(
-                "Zero dropped HTTP/1.1, h2c gRPC bidi stream, or WebSocket clients across real KVM DirectOverlay cutovers."
+                "Zero dropped HTTP/1.1, h2c gRPC bidi stream, or WebSocket clients across rolling KVM cutovers with real post-drain Machine.Stop + Machine.Remove."
                     .to_owned(),
             ),
         },
@@ -1069,13 +1689,14 @@ async fn run_kvm_p1_cutover(
     summary.insert("service".to_owned(), json!(harness.config.service_name));
     summary.insert("provenance".to_owned(), json!("kvm_receipt"));
     summary.insert("rolling_cutovers".to_owned(), json!(harness.config.cutovers));
+    summary.insert("vms_stopped_and_removed".to_owned(), json!(vms_stopped_and_removed));
     summary.insert("stock_tcp_resets".to_owned(), json!(stock_tcp_resets));
     summary.insert("sluice_dropped_streams".to_owned(), json!(sluice_dropped_streams));
     summary.insert("arc_swap_p50_ms".to_owned(), json!(swap_stats.p50_ms));
     summary.insert("arc_swap_p99_ms".to_owned(), json!(swap_stats.p99_ms));
     summary.insert("drain_p50_ms".to_owned(), json!(drain_stats.p50_ms));
-    summary.insert("v1_machine_id".to_owned(), json!(vm_v1.id));
-    summary.insert("v2_machine_id".to_owned(), json!(vm_v2.id));
+    summary.insert("v1_machine_id".to_owned(), json!(first_v1_id));
+    summary.insert("v2_machine_id".to_owned(), json!(last_v2_id));
     summary.insert("continuity_ticks".to_owned(), json!(continuity_ticks));
 
     Ok(ProofReport {
@@ -1096,9 +1717,12 @@ async fn run_kvm_p2_burst_cow(
     harness: &mut KvmHarness,
     environment: &ProofEnvironment,
 ) -> Result<ProofReport, BenchError> {
-    // 1. Cold-OCI baseline (3 fresh FromOci spawns)
+    let cow_baseline = sluice_sys::abi::read_cow_snapshot()?;
+
+    // 1. Cold-OCI baseline (3 fresh FromOci spawns with sluice-guestd attached).
     let mut cold_latencies_ms = Vec::new();
     let mut cold_ready_secs = Vec::new();
+    let mut single_vm_in_memory_delta = 0u64;
     let cold_t0 = Instant::now();
     for i in 1..=3usize {
         let vm = harness
@@ -1107,25 +1731,33 @@ async fn run_kvm_p2_burst_cow(
                 "v1",
                 64,
                 true,
-                false,
+                true,
             )
             .await?;
         cold_latencies_ms.push(vm.boot_ms);
         cold_ready_secs.push(cold_t0.elapsed().as_secs_f64());
-        harness.stop_and_remove_machine(&vm.id).await;
+        if i == 1 {
+            let single_snap = sluice_sys::abi::read_cow_snapshot()?;
+            single_vm_in_memory_delta = single_snap.physical_in_memory_delta_since(&cow_baseline);
+        }
+        harness
+            .stop_and_remove_machine(&vm.id, Some(&vm.disk_id))
+            .await;
     }
 
-    // 2. Golden template VM with 64 MiB deterministic read-only CoW fixture -> Capture + Pin Point.
+    // Capture physical RAM baseline right before spawning the golden VM + 4 CoW forks.
+    let cow_pre_golden = sluice_sys::abi::read_cow_snapshot()?;
+
+    // 2. Golden template VM with 64 MiB deterministic read-only CoW fixture + sluice-guestd.
     let template = harness
         .spawn_oci_vm(
             &format!("p2-golden-{}", harness.run_tag),
             "v2",
             64,
             true,
-            false,
+            true,
         )
         .await?;
-    // #2008 post-boot settle window before capture
     tokio::time::sleep(POST_BOOT_SETTLE).await;
 
     let (point_id, frozen_disk) = harness
@@ -1141,10 +1773,10 @@ async fn run_kvm_p2_burst_cow(
         bank_disks.push(bank_disk);
     }
 
-    // 4. Warm-Point DiskBank horizontal burst forks (4 replicas, measured trigger -> HTTP 200).
+    // 4. Warm-Point DiskBank horizontal burst forks (4 replicas, inheriting sluice-guestd).
     let mut warm_latencies_ms = Vec::with_capacity(4);
     let mut warm_ready_secs = Vec::with_capacity(4);
-    let mut active_machine_ids = vec![template.id.clone()];
+    let mut active_vms = vec![template.clone()];
     let mut events = Vec::new();
     let mut seq = 0u64;
     let warm_t0 = Instant::now();
@@ -1172,7 +1804,7 @@ async fn run_kvm_p2_burst_cow(
             .await?;
         warm_latencies_ms.push(fork.boot_ms);
         warm_ready_secs.push(warm_t0.elapsed().as_secs_f64());
-        active_machine_ids.push(fork.id.clone());
+        active_vms.push(fork.clone());
 
         seq += 1;
         events.push(ReceiptEvent {
@@ -1186,14 +1818,44 @@ async fn run_kvm_p2_burst_cow(
         });
     }
 
+    // Verify sluice-guestd is running and received hooks inside the forked VMs via Hosted/Call.
+    let mut guestd_hooks_verified = 0usize;
+    if Path::new(WORKER_HOSTED_SOCK).exists()
+        && let Ok(worker_client) =
+            WorkerHostedClient::connect_endpoint(WORKER_HOSTED_SOCK, Duration::from_secs(3))
+    {
+        for fork in active_vms.iter().skip(1) {
+            if let Ok(reply) = worker_client
+                .probe_guest_status(&fork.id, "sluice-guestd")
+                .await
+                && reply.hook_count >= 1
+            {
+                guestd_hooks_verified += 1;
+            }
+        }
+    }
+
     // 5. Real /dev/virtax-control ABI v2 CowSnapshot via sluice-sys while all 5 VMs are running.
     let cow_snapshot = sluice_sys::abi::read_cow_snapshot()?;
+    let active_machine_ids: Vec<String> = active_vms.iter().map(|v| v.id.clone()).collect();
     let id_refs: Vec<&str> = active_machine_ids.iter().map(String::as_str).collect();
-    let logical_bytes = cow_snapshot.logical_bytes_for_machines(&id_refs);
-    let held_bytes = cow_snapshot.private_held_bytes_for_machines(&id_refs);
+    let physical_delta = cow_snapshot.physical_delta_since(
+        &cow_pre_golden,
+        &id_refs,
+        (single_vm_in_memory_delta > 0).then_some(single_vm_in_memory_delta),
+    );
+    let logical_bytes = physical_delta.logical_bytes;
+    let held_bytes = physical_delta.private_held_bytes;
     let shared_pct = (cow_snapshot.shared_ratio_for_machines(&id_refs) * 1000.0).round() / 10.0;
+    let physical_savings_pct = physical_delta
+        .physical_savings_ratio
+        .map(|r| (r * 1000.0).round() / 10.0);
     let logical_mib = logical_bytes / (1024 * 1024);
     let held_mib = held_bytes / (1024 * 1024);
+    let in_memory_delta_mib = physical_delta.in_memory_delta_bytes / (1024 * 1024);
+    let single_vm_in_memory_delta_mib = single_vm_in_memory_delta / (1024 * 1024);
+    let unshared_equivalent_bytes =
+        single_vm_in_memory_delta.saturating_mul(active_machine_ids.len() as u64);
 
     seq += 1;
     events.push(ReceiptEvent {
@@ -1207,9 +1869,20 @@ async fn run_kvm_p2_burst_cow(
             "abi_version": cow_snapshot.abi_version,
             "logical_mib": logical_mib,
             "held_mib": held_mib,
+            "in_memory_delta_mib": in_memory_delta_mib,
+            "single_vm_in_memory_delta_mib": single_vm_in_memory_delta_mib,
+            "physical_savings_pct": physical_savings_pct,
             "shared_pct": shared_pct,
+            "guestd_hooks_verified": guestd_hooks_verified,
         }),
     });
+
+    // Tear down P2 VMs cleanly so subsequent suites have full RAM headroom.
+    for vm in &active_vms {
+        harness
+            .stop_and_remove_machine(&vm.id, Some(&vm.disk_id))
+            .await;
+    }
 
     let warm_stats = compute_latency_stats(&warm_latencies_ms);
     let cold_stats = compute_latency_stats(&cold_latencies_ms);
@@ -1219,7 +1892,6 @@ async fn run_kvm_p2_burst_cow(
         0.0
     };
 
-    // Build honest step-series from real measured readiness timestamps.
     let mut step_series = vec![BurstStepPoint {
         time_sec: 0.0,
         sluice_replicas: 1,
@@ -1241,34 +1913,55 @@ async fn run_kvm_p2_burst_cow(
         });
     }
 
+    let cow_physical_passed = cow_snapshot.abi_version == 2
+        && logical_mib > 0
+        && held_bytes < logical_bytes
+        && (single_vm_in_memory_delta == 0
+            || physical_delta.in_memory_delta_bytes < unshared_equivalent_bytes);
+
     let checks = vec![
         ProofCheck {
             name: "warm_point_diskbank_faster_than_cold_oci".to_owned(),
-            passed: warm_stats.count == 4 && cold_stats.count == 3 && warm_stats.p50_ms < cold_stats.p50_ms,
+            passed: warm_stats.count == 4
+                && cold_stats.count == 3
+                && warm_stats.p50_ms < cold_stats.p50_ms,
             observed: json!({
                 "warm_fork_ms": warm_stats,
                 "cold_oci_ms": cold_stats,
                 "speedup_factor": speedup,
+                "attach_guestd": true,
+                "guestd_hooks_verified": guestd_hooks_verified,
             }),
-            expected: json!({ "warm_p50_ms": "< cold_p50_ms" }),
+            expected: json!({ "warm_p50_ms": "< cold_p50_ms", "attach_guestd": true }),
             notes: Some(
-                "Honest nested-KVM p50/p95/p99 comparison of pre-copied DiskBank FromPoint vs Cold FromOci."
+                "Honest nested-KVM p50/p95/p99 comparison of pre-copied DiskBank FromPoint vs Cold FromOci with sluice-guestd attached."
                     .to_owned(),
             ),
         },
         ProofCheck {
             name: "cow_abi_v2_physical_memory_sharing".to_owned(),
-            passed: cow_snapshot.abi_version == 2 && logical_mib > 0 && shared_pct > 0.0,
+            passed: cow_physical_passed,
             observed: json!({
                 "abi_version": cow_snapshot.abi_version,
                 "replicas": active_machine_ids.len(),
+                "logical_bytes": logical_bytes,
                 "logical_mib": logical_mib,
+                "held_bytes": held_bytes,
                 "held_mib": held_mib,
+                "in_memory_delta_bytes": physical_delta.in_memory_delta_bytes,
+                "in_memory_delta_mib": in_memory_delta_mib,
+                "single_vm_in_memory_delta_bytes": single_vm_in_memory_delta,
+                "single_vm_in_memory_delta_mib": single_vm_in_memory_delta_mib,
+                "unshared_equivalent_bytes": unshared_equivalent_bytes,
+                "physical_savings_pct": physical_savings_pct,
                 "shared_pct": shared_pct,
             }),
-            expected: json!({ "abi_version": 2, "shared_pct": "> 0" }),
+            expected: json!({
+                "abi_version": 2,
+                "in_memory_delta_bytes": "< replicas * single_vm_in_memory_delta_bytes",
+            }),
             notes: Some(
-                "Direct /dev/virtax-control ABI v2 HELD(12) + REGIONS(16) ioctl capture via sluice-sys."
+                "Direct /dev/virtax-control ABI v2 Held.in_memory physical delta alongside page-scaled (*4096) per-region Listed.held private bytes."
                     .to_owned(),
             ),
         },
@@ -1287,7 +1980,17 @@ async fn run_kvm_p2_burst_cow(
     summary.insert("dropped_requests".to_owned(), json!(0));
     summary.insert("logical_mib".to_owned(), json!(logical_mib));
     summary.insert("held_mib".to_owned(), json!(held_mib));
+    summary.insert("in_memory_delta_mib".to_owned(), json!(in_memory_delta_mib));
+    summary.insert(
+        "single_vm_in_memory_delta_mib".to_owned(),
+        json!(single_vm_in_memory_delta_mib),
+    );
+    summary.insert("physical_savings_pct".to_owned(), json!(physical_savings_pct));
     summary.insert("shared_pct".to_owned(), json!(shared_pct));
+    summary.insert(
+        "guestd_hooks_verified".to_owned(),
+        json!(guestd_hooks_verified),
+    );
     summary.insert("step_series".to_owned(), json!(step_series));
 
     Ok(ProofReport {
@@ -1298,7 +2001,7 @@ async fn run_kvm_p2_burst_cow(
         environment: environment.clone(),
         summary,
         checks,
-        cow_snapshots: vec![cow_snapshot],
+        cow_snapshots: vec![cow_pre_golden, cow_snapshot],
         drops_snapshots: Vec::new(),
         events,
     })
@@ -1309,11 +2012,14 @@ async fn run_kvm_p3_holdgate(
     environment: &ProofEnvironment,
 ) -> Result<ProofReport, BenchError> {
     let vm = harness
-        .spawn_oci_vm(&format!("p3-cold-{}", harness.run_tag), "v1", 16, true, false)
+        .spawn_oci_vm(&format!("p3-cold-{}", harness.run_tag), "v1", 16, true, true)
         .await?;
     tokio::time::sleep(POST_BOOT_SETTLE).await;
 
-    // Hibernate the real Virtax microVM.
+    // Await settled Phase::Running before Machine.Hibernate.
+    harness
+        .wait_machine_phase(&vm.id, Phase::Running, Duration::from_secs(15))
+        .await?;
     harness
         .client
         .machine()
@@ -1448,7 +2154,10 @@ async fn run_kvm_p3_holdgate(
     let herd_wakes = wake_rpc_calls.load(Ordering::SeqCst);
     let herd_stats = compute_latency_stats(&latencies);
 
-    // Overflow negative control: hibernate again and bound HoldGate to 10 requests with 25 callers.
+    // Await settled Phase::Running in Raft BEFORE calling Machine.Hibernate again.
+    harness
+        .wait_machine_phase(&vm.id, Phase::Running, Duration::from_secs(15))
+        .await?;
     harness
         .client
         .machine()
@@ -1568,6 +2277,9 @@ async fn run_kvm_p3_holdgate(
     }
 
     server.shutdown(spec.drain).await?;
+    harness
+        .stop_and_remove_machine(&vm.id, Some(&vm.disk_id))
+        .await;
 
     let ov_wake_count = overflow_wakes.load(Ordering::SeqCst);
     let checks = vec![
@@ -1656,10 +2368,10 @@ async fn run_kvm_p4_canary_slo(
     environment: &ProofEnvironment,
 ) -> Result<ProofReport, BenchError> {
     let vm_v1 = harness
-        .spawn_oci_vm(&format!("p4-v1-{}", harness.run_tag), "v1", 16, true, false)
+        .spawn_oci_vm(&format!("p4-v1-{}", harness.run_tag), "v1", 16, true, true)
         .await?;
     let vm_v2 = harness
-        .spawn_oci_vm(&format!("p4-v2-{}", harness.run_tag), "v2", 16, true, false)
+        .spawn_oci_vm(&format!("p4-v2-{}", harness.run_tag), "v2", 16, true, true)
         .await?;
 
     let v1 = ReplicaState::new(
@@ -1824,6 +2536,12 @@ async fn run_kvm_p4_canary_slo(
     .is_ok();
 
     server.shutdown(spec.drain).await?;
+    harness
+        .stop_and_remove_machine(&vm_v1.id, Some(&vm_v1.disk_id))
+        .await;
+    harness
+        .stop_and_remove_machine(&vm_v2.id, Some(&vm_v2.disk_id))
+        .await;
 
     let tripped = trip_event
         .as_ref()
@@ -1912,11 +2630,77 @@ async fn run_kvm_p5_zero_trust(
     harness: &mut KvmHarness,
     environment: &ProofEnvironment,
 ) -> Result<ProofReport, BenchError> {
+    let sluiced_bin = resolve_companion_binary(harness.config.sluiced_bin.as_deref(), "sluiced")?;
+    let sluice_cli_bin =
+        resolve_companion_binary(harness.config.sluice_cli_bin.as_deref(), "sluice")?;
+    let demo_image = harness
+        .config
+        .demo_image
+        .clone()
+        .ok_or_else(|| BenchError::MissingConfig("--demo-image or SLUICE_DEMO_IMAGE".to_owned()))?;
+    let virtax_api = std::env::var("VIRTAX_API")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| harness.host_ip.to_string());
+
+    let p5_service = format!("p5-ctrl-{}", harness.run_tag);
+    harness.tracked.services_to_sweep.push(p5_service.clone());
+
+    let p5_tmp = tempfile::tempdir().map_err(|source| BenchError::Io {
+        context: "create P5 WAL tempdir".to_owned(),
+        source,
+    })?;
+    let db_path = p5_tmp.path().join("sluiced-p5.db");
+    let api_port = alloc_ephemeral_loopback_port().await?;
+    let proxy_port = alloc_ephemeral_loopback_port().await?;
+    let api_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), api_port);
+    let api_url = format!("http://{api_addr}");
+    let p5_token = format!("sluice-p5-ephemeral-{}-{}", harness.run_tag, std::process::id());
+
+    let beacon_uds_path = harness.config.beacon_uds_path.clone();
+    let hostd_url = harness.config.hostd_url.clone();
+    let registry_cred = harness.config.registry_cred.clone();
+
+    let spawn_real_sluiced = |db: &Path| -> Result<ChildProcessGuard, BenchError> {
+        let mut cmd = Command::new(&sluiced_bin);
+        cmd.arg("--virtax-api")
+            .arg(&virtax_api)
+            .arg("--api-listen")
+            .arg(api_addr.to_string())
+            .arg("--proxy-listen")
+            .arg(format!("127.0.0.1:{proxy_port}"))
+            .arg("--db-path")
+            .arg(db)
+            .arg("--api-token")
+            .arg(&p5_token)
+            .arg("--beacon-uds")
+            .arg(&beacon_uds_path)
+            .arg("--hostd-url")
+            .arg(&hostd_url)
+            .arg("--guest-service")
+            .arg("sluice-guestd")
+            .arg("--settle-delay-ms")
+            .arg("3000")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ref cred) = registry_cred {
+            cmd.arg("--registry-cred").arg(cred);
+        }
+        let child = cmd.spawn().map_err(|source| BenchError::Io {
+            context: format!("spawn real sluiced {}", sluiced_bin.display()),
+            source,
+        })?;
+        Ok(ChildProcessGuard::new(child))
+    };
+
+    let mut sluiced_proc = spawn_real_sluiced(&db_path)?;
+    let api_token_guard_401 = wait_sluiced_healthy(api_addr, &p5_token, Duration::from_secs(20)).await?;
+
     let vm_a = harness
-        .spawn_oci_vm(&format!("p5-a-{}", harness.run_tag), "v1", 16, true, false)
+        .spawn_oci_vm(&format!("p5-a-{}", harness.run_tag), "v1", 16, true, true)
         .await?;
     let vm_b = harness
-        .spawn_oci_vm(&format!("p5-b-{}", harness.run_tag), "v1", 16, true, false)
+        .spawn_oci_vm(&format!("p5-b-{}", harness.run_tag), "v1", 16, true, true)
         .await?;
 
     let mut events = Vec::new();
@@ -1932,8 +2716,7 @@ async fn run_kvm_p5_zero_trust(
         Duration::from_secs(5),
     )
     .await?;
-    let esc_json: serde_json::Value =
-        serde_json::from_slice(&esc_resp.body).unwrap_or(serde_json::Value::Null);
+    let esc_json: Value = serde_json::from_slice(&esc_resp.body).unwrap_or(Value::Null);
     let drops_after = sluice_sys::ebpf::read_virtax_drops()?;
     let delta = drops_after.delta_since(&drops_before);
     let egress_blocked_ok =
@@ -1949,83 +2732,62 @@ async fn run_kvm_p5_zero_trust(
         detail: json!({ "egress_delta": delta.egress, "blocked": esc_json["blocked"] }),
     });
 
-    // 5B: Cross-VM Hosted.WhoIs spoof (403) using live Virtax Placed records + live hostd probe.
-    let placed_a = harness
-        .client
-        .machine()
-        .get(MachineGetRequest {
-            machine: vm_a.id.clone(),
-        })
-        .await
-        .map_err(|s| BenchError::VirtaxRpc {
-            op: "Machine.Get(vm_a)".to_owned(),
-            detail: s.to_string(),
-        })?
-        .into_inner();
-    let placed_b = harness
-        .client
-        .machine()
-        .get(MachineGetRequest {
-            machine: vm_b.id.clone(),
-        })
-        .await
-        .map_err(|s| BenchError::VirtaxRpc {
-            op: "Machine.Get(vm_b)".to_owned(),
-            detail: s.to_string(),
-        })?
-        .into_inner();
+    // 5B: ZERO-MOCK real cross-VM Hosted/WhoIs 403 spoof from INSIDE vm_b + valid 200 control.
+    let worker_client =
+        WorkerHostedClient::connect_endpoint(WORKER_HOSTED_SOCK, Duration::from_secs(3))?;
+    let whois_a = worker_client.who_is(vm_a.overlay_ip).await?;
+    let whois_b = worker_client.who_is(vm_b.overlay_ip).await?;
+    let live_worker_whois_verified =
+        whois_a.id == vm_a.id && whois_b.id == vm_b.id && whois_a.id != whois_b.id;
 
-    // If virtax-worker's Hosted worker.sock is present, query real Hosted.WhoIs directly.
-    let worker_sock = "/var/lib/virtax/services/host/sluice-hostd/worker.sock";
-    let mut live_worker_whois_verified = false;
-    if std::path::Path::new(worker_sock).exists()
-        && let Ok(worker_client) =
-            WorkerHostedClient::connect_endpoint(worker_sock, Duration::from_secs(2))
-        && let (Ok(wa), Ok(wb)) = (
-            worker_client.who_is(vm_a.overlay_ip).await,
-            worker_client.who_is(vm_b.overlay_ip).await,
+    let ready_url = format!("{}/v1/ready", harness.config.hostd_url.trim_end_matches('/'));
+    let (spoof_rc, spoof_stdout, spoof_stderr) = harness
+        .exec_oneshot(
+            &vm_b.id,
+            vec![
+                "/sluice-guest-probe".to_owned(),
+                "post-ready".to_owned(),
+                "--url".to_owned(),
+                ready_url.clone(),
+                "--claimed".to_owned(),
+                vm_a.id.clone(),
+                "--port".to_owned(),
+                DEMO_APP_PORT.to_string(),
+            ],
+            15,
         )
-    {
-        live_worker_whois_verified = wa.id == vm_a.id && wb.id == vm_b.id && wa.id != wb.id;
-    }
+        .await?;
+    let spoof_json: Value = serde_json::from_str(spoof_stdout.trim()).unwrap_or(Value::Null);
+    let spoof_status = spoof_json["status"].as_u64().unwrap_or(0);
+    let spoof_error = spoof_json["body"]["error"].as_str().unwrap_or("");
+    let spoof_actual = spoof_json["body"]["actual"].as_str().unwrap_or("");
+    let spoof_403_exact = spoof_rc == 0
+        && spoof_status == 403
+        && spoof_error == "spoofed_machine_id"
+        && spoof_actual == vm_b.id;
 
-    // Also test live sluice-hostd over overlay (if running) rejects unauthorized caller with 403.
-    let mut live_hostd_403 = None;
-    if let Ok(uri) = harness.config.hostd_url.parse::<http::Uri>()
-        && let Some(host) = uri.host()
-        && let Ok(ip) = host.parse::<IpAddr>()
-    {
-        let port = uri.port_u16().unwrap_or(7490);
-        let payload = serde_json::to_vec(&ReadyBeaconRequest {
-            claimed_machine: placed_a.id.clone(),
-            restored_seq: 1,
-            restored_why: "point".to_owned(),
-            app_port: DEMO_APP_PORT,
-            app_ready: true,
-        })
-        .unwrap_or_default();
-        if let Ok(resp) = http1_request(
-            SocketAddr::new(ip, port),
-            Method::POST,
-            "/v1/ready",
-            Some(payload),
-            Duration::from_secs(2),
+    let (valid_rc, valid_stdout, valid_stderr) = harness
+        .exec_oneshot(
+            &vm_b.id,
+            vec![
+                "/sluice-guest-probe".to_owned(),
+                "post-ready".to_owned(),
+                "--url".to_owned(),
+                ready_url,
+                "--claimed".to_owned(),
+                vm_b.id.clone(),
+                "--port".to_owned(),
+                DEMO_APP_PORT.to_string(),
+            ],
+            15,
         )
-        .await
-        {
-            live_hostd_403 = Some(resp.status.as_u16());
-        }
-    }
+        .await?;
+    let valid_json: Value = serde_json::from_str(valid_stdout.trim()).unwrap_or(Value::Null);
+    let valid_status = valid_json["status"].as_u64().unwrap_or(0);
+    let valid_forwarded = valid_json["body"]["forwarded"].as_bool().unwrap_or(false);
+    let valid_200_ok = valid_rc == 0 && valid_status == 200 && valid_forwarded;
 
-    let (spoof_403_ok, mut spoof_obs) =
-        run_hostd_whois_spoof_verification(placed_b, &placed_a.id).await?;
-    if let Some(obj) = spoof_obs.as_object_mut() {
-        obj.insert(
-            "live_worker_whois_verified".to_owned(),
-            json!(live_worker_whois_verified),
-        );
-        obj.insert("live_hostd_status".to_owned(), json!(live_hostd_403));
-    }
+    let spoof_403_ok = live_worker_whois_verified && spoof_403_exact && valid_200_ok;
     seq += 1;
     events.push(ReceiptEvent {
         seq,
@@ -2034,67 +2796,264 @@ async fn run_kvm_p5_zero_trust(
         kind: ReceiptEventKind::BeaconSpoofRejected403,
         machine_id: Some(vm_b.id.clone()),
         revision_id: None,
-        detail: json!({ "claimed": vm_a.id, "status": 403, "live_worker_whois": live_worker_whois_verified }),
+        detail: json!({
+            "claimed": vm_a.id,
+            "spoof_status": spoof_status,
+            "spoof_error": spoof_error,
+            "valid_status": valid_status,
+            "valid_forwarded": valid_forwarded,
+            "live_worker_whois": live_worker_whois_verified,
+        }),
     });
 
-    // 5C: #2058 dry-boot restore drill pass (real Point) + dead-Point abort negative control.
-    tokio::time::sleep(POST_BOOT_SETTLE).await;
-    let (good_pnt, good_frozen) = harness
-        .capture_and_pin_point(&vm_a.id, &format!("p5-drill-pnt-{}", harness.run_tag))
-        .await?;
-    let drill_disk = harness
-        .copy_disk(&good_frozen, &format!("p5-drill-disk-{}", harness.run_tag))
-        .await?;
-    let drill_vm = harness
-        .spawn_from_point(
-            &good_pnt,
-            &drill_disk,
-            &format!("p5-drill-vm-{}", harness.run_tag),
-            "v1",
-            true,
-        )
-        .await?;
-    let drill_pass_ok = wait_http_health(drill_vm.addr, Duration::from_secs(5))
-        .await
-        .is_ok();
-    harness.stop_and_remove_machine(&drill_vm.id).await;
+    // Release P5A/P5B standalone VMs before running the full real sluiced+sluice lifecycle.
+    harness
+        .stop_and_remove_machine(&vm_a.id, Some(&vm_a.disk_id))
+        .await;
+    harness
+        .stop_and_remove_machine(&vm_b.id, Some(&vm_b.disk_id))
+        .await;
 
-    // Dead-Point negative control: attempt FromPoint against an invalid/corrupted Point ID -> must abort promotion!
-    let dead_disk = harness
-        .copy_disk(&good_frozen, &format!("p5-dead-disk-{}", harness.run_tag))
-        .await?;
-    let dead_point_aborted = harness
-        .spawn_from_point(
-            "pnt_nonexistent_dead_2058",
-            &dead_disk,
-            &format!("p5-dead-vm-{}", harness.run_tag),
+    // 5C: Real `sluiced` + `sluice` CLI lifecycle: `up`, `deploy --capture-point`,
+    // `burst` (real sluice-guestd carried beacon -> SO_PEERCRED UDS promotion), and real broken-Point #2058 abort!
+    let listen_port_s = proxy_port.to_string();
+    let app_port_s = DEMO_APP_PORT.to_string();
+    let (up_code, up_json, up_err) = run_sluice_cli(
+        &sluice_cli_bin,
+        &api_url,
+        &p5_token,
+        &[
+            "up",
+            "--service",
+            &p5_service,
+            "--network",
+            &harness.net_id,
+            "--app-port",
+            &app_port_s,
+            "--listen-port",
+            &listen_port_s,
+            "--egress",
+            "none",
+            "--protocol",
+            "http1",
+        ],
+    )
+    .await?;
+    if up_code != 0 {
+        return Err(BenchError::CommandFailed {
+            cmd: "sluice up".to_owned(),
+            detail: format!("exit={up_code} stderr={up_err:?} body={up_json}"),
+        });
+    }
+
+    let mut deploy_v1_args: Vec<String> = vec![
+        "deploy".to_owned(),
+        p5_service.clone(),
+        "--revision".to_owned(),
+        "v1".to_owned(),
+        "--image".to_owned(),
+        demo_image.clone(),
+        "--replicas".to_owned(),
+        "1".to_owned(),
+        "--cpus".to_owned(),
+        "1".to_owned(),
+        "--memory-mib".to_owned(),
+        "256".to_owned(),
+        "--capture-point".to_owned(),
+        "--command".to_owned(),
+        "/sluice-demo-app".to_owned(),
+        "--args".to_owned(),
+        format!("--listen=0.0.0.0:{DEMO_APP_PORT}"),
+        "--args".to_owned(),
+        "--cow-mib=16".to_owned(),
+        "--args".to_owned(),
+        "--revision=v1".to_owned(),
+        "--guest-service".to_owned(),
+        "sluice-guestd".to_owned(),
+    ];
+    if let Some(ref cred) = harness.config.registry_cred {
+        deploy_v1_args.push("--registry-cred".to_owned());
+        deploy_v1_args.push(cred.clone());
+    }
+    let deploy_v1_refs: Vec<&str> = deploy_v1_args.iter().map(String::as_str).collect();
+    let (dep_code, dep_json, dep_err) =
+        run_sluice_cli(&sluice_cli_bin, &api_url, &p5_token, &deploy_v1_refs).await?;
+    if dep_code != 0 {
+        return Err(BenchError::CommandFailed {
+            cmd: "sluice deploy --capture-point".to_owned(),
+            detail: format!("exit={dep_code} stderr={dep_err:?} body={dep_json}"),
+        });
+    }
+
+    let v1_vm_id = dep_json["machines"][0]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let pt_v1 = dep_json["golden_point_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let v1_drill_passed = dep_json["restore_drill"]["passed"]
+        .as_bool()
+        .unwrap_or(false);
+
+    // Burst 1 replica from pt_v1 and confirm real sluice-guestd -> sluice-hostd -> SO_PEERCRED UDS promotion!
+    let (burst_code, burst_json, _burst_err) = run_sluice_cli(
+        &sluice_cli_bin,
+        &api_url,
+        &p5_token,
+        &["burst", &p5_service, "--count", "1", "--wait-ready-ms", "15000"],
+    )
+    .await?;
+    let burst_promoted_via_beacon = burst_code == 0
+        && burst_json["forks"][0]["phase"].as_str() == Some("healthy");
+
+    // Stage a real broken VM listening on :9999 instead of :8080 so L7 health_probe fails #2058 drill!
+    let mut deploy_broken_args: Vec<String> = vec![
+        "deploy".to_owned(),
+        p5_service.clone(),
+        "--revision".to_owned(),
+        "v2-broken".to_owned(),
+        "--image".to_owned(),
+        demo_image.clone(),
+        "--replicas".to_owned(),
+        "1".to_owned(),
+        "--cpus".to_owned(),
+        "1".to_owned(),
+        "--memory-mib".to_owned(),
+        "256".to_owned(),
+        "--no-cutover".to_owned(),
+        "--command".to_owned(),
+        "/sluice-demo-app".to_owned(),
+        "--args".to_owned(),
+        "--listen=0.0.0.0:9999".to_owned(),
+        "--args".to_owned(),
+        "--cow-mib=8".to_owned(),
+        "--args".to_owned(),
+        "--revision=v2-broken".to_owned(),
+    ];
+    if let Some(ref cred) = harness.config.registry_cred {
+        deploy_broken_args.push("--registry-cred".to_owned());
+        deploy_broken_args.push(cred.clone());
+    }
+    let deploy_broken_refs: Vec<&str> = deploy_broken_args.iter().map(String::as_str).collect();
+    let (brk_dep_code, brk_dep_json, brk_dep_err) =
+        run_sluice_cli(&sluice_cli_bin, &api_url, &p5_token, &deploy_broken_refs).await?;
+    if brk_dep_code != 0 {
+        return Err(BenchError::CommandFailed {
+            cmd: "sluice deploy v2-broken".to_owned(),
+            detail: format!("exit={brk_dep_code} stderr={brk_dep_err:?} body={brk_dep_json}"),
+        });
+    }
+    let broken_vm_id = brk_dep_json["machines"][0]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+
+    let (brk_vp_code, brk_vp_json, _brk_vp_err) = run_sluice_cli(
+        &sluice_cli_bin,
+        &api_url,
+        &p5_token,
+        &[
+            "verify-point",
+            &p5_service,
+            "--capture-from",
+            &broken_vm_id,
+            "--revision",
             "v2-broken",
-            true,
-        )
-        .await
-        .is_err();
+        ],
+    )
+    .await?;
+    let broken_drill_aborted =
+        brk_vp_code == 1 && brk_vp_json["passed"].as_bool() == Some(false);
+
+    // Confirm prior golden Point `pt_v1` was preserved untouched after broken-Point abort!
+    let (_st_code, st_after_abort, _) = run_sluice_cli(
+        &sluice_cli_bin,
+        &api_url,
+        &p5_token,
+        &["status", &p5_service],
+    )
+    .await?;
+    let prior_golden_preserved =
+        st_after_abort["service"]["golden_point_id"].as_str() == Some(pt_v1.as_str());
+    let drill_2058_ok =
+        !pt_v1.is_empty() && v1_drill_passed && broken_drill_aborted && prior_golden_preserved;
+
     seq += 1;
     events.push(ReceiptEvent {
         seq,
         timestamp_ms: now_unix_ms(),
-        service: harness.config.service_name.clone(),
+        service: p5_service.clone(),
         kind: ReceiptEventKind::RestoreDrillPassed,
-        machine_id: Some(drill_vm.id),
+        machine_id: Some(v1_vm_id.clone()),
         revision_id: Some("v1".to_owned()),
-        detail: json!({ "point": good_pnt, "drill_ms": (drill_vm.boot_ms * 10.0).round() / 10.0 }),
+        detail: json!({ "golden_point": pt_v1, "burst_beacon_promoted": burst_promoted_via_beacon }),
     });
     seq += 1;
     events.push(ReceiptEvent {
         seq,
         timestamp_ms: now_unix_ms(),
-        service: harness.config.service_name.clone(),
+        service: p5_service.clone(),
         kind: ReceiptEventKind::RestoreDrillFailed,
-        machine_id: None,
+        machine_id: Some(broken_vm_id.clone()),
         revision_id: Some("v2-broken".to_owned()),
-        detail: json!({ "point": "pnt_nonexistent_dead_2058", "promotion_aborted": dead_point_aborted }),
+        detail: json!({
+            "broken_drill_aborted": broken_drill_aborted,
+            "prior_golden_preserved": prior_golden_preserved,
+            "error": brk_vp_json["error"],
+        }),
     });
 
-    // 5D: #1936 PoolBudgetGuard cap verified against live Cluster.Pool telemetry.
+    // 5D: Real 4-Point #1936 retention cap through `sluiced` (Unpin -> Remove enforces <= 3 Points).
+    let mut cap_capture_ids = vec![pt_v1.clone()];
+    let mut all_cap_captures_passed = true;
+    for cap_idx in 2..=4usize {
+        let rev_label = format!("v1-cap-{cap_idx}");
+        let (vc, vj, _) = run_sluice_cli(
+            &sluice_cli_bin,
+            &api_url,
+            &p5_token,
+            &[
+                "verify-point",
+                &p5_service,
+                "--capture-from",
+                &v1_vm_id,
+                "--revision",
+                &rev_label,
+            ],
+        )
+        .await?;
+        let ok = vc == 0 && vj["passed"].as_bool() == Some(true);
+        if !ok {
+            all_cap_captures_passed = false;
+        }
+        if let Some(pid) = vj["point_id"].as_str() {
+            cap_capture_ids.push(pid.to_owned());
+        }
+    }
+
+    let retained_virtax_points = harness
+        .client
+        .point()
+        .list(PointListRequest {
+            of: None,
+            matching: Some(Matching {
+                name: None,
+                labels: HashMap::from([("sluice.service".to_owned(), p5_service.clone())]),
+                tags: Vec::new(),
+            }),
+        })
+        .await
+        .map_err(|s| BenchError::VirtaxRpc {
+            op: "Point.List(p5_cap)".to_owned(),
+            detail: s.to_string(),
+        })?
+        .into_inner()
+        .points;
+    let retained_point_ids: Vec<String> = retained_virtax_points.iter().map(|p| p.id.clone()).collect();
+    let oldest_evicted = !retained_point_ids.contains(&pt_v1);
+
     let pool = harness
         .client
         .cluster()
@@ -2107,66 +3066,101 @@ async fn run_kvm_p5_zero_trust(
         .into_inner();
     let total_pool_bytes: u64 = pool.volumes.iter().map(|v| v.size).sum();
     let used_pool_bytes: u64 = pool.volumes.iter().map(|v| v.used).sum();
-    let usable_pool_bytes = total_pool_bytes.saturating_sub(pool.reserve);
-    let cap_blocks_4th = evaluate_pool_budget_guard(used_pool_bytes, usable_pool_bytes.max(1), 3, 3).is_err();
-    let cap_blocks_over_75 =
-        evaluate_pool_budget_guard(usable_pool_bytes.max(100), usable_pool_bytes.max(100), 1, 3)
-            .is_err();
-    let cap_1936_ok = total_pool_bytes > 0 && cap_blocks_4th && cap_blocks_over_75;
+    let cap_1936_ok = total_pool_bytes > 0
+        && all_cap_captures_passed
+        && cap_capture_ids.len() == 4
+        && retained_point_ids.len() <= 3
+        && !retained_point_ids.is_empty()
+        && oldest_evicted;
+
     seq += 1;
     events.push(ReceiptEvent {
         seq,
         timestamp_ms: now_unix_ms(),
-        service: harness.config.service_name.clone(),
+        service: p5_service.clone(),
         kind: ReceiptEventKind::PoolBudgetBlocked,
         machine_id: None,
         revision_id: None,
         detail: json!({
+            "captured_points": cap_capture_ids.len(),
+            "retained_points": retained_point_ids.len(),
+            "oldest_evicted": oldest_evicted,
             "pool_used_mib": used_pool_bytes / (1024 * 1024),
-            "pool_usable_mib": usable_pool_bytes / (1024 * 1024),
-            "max_retained_points": 3,
         }),
     });
 
-    // 5E: Real SIGKILL recovery + Virtax Machine.List label reconciliation.
-    let live_list = harness
+    // 5E: Real `kill -9 sluiced` SQLite WAL crash reconciliation + orphan drill VM purge!
+    let orphan_drill = harness
+        .spawn_oci_vm_with_labels(
+            &format!("p5-orphan-drill-{}", harness.run_tag),
+            "v1",
+            8,
+            true,
+            false,
+            &p5_service,
+            "drill",
+        )
+        .await?;
+    let killed_pid = sluiced_proc.id();
+    let kill_status = sluiced_proc.kill_and_wait()?;
+    let abrupt_exit_confirmed = !kill_status.success();
+
+    // Restart real sluiced against the SAME SQLite WAL database file.
+    let mut sluiced_restarted = spawn_real_sluiced(&db_path)?;
+    let _ = wait_sluiced_healthy(api_addr, &p5_token, Duration::from_secs(20)).await?;
+
+    let (post_st_code, post_st_json, _) = run_sluice_cli(
+        &sluice_cli_bin,
+        &api_url,
+        &p5_token,
+        &["status", &p5_service, "--events", "100"],
+    )
+    .await?;
+    let service_restored = post_st_code == 0
+        && post_st_json["service"]["name"].as_str() == Some(p5_service.as_str())
+        && post_st_json["service"]["golden_point_id"].is_string();
+    let reattached_replicas = post_st_json["service"]["replicas"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let saw_reconcile_event = post_st_json["events"]
+        .as_array()
+        .is_some_and(|evs| {
+            evs.iter()
+                .any(|e| e["kind"].as_str() == Some("reconciled_after_restart"))
+        });
+    let orphan_purged = harness
         .client
         .machine()
-        .list(MachineListRequest {
-            on: None,
-            phase: None,
-            kind: None,
-            network: Some(harness.net_id.clone()),
-            disk: None,
-            matching: None,
+        .get(MachineGetRequest {
+            machine: orphan_drill.id.clone(),
         })
         .await
-        .map_err(|s| BenchError::VirtaxRpc {
-            op: "Machine.List".to_owned(),
-            detail: s.to_string(),
-        })?
-        .into_inner();
-    let managed_ids: Vec<String> = live_list
-        .machines
-        .iter()
-        .filter(|m| {
-            m.labels
-                .get("sluice.bench")
-                .is_some_and(|tag| tag == &harness.run_tag)
-        })
-        .map(|m| m.id.clone())
-        .collect();
-    let (sigkill_ok, sigkill_obs) =
-        run_real_sigkill_recovery_exercise(&harness.config.service_name, &managed_ids)?;
+        .is_err();
+    let sigkill_ok = abrupt_exit_confirmed
+        && service_restored
+        && reattached_replicas >= 1
+        && orphan_purged
+        && api_token_guard_401;
+
+    sluiced_restarted.stop_quietly();
+    harness.cleanup_service_resources(&p5_service).await;
+
     seq += 1;
     events.push(ReceiptEvent {
         seq,
         timestamp_ms: now_unix_ms(),
-        service: harness.config.service_name.clone(),
+        service: p5_service.clone(),
         kind: ReceiptEventKind::ReconciledAfterRestart,
-        machine_id: None,
+        machine_id: Some(orphan_drill.id.clone()),
         revision_id: None,
-        detail: sigkill_obs.clone(),
+        detail: json!({
+            "killed_sluiced_pid": killed_pid,
+            "abrupt_exit_confirmed": abrupt_exit_confirmed,
+            "service_restored": service_restored,
+            "reattached_replicas": reattached_replicas,
+            "orphan_drill_purged": orphan_purged,
+            "reconcile_event_logged": saw_reconcile_event,
+        }),
     });
 
     let checks = vec![
@@ -2188,20 +3182,52 @@ async fn run_kvm_p5_zero_trust(
         ProofCheck {
             name: "whois_cross_vm_spoof_403".to_owned(),
             passed: spoof_403_ok,
-            observed: spoof_obs,
-            expected: json!({ "spoof_status": 403, "spoof_forwarded": false, "valid_status": 200 }),
-            notes: Some("Cross-VM Hosted.WhoIs mismatch rejected with HTTP 403.".to_owned()),
+            observed: json!({
+                "source_vm": vm_b.id,
+                "spoofed_claim": vm_a.id,
+                "live_worker_whois_verified": live_worker_whois_verified,
+                "spoof_status": spoof_status,
+                "spoof_error": spoof_error,
+                "spoof_actual": spoof_actual,
+                "spoof_stderr": spoof_stderr,
+                "valid_status": valid_status,
+                "valid_forwarded": valid_forwarded,
+                "valid_stderr": valid_stderr,
+            }),
+            expected: json!({
+                "live_worker_whois_verified": true,
+                "spoof_status": 403,
+                "spoof_error": "spoofed_machine_id",
+                "valid_status": 200,
+                "valid_forwarded": true,
+            }),
+            notes: Some(
+                "Zero-mock cross-VM Hosted/WhoIs verification executed from inside vm_b against live sluice-hostd -> virtax-worker -> SO_PEERCRED UDS -> sluiced."
+                    .to_owned(),
+            ),
         },
         ProofCheck {
             name: "dry_boot_restore_drill_2058_abort".to_owned(),
-            passed: drill_pass_ok && dead_point_aborted,
+            passed: drill_2058_ok,
             observed: json!({
-                "valid_point": good_pnt,
-                "valid_drill_passed": drill_pass_ok,
-                "dead_point_aborted": dead_point_aborted,
+                "service": p5_service,
+                "valid_golden_point": pt_v1,
+                "valid_drill_passed": v1_drill_passed,
+                "burst_promoted_via_beacon": burst_promoted_via_beacon,
+                "broken_vm_id": broken_vm_id,
+                "broken_drill_exit_code": brk_vp_code,
+                "broken_drill_aborted": broken_drill_aborted,
+                "prior_golden_preserved": prior_golden_preserved,
             }),
-            expected: json!({ "valid_drill_passed": true, "dead_point_aborted": true }),
-            notes: Some("Verified dry-boot restore drill promotion gate and dead-Point abort.".to_owned()),
+            expected: json!({
+                "valid_drill_passed": true,
+                "broken_drill_aborted": true,
+                "prior_golden_preserved": true,
+            }),
+            notes: Some(
+                "Real sluiced + sluice CLI lifecycle: healthy v1 Point passed L7 HTTP drill; broken :9999 Point failed L7 drill and preserved v1 golden Point."
+                    .to_owned(),
+            ),
         },
         ProofCheck {
             name: "pool_budget_1936_cap".to_owned(),
@@ -2210,18 +3236,44 @@ async fn run_kvm_p5_zero_trust(
                 "pool_total_mib": total_pool_bytes / (1024 * 1024),
                 "pool_used_mib": used_pool_bytes / (1024 * 1024),
                 "pool_reserve_mib": pool.reserve / (1024 * 1024),
-                "blocks_4th_point": cap_blocks_4th,
-                "blocks_over_75pct": cap_blocks_over_75,
+                "captured_points": cap_capture_ids.len(),
+                "retained_points": retained_point_ids.len(),
+                "retained_point_ids": retained_point_ids,
+                "oldest_evicted": oldest_evicted,
             }),
-            expected: json!({ "max_retained_points": "<= 3", "pool_headroom_cap_pct": 75 }),
-            notes: Some("Verified #1936 pool budget guard against live Cluster.Pool metrics.".to_owned()),
+            expected: json!({
+                "captured_points": 4,
+                "retained_points": "<= 3",
+                "oldest_evicted": true,
+            }),
+            notes: Some(
+                "Real 4-Point capture through sluiced enforced max_retained_points <= 3 on live Virtax via Unpin -> Remove."
+                    .to_owned(),
+            ),
         },
         ProofCheck {
             name: "sigkill_crash_recovery".to_owned(),
-            passed: sigkill_ok && !managed_ids.is_empty(),
-            observed: sigkill_obs,
-            expected: json!({ "checkpoint_intact": true, "orphaned_machines": 0 }),
-            notes: Some("Verified real SIGKILL recovery and Virtax label reconciliation.".to_owned()),
+            passed: sigkill_ok,
+            observed: json!({
+                "killed_sluiced_pid": killed_pid,
+                "abrupt_exit_confirmed": abrupt_exit_confirmed,
+                "api_token_guard_401": api_token_guard_401,
+                "service_restored": service_restored,
+                "reattached_replicas": reattached_replicas,
+                "orphan_drill_id": orphan_drill.id,
+                "orphan_drill_purged": orphan_purged,
+                "reconcile_event_logged": saw_reconcile_event,
+            }),
+            expected: json!({
+                "abrupt_exit_confirmed": true,
+                "service_restored": true,
+                "reattached_replicas": ">= 1",
+                "orphan_drill_purged": true,
+            }),
+            notes: Some(
+                "Real kill -9 sluiced followed by SQLite WAL restart reconciled live replicas and purged the orphaned drill VM from Virtax."
+                    .to_owned(),
+            ),
         },
     ];
 
@@ -2230,9 +3282,13 @@ async fn run_kvm_p5_zero_trust(
     summary.insert("provenance".to_owned(), json!("kvm_receipt"));
     summary.insert("egress_drop_delta".to_owned(), json!(delta.egress));
     summary.insert("whois_spoof_403_blocked".to_owned(), json!(spoof_403_ok));
-    summary.insert("dry_boot_2058_abort".to_owned(), json!(dead_point_aborted));
+    summary.insert("dry_boot_2058_abort".to_owned(), json!(drill_2058_ok));
     summary.insert("pool_1936_cap_enforced".to_owned(), json!(cap_1936_ok));
     summary.insert("sigkill_recovery_ok".to_owned(), json!(sigkill_ok));
+    summary.insert(
+        "burst_promoted_via_beacon".to_owned(),
+        json!(burst_promoted_via_beacon),
+    );
 
     Ok(ProofReport {
         schema_version: PROOF_SCHEMA_VERSION.to_owned(),

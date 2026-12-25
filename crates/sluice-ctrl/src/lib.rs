@@ -17,12 +17,18 @@ pub mod points;
 pub mod store;
 pub mod telemetry;
 
-pub use api::{DEFAULT_API_LISTEN_ADDR, HealthResponse, RunningApiServer, build_router, start_api_server};
+pub use api::{
+    DEFAULT_API_LISTEN_ADDR, HealthResponse, RunningApiServer, build_router,
+    build_router_with_origins, is_loopback_origin, start_api_server,
+    start_api_server_with_origins,
+};
 pub use backend::{
     BackendMetrics, ClusterEvent, ClusterVersionInfo, CreateMachineSpec, FS_WRITE_CHUNK_BYTES,
-    FsWriteReport, GrpcVirtaxBackend, InMemoryVirtaxBackend, LABEL_APP_PORT, LABEL_MANAGED,
-    LABEL_ORIGIN_POINT, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource, PoolUsage,
-    VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip, to_virtax_egress,
+    FsWriteReport, GrpcVirtaxBackend, GuestServiceSpec, InMemoryVirtaxBackend, LABEL_APP_PORT,
+    LABEL_MANAGED, LABEL_ORIGIN_POINT, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource,
+    PoolUsage, VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip, is_machine_settled,
+    stop_and_remove_machine_settled, stop_grace_ms_to_secs, to_virtax_egress,
+    wait_for_machine_phase,
 };
 pub use error::CtrlError;
 pub use events::EventBus;
@@ -34,8 +40,8 @@ pub use orchestrator::{
 };
 pub use points::{
     DEFAULT_POOL_BUDGET_LIMIT, DEFAULT_SETTLE_DELAY, DiskBank, DrillReadinessProbe,
-    ForkCreationResult, MAX_RETAINED_POINTS_CAP, PointManager, PoolBudgetGuard,
-    RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe,
+    ForkCreationResult, L7HealthDrillProbe, MAX_RETAINED_POINTS_CAP, PointManager, PoolBudgetGuard,
+    RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe, execute_l7_health_probe,
 };
 pub use store::{StateStore, StoredDiskBankEntry, StoredPoint, StoredReplica, StoredService};
 pub use telemetry::{HostKernelTelemetryProvider, InMemoryTelemetryProvider, TelemetryProvider};
