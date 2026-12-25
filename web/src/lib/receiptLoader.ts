@@ -134,7 +134,7 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
 
     cowSection = {
       abiVersion: latestCow.abi_version || 2,
-      replicaCount: Math.max(rows.length, base.cow.replicaCount),
+      replicaCount: rows.length > 0 ? rows.length : base.cow.replicaCount,
       logicalCommittedMiB,
       physicalHeldMiB,
       sharedPct,

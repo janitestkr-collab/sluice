@@ -60,7 +60,7 @@ function checkUnknownKeys(
     if (!allowed.has(key)) {
       issues.push({
         field: prefix ? `${prefix}.${key}` : key,
-        message: `Unknown field rejected by deny_unknown_fields contract: "${key}"`,
+        message: `Unknown field rejected by strict ServiceSpec schema: "${key}"`,
       });
     }
   }

@@ -10,48 +10,34 @@ interface BurstCowProofTabProps {
   proofRunning: boolean;
 }
 
+const CHART_X_MIN = 54;
+const CHART_X_MAX = 530;
+const CHART_Y_MIN = 18;
+const CHART_Y_MAX = 196;
+
+function toChartX(sec: number): number {
+  return CHART_X_MIN + (sec / 5) * (CHART_X_MAX - CHART_X_MIN);
+}
+
+function toChartY(rep: number): number {
+  return CHART_Y_MAX - (rep / 6) * (CHART_Y_MAX - CHART_Y_MIN);
+}
+
 function buildStepPath(
   points: { timeSec: number; val: number }[],
   maxSteps: number,
 ): string {
-  const xMin = 44;
-  const xMax = 520;
-  const yMin = 18;
-  const yMax = 196;
-  const toX = (sec: number) => xMin + (sec / 5) * (xMax - xMin);
-  const toY = (rep: number) => yMax - (rep / 6) * (yMax - yMin);
-
   const visible = points.slice(0, Math.max(2, maxSteps));
   if (visible.length === 0) return '';
 
-  let d = `M ${toX(visible[0].timeSec).toFixed(1)} ${toY(visible[0].val).toFixed(1)}`;
+  let d = `M ${toChartX(visible[0].timeSec).toFixed(1)} ${toChartY(visible[0].val).toFixed(1)}`;
   for (let i = 1; i < visible.length; i += 1) {
     const curr = visible[i];
-    const xCurr = toX(curr.timeSec).toFixed(1);
-    const yCurr = toY(curr.val).toFixed(1);
+    const xCurr = toChartX(curr.timeSec).toFixed(1);
+    const yCurr = toChartY(curr.val).toFixed(1);
     d += ` H ${xCurr} V ${yCurr}`;
   }
   return d;
-}
-
-function buildLinearPath(
-  points: { timeSec: number; val: number }[],
-  maxSteps: number,
-): string {
-  const xMin = 44;
-  const xMax = 520;
-  const yMin = 18;
-  const yMax = 196;
-  const toX = (sec: number) => xMin + (sec / 5) * (xMax - xMin);
-  const toY = (rep: number) => yMax - (rep / 6) * (yMax - yMin);
-
-  const visible = points.slice(0, Math.max(2, maxSteps));
-  return visible
-    .map(
-      (pt, i) =>
-        `${i === 0 ? 'M' : 'L'} ${toX(pt.timeSec).toFixed(1)} ${toY(pt.val).toFixed(1)}`,
-    )
-    .join(' ');
 }
 
 export function BurstCowProofTab({
@@ -71,14 +57,12 @@ export function BurstCowProofTab({
     burst.stepSeries.map((p) => ({ timeSec: p.timeSec, val: p.sluiceReplicas })),
     visibleCount,
   );
-  const coldPath = buildLinearPath(
+  const coldPath = buildStepPath(
     burst.stepSeries.map((p) => ({ timeSec: p.timeSec, val: p.coldOciReplicas })),
     visibleCount,
   );
 
   const visibleStepPoints = burst.stepSeries.slice(0, visibleCount);
-  const toX = (sec: number) => 44 + (sec / 5) * (520 - 44);
-  const toY = (rep: number) => 196 - (rep / 6) * (196 - 18);
 
   const heldRatio =
     cow.logicalCommittedMiB > 0
@@ -111,24 +95,35 @@ export function BurstCowProofTab({
           <figure className="burst-figure">
             <svg
               className="burst-chart-svg"
-              viewBox="0 0 540 232"
+              viewBox="0 0 548 234"
               role="img"
               aria-label={`Step chart comparing Sluice Warm Point plus DiskBank at ${burst.p50WarmForkMs}ms p50 against Cold OCI boot baseline at ${burst.p50ColdOciMs}ms p50`}
             >
+              <text
+                x={14}
+                y={107}
+                textAnchor="middle"
+                fill="var(--color-ink-mute)"
+                fontSize="11"
+                transform="rotate(-90 14 107)"
+              >
+                Ready replicas
+              </text>
+
               {[0, 1, 2, 3, 4, 5, 6].map((yVal) => {
-                const y = toY(yVal);
+                const y = toChartY(yVal);
                 return (
                   <g key={`y-${yVal}`}>
                     <line
-                      x1={44}
+                      x1={CHART_X_MIN}
                       y1={y}
-                      x2={520}
+                      x2={CHART_X_MAX}
                       y2={y}
                       stroke="var(--color-hairline-cool)"
                       strokeWidth="1"
                     />
                     <text
-                      x={34}
+                      x={CHART_X_MIN - 10}
                       y={y + 4}
                       textAnchor="end"
                       fill="var(--color-ink-mute)"
@@ -141,14 +136,14 @@ export function BurstCowProofTab({
               })}
 
               {[0, 1, 2, 3, 4, 5].map((sec) => {
-                const x = toX(sec);
+                const x = toChartX(sec);
                 return (
                   <g key={`x-${sec}`}>
                     <line
                       x1={x}
-                      y1={196}
+                      y1={CHART_Y_MAX}
                       x2={x}
-                      y2={202}
+                      y2={CHART_Y_MAX + 6}
                       stroke="var(--color-hairline)"
                       strokeWidth="1"
                     />
@@ -165,8 +160,22 @@ export function BurstCowProofTab({
                 );
               })}
 
-              <line x1={44} y1={18} x2={44} y2={196} stroke="var(--color-hairline)" strokeWidth="1" />
-              <line x1={44} y1={196} x2={520} y2={196} stroke="var(--color-hairline)" strokeWidth="1" />
+              <line
+                x1={CHART_X_MIN}
+                y1={CHART_Y_MIN}
+                x2={CHART_X_MIN}
+                y2={CHART_Y_MAX}
+                stroke="var(--color-hairline)"
+                strokeWidth="1"
+              />
+              <line
+                x1={CHART_X_MIN}
+                y1={CHART_Y_MAX}
+                x2={CHART_X_MAX}
+                y2={CHART_Y_MAX}
+                stroke="var(--color-hairline)"
+                strokeWidth="1"
+              />
 
               <path
                 d={coldPath}
@@ -174,6 +183,7 @@ export function BurstCowProofTab({
                 stroke="var(--color-ink-mute)"
                 strokeWidth="2"
                 strokeDasharray="6 5"
+                strokeLinejoin="miter"
               />
               <path
                 d={sluicePath}
@@ -187,8 +197,8 @@ export function BurstCowProofTab({
                 idx === 0 || pt.sluiceReplicas !== visibleStepPoints[idx - 1].sluiceReplicas ? (
                   <circle
                     key={`pt-${pt.timeSec}`}
-                    cx={toX(pt.timeSec)}
-                    cy={toY(pt.sluiceReplicas)}
+                    cx={toChartX(pt.timeSec)}
+                    cy={toChartY(pt.sluiceReplicas)}
                     r="3.2"
                     fill="var(--surface-card)"
                     stroke="var(--color-primary-deep)"
@@ -197,7 +207,21 @@ export function BurstCowProofTab({
                 ) : null,
               )}
 
-              <g transform="translate(232, 38)">
+              {visibleStepPoints.map((pt, idx) =>
+                idx === 0 || pt.coldOciReplicas !== visibleStepPoints[idx - 1].coldOciReplicas ? (
+                  <circle
+                    key={`cold-${pt.timeSec}`}
+                    cx={toChartX(pt.timeSec)}
+                    cy={toChartY(pt.coldOciReplicas)}
+                    r="2.8"
+                    fill="var(--surface-card)"
+                    stroke="var(--color-ink-mute)"
+                    strokeWidth="1.75"
+                  />
+                ) : null,
+              )}
+
+              <g transform="translate(232, 46)">
                 <line
                   x1={0}
                   y1={0}
@@ -210,7 +234,7 @@ export function BurstCowProofTab({
                   Sluice Warm Point + DiskBank ({burst.p50WarmForkMs} ms p50)
                 </text>
               </g>
-              <g transform="translate(268, 152)">
+              <g transform="translate(232, 68)">
                 <line
                   x1={0}
                   y1={0}
@@ -225,7 +249,7 @@ export function BurstCowProofTab({
                 </text>
               </g>
 
-              <text x={282} y={230} textAnchor="middle" fill="var(--color-ink-mute)" fontSize="11">
+              <text x={292} y={231} textAnchor="middle" fill="var(--color-ink-mute)" fontSize="11">
                 Elapsed time
               </text>
             </svg>

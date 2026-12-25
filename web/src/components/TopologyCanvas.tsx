@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { LiveCutoverState } from '../lib/cutoverEngine';
 import { RollingNumber } from '../lib/motion';
 import type { TransportMode } from '../types/sluice';
+import { StatusMark } from './Icons';
 
 interface TopologyCanvasProps {
   state: LiveCutoverState;
@@ -18,6 +19,7 @@ function replicaLaneY(index: number, total: number): number {
 function compactReplicaMetric(metricText: string, phase: string): string {
   if (phase === 'faulted') return 'RST';
   if (phase === 'hibernated') return '0 MiB';
+  if (metricText.startsWith('0 ')) return '0';
   if (metricText.includes('->')) {
     const match = metricText.match(/(\d+)\s*->\s*(\d+)/);
     return match ? `${match[1]}\u2192${match[2]}` : 'drain';
@@ -33,22 +35,28 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
   const visibleReplicas = state.replicas.slice(0, 4);
   const totalInFlight = visibleReplicas.reduce((sum, r) => sum + r.inFlight, 0);
   const hasFault = visibleReplicas.some((r) => r.barTone === 'crimson' || r.phase === 'faulted');
-  const hasDrain = visibleReplicas.some((r) => r.phase === 'draining');
+  const drainingReplica = visibleReplicas.find((r) => r.phase === 'draining');
   const transportName = transport === 'direct_overlay' ? 'DirectOverlay' : 'InsideTunnel';
 
   const nodeHeight = visibleReplicas.length >= 4 ? 28 : 32;
 
   const statusTone: 'primary' | 'amber' | 'crimson' = isStock || hasFault
     ? 'crimson'
-    : hasDrain
+    : drainingReplica
       ? 'amber'
       : 'primary';
 
   const statusSummary = isStock
-    ? 'Crimson TCP RST drops'
-    : hasDrain
-      ? 'Unbroken emerald flow, amber drain'
-      : 'Unbroken emerald flow';
+    ? 'Ungraceful swap (TCP RST)'
+    : hasFault
+      ? 'Replica fault isolated'
+      : drainingReplica
+        ? `Draining ${drainingReplica.revision} (${state.sluiceDroppedStreams} drops)`
+        : `Hitless steady (${state.sluiceDroppedStreams} drops)`;
+
+  const hubSubtitle = isStock
+    ? 'Stateless eBPF DNAT'
+    : `ArcSwap v1 ${state.v1Weight}% / v2 ${state.v2Weight}%`;
 
   const hubStatusText =
     state.holdGateQueued > 0
@@ -57,17 +65,20 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
         ? 'No GOAWAY drain'
         : `${state.sluiceDroppedStreams} dropped streams`;
 
+  const hubStatusTone: 'primary' | 'amber' | 'crimson' =
+    state.holdGateQueued > 0 ? 'amber' : isStock ? 'crimson' : 'primary';
+
   const hubStatusFill =
-    state.holdGateQueued > 0
+    hubStatusTone === 'amber'
       ? 'var(--color-amber-tint)'
-      : isStock
+      : hubStatusTone === 'crimson'
         ? 'var(--color-crimson-tint)'
         : 'var(--color-primary-tint)';
 
   const hubStatusInk =
-    state.holdGateQueued > 0
+    hubStatusTone === 'amber'
       ? 'var(--color-amber-ink)'
-      : isStock
+      : hubStatusTone === 'crimson'
         ? 'var(--color-crimson-ink)'
         : 'var(--color-primary-ink)';
 
@@ -86,9 +97,11 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
         </div>
 
         <div className="topology-bar-right">
-          <span className="topology-inflight mono tabular">
-            Active streams <RollingNumber value={totalInFlight} />
-          </span>
+          {!isStock ? (
+            <span className="topology-inflight mono tabular">
+              HoldGate <RollingNumber value={state.holdGateQueued} /> queued
+            </span>
+          ) : null}
           <button
             type="button"
             className="btn-topology-toggle btn-press-sm"
@@ -99,6 +112,7 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
         </div>
       </div>
 
+      {/* Desktop horizontal SVG topology (> 640px) */}
       <svg
         className="topology-diagram"
         viewBox="0 0 692 144"
@@ -197,9 +211,7 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
             fontSize="11"
             className="mono"
           >
-            {isStock
-              ? 'Abrupt backend swap'
-              : `ArcSwap v1 ${state.v1Weight}% / v2 ${state.v2Weight}%`}
+            {hubSubtitle}
           </text>
 
           {/* Status Pill Inside Router Hub */}
@@ -230,7 +242,10 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
           const topY = cy - nodeHeight / 2;
           const isFaulted = replica.barTone === 'crimson' || replica.phase === 'faulted';
           const isDraining = replica.barTone === 'amber' || replica.phase === 'draining';
-          const isMuted = replica.barTone === 'muted' || replica.phase === 'hibernated';
+          const isMuted =
+            replica.barTone === 'muted' ||
+            replica.phase === 'hibernated' ||
+            replica.phase === 'warming';
 
           const pathD = `M 392 72 C 424 72, 446 ${cy}, 490 ${cy}`;
 
@@ -342,11 +357,10 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                   fill="none"
                   stroke={laneStroke}
                   strokeWidth="1.5"
-                  strokeDasharray="2 4"
+                  strokeDasharray="3 4"
                 />
               ) : (
                 <>
-                  {/* Continuous Unbroken Emerald Base Track */}
                   <path
                     d={pathD}
                     fill="none"
@@ -354,7 +368,6 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
                     strokeOpacity="0.34"
                     strokeWidth="2.5"
                   />
-                  {/* Flowing Emerald Packet Pulses */}
                   <path
                     d={pathD}
                     fill="none"
@@ -408,6 +421,61 @@ export function TopologyCanvas({ state, transport }: TopologyCanvasProps) {
           );
         })}
       </svg>
+
+      {/* Mobile stacked topology (<= 640px, >= 12px readable text) */}
+      <div className="topology-mobile" aria-hidden="true">
+        <div className="topo-mobile-card">
+          <div className="topo-mobile-row">
+            <span className="topo-mobile-title">Ingress clients</span>
+            <span
+              className="topo-mobile-metric mono tabular"
+              data-tone={isStock ? 'crimson' : 'primary'}
+            >
+              {totalInFlight} active streams
+            </span>
+          </div>
+          <span className="topo-mobile-sub mono">h2c / gRPC / WS</span>
+        </div>
+
+        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} />
+
+        <div className="topo-mobile-card topo-mobile-hub" data-tone={isStock ? 'crimson' : 'primary'}>
+          <div className="topo-mobile-row">
+            <span className="topo-mobile-title">
+              {isStock ? 'Stock vx route' : `Sluice ${transportName}`}
+            </span>
+            <span className="topo-mobile-pill mono" data-tone={hubStatusTone}>
+              {hubStatusText}
+            </span>
+          </div>
+          <span className="topo-mobile-sub mono">{hubSubtitle}</span>
+        </div>
+
+        <div className="topo-mobile-arrow" data-tone={isStock ? 'crimson' : 'primary'} />
+
+        <div className="topo-mobile-replicas">
+          {visibleReplicas.map((replica) => {
+            const metricLabel = compactReplicaMetric(replica.metricText, replica.phase);
+            return (
+              <div
+                key={`mob-${replica.id}`}
+                className="topo-mobile-replica"
+                data-tone={replica.barTone}
+              >
+                <span className="topo-mobile-replica-id mono">
+                  <StatusMark tone={replica.barTone} />
+                  <span>
+                    {replica.revision} {replica.id}
+                  </span>
+                </span>
+                <span className="topo-mobile-replica-val mono tabular" data-tone={replica.barTone}>
+                  {metricLabel}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
