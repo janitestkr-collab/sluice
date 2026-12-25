@@ -78,19 +78,21 @@ cmd_build() {
 }
 
 # Single-node Virtax v0.1.20 datapath interface visibility:
-#   - vx-ing:      carries plain IPv4/TCP return frames (and VM-emitted RSTs rewritten
-#                  to src=HOST_ADDR:stock_port) exiting vx-ingress after back_out.
-#                  (Inbound PublicPort SYNs from helper VMs enter vx-ing0 directly via
-#                  handed_across -> bpf_redirect_peer(vx-ing), and transit vx-ing
-#                  encapsulated in Geneve UDP/6081.)
-#   - virtax-net0: carries DirectOverlay host <-> VM :8080 TCP frames (and worker
-#                  direct-return frames when AnswersLeave::FromWorker is active).
-#   - lo (opt):    carries Phase B client <-> sluiced loopback proxy :18090 TCP frames
-#                  when --include-loopback or SLUICE_EBPF_INCLUDE_LOOPBACK=1 is set.
+#   - vx-ing:         carries plain IPv4/TCP return frames for external callers exiting
+#                     vx-ingress after back_out. (Helper-VM 10.64.x.z traffic transits
+#                     vx-ing encapsulated in Geneve UDP/6082.)
+#   - virtax-net-tun: COLLECT_METADATA Geneve device exposing unwrapped inner Ethernet
+#                     + IPv4/TCP frames on both ingress (src=HOST_ADDR:stock_port RSTs
+#                     -> helper VM) and egress (src=backend:8080 RSTs -> ingress) before
+#                     from_other_hosts (Order::Last).
+#   - virtax-net0:    carries DirectOverlay host <-> VM :8080 TCP frames (and worker
+#                     direct-return frames when AnswersLeave::FromWorker is active).
+#   - lo (opt):       carries Phase B client <-> sluiced loopback proxy :18090 TCP frames
+#                     when --include-loopback or SLUICE_EBPF_INCLUDE_LOOPBACK=1 is set.
 detect_virtax_ifaces() {
   local include_loopback="${1:-${SLUICE_EBPF_INCLUDE_LOOPBACK:-0}}"
   local detected=()
-  for candidate in vx-ing virtax-net0; do
+  for candidate in vx-ing virtax-net0 virtax-net-tun; do
     if ip link show dev "${candidate}" >/dev/null 2>&1; then
       detected+=("${candidate}")
     fi
@@ -1355,7 +1357,8 @@ EOF
       },
       observer: ($attach + {
         datapath_notes: {
-          "vx-ing": "Observes plain IPv4/TCP return frames and VM-emitted RSTs rewritten to src=HOST_ADDR:stock_port after back_out.",
+          "vx-ing": "Observes plain IPv4/TCP return frames for external callers after back_out (helper-VM 10.64.x.z traffic crosses vx-ing wrapped in Geneve UDP/6082).",
+          "virtax-net-tun": "COLLECT_METADATA Geneve device observing unwrapped inner IPv4/TCP frames and helper-VM PublicPort RSTs (src=HOST_ADDR:stock_port / src=backend:8080) before from_other_hosts.",
           "virtax-net0": "Observes DirectOverlay host<->VM :8080 TCP frames and worker direct returns.",
           "lo": "Observes Phase B client<->sluiced loopback proxy :18090 TCP frames when attached."
         }
