@@ -8,6 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PIN_DIR="${SLUICE_EBPF_PIN_DIR:-/sys/fs/bpf/sluice}"
+RUN_DIR="${SLUICE_EBPF_RUN_DIR:-/run/sluice-ebpf}"
 BPF_OBJ="${SCRIPT_DIR}/sluice_rst_obs.bpf.o"
 LOADER_BIN="${SCRIPT_DIR}/sluice-ebpf"
 RESULTS_DIR="${RESULTS_DIR:-${REPO_ROOT}/results}"
@@ -33,6 +34,9 @@ require_linux() {
 ensure_build_tools() {
   local missing=()
   command -v clang >/dev/null 2>&1 || missing+=(clang)
+  if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+    missing+=(gcc)
+  fi
   command -v make >/dev/null 2>&1 || missing+=(make)
   if ! command -v bpftool >/dev/null 2>&1; then
     missing+=(bpftool)
@@ -43,7 +47,7 @@ ensure_build_tools() {
   if (( ${#missing[@]} > 0 )); then
     log "Installing eBPF build/runtime packages: ${missing[*]}"
     sudo apt-get update -qq
-    sudo apt-get install -y -qq clang llvm make libbpf-dev libelf-dev zlib1g-dev \
+    sudo apt-get install -y -qq clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev \
       linux-libc-dev iproute2 jq || true
     if ! command -v bpftool >/dev/null 2>&1; then
       sudo apt-get install -y -qq bpftool 2>/dev/null \
@@ -59,15 +63,34 @@ cmd_build() {
   log "Compiling sluice_rst_obs.bpf.o via clang -O2 -g -target bpf"
   make -C "${SCRIPT_DIR}" bpf
   if [[ -f /usr/include/bpf/libbpf.h ]]; then
-    log "Compiling userspace TCX loader sluice-ebpf"
-    make -C "${SCRIPT_DIR}" loader || log "sluice-ebpf build skipped; will fall back to bpftool"
+    local cc_bin="cc"
+    if ! command -v cc >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
+      cc_bin="gcc"
+    fi
+    if command -v "${cc_bin}" >/dev/null 2>&1; then
+      log "Compiling userspace TCX loader sluice-ebpf (CC=${cc_bin})"
+      make -C "${SCRIPT_DIR}" CC="${cc_bin}" loader || log "sluice-ebpf build skipped; will use bpftool TCX"
+    else
+      log "Neither cc nor gcc found; skipping sluice-ebpf loader build"
+    fi
   fi
   [[ -f "${BPF_OBJ}" ]] || die "Failed to build ${BPF_OBJ}"
 }
 
+# Single-node Virtax v0.1.20 datapath interface visibility:
+#   - vx-ing:      carries plain IPv4/TCP return frames (and VM-emitted RSTs rewritten
+#                  to src=HOST_ADDR:stock_port) exiting vx-ingress after back_out.
+#                  (Inbound PublicPort SYNs from helper VMs enter vx-ing0 directly via
+#                  handed_across -> bpf_redirect_peer(vx-ing), and transit vx-ing
+#                  encapsulated in Geneve UDP/6081.)
+#   - virtax-net0: carries DirectOverlay host <-> VM :8080 TCP frames (and worker
+#                  direct-return frames when AnswersLeave::FromWorker is active).
+#   - lo (opt):    carries Phase B client <-> sluiced loopback proxy :18090 TCP frames
+#                  when --include-loopback or SLUICE_EBPF_INCLUDE_LOOPBACK=1 is set.
 detect_virtax_ifaces() {
+  local include_loopback="${1:-${SLUICE_EBPF_INCLUDE_LOOPBACK:-0}}"
   local detected=()
-  for candidate in virtax-net0 vx-ing; do
+  for candidate in vx-ing virtax-net0; do
     if ip link show dev "${candidate}" >/dev/null 2>&1; then
       detected+=("${candidate}")
     fi
@@ -89,26 +112,54 @@ detect_virtax_ifaces() {
     fi
   fi
 
+  if [[ "${include_loopback}" == "1" ]] && ip link show dev lo >/dev/null 2>&1; then
+    detected+=("lo")
+  fi
+
   (( ${#detected[@]} > 0 )) || die "No Virtax or primary network interface found; pass --iface <dev>"
   printf '%s\n' "${detected[@]}"
 }
 
+append_iface_unique() {
+  local candidate="$1"
+  local existing
+  for existing in "${ifaces[@]:-}"; do
+    if [[ "${existing}" == "${candidate}" ]]; then
+      return 0
+    fi
+  done
+  ifaces+=("${candidate}")
+}
+
 cmd_detach() {
   require_linux
-  local mode_file="${PIN_DIR}/.attach-mode"
-  local ifaces_file="${PIN_DIR}/.attach-ifaces"
+  while (( $# > 0 )); do
+    case "$1" in
+      --pin-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--pin-dir requires a path"
+        PIN_DIR="$1"
+        ;;
+      --run-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--run-dir requires a path"
+        RUN_DIR="$1"
+        ;;
+      *)
+        die "Unknown detach option: $1"
+        ;;
+    esac
+    shift
+  done
+
+  local mode_file="${RUN_DIR}/attach-mode"
+  local ifaces_file="${RUN_DIR}/attach-ifaces"
   local mode=""
   if [[ -f "${mode_file}" ]]; then
     mode="$(cat "${mode_file}" 2>/dev/null || true)"
   fi
 
-  if [[ "${mode}" == "tc_clsact" ]] && [[ -f "${ifaces_file}" ]]; then
-    while IFS= read -r dev; do
-      [[ -n "${dev}" ]] || continue
-      sudo tc filter del dev "${dev}" ingress prio 1 handle 1 bpf 2>/dev/null || true
-      sudo tc filter del dev "${dev}" egress prio 1 handle 1 bpf 2>/dev/null || true
-    done < "${ifaces_file}"
-  elif [[ "${mode}" == "bpftool_tcx" ]] && [[ -f "${ifaces_file}" ]]; then
+  if [[ "${mode}" == "bpftool_tcx" ]] && [[ -f "${ifaces_file}" ]]; then
     while IFS= read -r dev; do
       [[ -n "${dev}" ]] || continue
       sudo bpftool net detach tcx_ingress dev "${dev}" 2>/dev/null || true
@@ -119,29 +170,38 @@ cmd_detach() {
   if [[ -x "${LOADER_BIN}" ]]; then
     sudo "${LOADER_BIN}" detach --pin-dir "${PIN_DIR}" >/dev/null 2>&1 || true
   fi
-  sudo rm -rf "${PIN_DIR}"
-  printf '{"detached":true,"pin_dir":"%s"}\n' "${PIN_DIR}"
+  sudo rm -rf "${PIN_DIR}" "${RUN_DIR}"
+  printf '{"detached":true,"pin_dir":"%s","run_dir":"%s"}\n' "${PIN_DIR}" "${RUN_DIR}"
 }
 
 cmd_attach() {
   require_linux
   local ifaces=()
   local ingress_only=0
+  local include_loopback="${SLUICE_EBPF_INCLUDE_LOOPBACK:-0}"
 
   while (( $# > 0 )); do
     case "$1" in
       --iface)
         shift
         [[ $# -gt 0 ]] || die "--iface requires a device name"
-        ifaces+=("$1")
+        append_iface_unique "$1"
         ;;
       --pin-dir)
         shift
         [[ $# -gt 0 ]] || die "--pin-dir requires a path"
         PIN_DIR="$1"
         ;;
+      --run-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--run-dir requires a path"
+        RUN_DIR="$1"
+        ;;
       --ingress-only)
         ingress_only=1
+        ;;
+      --include-loopback)
+        include_loopback=1
         ;;
       *)
         die "Unknown attach option: $1"
@@ -156,8 +216,10 @@ cmd_attach() {
 
   if (( ${#ifaces[@]} == 0 )); then
     while IFS= read -r dev; do
-      ifaces+=("${dev}")
-    done < <(detect_virtax_ifaces)
+      append_iface_unique "${dev}"
+    done < <(detect_virtax_ifaces "${include_loopback}")
+  elif [[ "${include_loopback}" == "1" ]] && ip link show dev lo >/dev/null 2>&1; then
+    append_iface_unique "lo"
   fi
 
   # Ensure bpffs is mounted at /sys/fs/bpf.
@@ -165,9 +227,9 @@ cmd_attach() {
     sudo mount -t bpf bpf /sys/fs/bpf
   fi
 
-  # Clean any prior Sluice pins before attaching fresh read-only links.
-  cmd_detach >/dev/null 2>&1 || true
-  sudo mkdir -p "${PIN_DIR}"
+  # Clean any prior Sluice pins and state metadata before attaching fresh read-only TCX links.
+  cmd_detach --pin-dir "${PIN_DIR}" --run-dir "${RUN_DIR}" >/dev/null 2>&1 || true
+  sudo mkdir -p "${PIN_DIR}" "${RUN_DIR}"
 
   # Path 1: Preferred libbpf TCX link loader (`BPF_F_BEFORE` = Order::First, isolated bpf_link).
   if [[ -x "${LOADER_BIN}" ]]; then
@@ -180,34 +242,44 @@ cmd_attach() {
     fi
     local out
     if out="$(sudo "${LOADER_BIN}" "${args[@]}")"; then
-      printf 'sluice_ebpf_tcx\n' | sudo tee "${PIN_DIR}/.attach-mode" >/dev/null
-      printf '%s\n' "${ifaces[@]}" | sudo tee "${PIN_DIR}/.attach-ifaces" >/dev/null
+      printf 'sluice_ebpf_tcx\n' | sudo tee "${RUN_DIR}/attach-mode" >/dev/null
+      printf '%s\n' "${ifaces[@]}" | sudo tee "${RUN_DIR}/attach-ifaces" >/dev/null
       printf '%s\n' "${out}"
       return 0
     fi
-    log "sluice-ebpf TCX link attach failed; falling back to bpftool / tc"
+    log "sluice-ebpf TCX link attach failed; falling back to bpftool TCX"
     sudo rm -rf "${PIN_DIR}"
     sudo mkdir -p "${PIN_DIR}"
   fi
 
   # Path 2: bpftool prog loadall + TCX prepend (Order::First).
+  # Unpinned legacy `tc clsact` fallback is intentionally absent: Linux >= 6.6 TCX
+  # with pinned maps is required for deterministic counter reads and clean detachment.
   if command -v bpftool >/dev/null 2>&1; then
     if sudo bpftool prog loadall "${BPF_OBJ}" "${PIN_DIR}" pinmaps "${PIN_DIR}" 2>/dev/null; then
       local bpftool_ok=1
+      local attached_in=()
+      local attached_eg=()
       for dev in "${ifaces[@]}"; do
         if ! sudo bpftool net attach tcx_ingress pinned "${PIN_DIR}/sluice_rst_ingress" dev "${dev}" prepend 2>/dev/null; then
           bpftool_ok=0
           break
         fi
+        attached_in+=("${dev}")
         if (( ingress_only == 0 )); then
-          sudo bpftool net attach tcx_egress pinned "${PIN_DIR}/sluice_rst_egress" dev "${dev}" prepend 2>/dev/null || true
+          if ! sudo bpftool net attach tcx_egress pinned "${PIN_DIR}/sluice_rst_egress" dev "${dev}" prepend 2>/dev/null; then
+            bpftool_ok=0
+            break
+          fi
+          attached_eg+=("${dev}")
         fi
       done
       if (( bpftool_ok == 1 )); then
-        printf 'bpftool_tcx\n' | sudo tee "${PIN_DIR}/.attach-mode" >/dev/null
-        printf '%s\n' "${ifaces[@]}" | sudo tee "${PIN_DIR}/.attach-ifaces" >/dev/null
+        printf 'bpftool_tcx\n' | sudo tee "${RUN_DIR}/attach-mode" >/dev/null
+        printf '%s\n' "${ifaces[@]}" | sudo tee "${RUN_DIR}/attach-ifaces" >/dev/null
         jq -n \
           --arg pin_dir "${PIN_DIR}" \
+          --arg run_dir "${RUN_DIR}" \
           --argjson ifaces "$(printf '%s\n' "${ifaces[@]}" | jq -R . | jq -s .)" \
           --argjson egress "$( (( ingress_only == 0 )) && echo true || echo false )" \
           '{
@@ -216,6 +288,7 @@ cmd_attach() {
             mode: "tcx_prepend",
             order: "Order::First",
             pin_dir: $pin_dir,
+            run_dir: $run_dir,
             stats_map: ($pin_dir + "/sluice_rst_stats"),
             global_map: ($pin_dir + "/sluice_rst_global"),
             ingress: true,
@@ -224,36 +297,18 @@ cmd_attach() {
           }'
         return 0
       fi
+      # Roll back any partially attached bpftool TCX links on multi-iface error.
+      for dev in "${attached_in[@]:-}"; do
+        [[ -n "${dev}" ]] && sudo bpftool net detach tcx_ingress dev "${dev}" 2>/dev/null || true
+      done
+      for dev in "${attached_eg[@]:-}"; do
+        [[ -n "${dev}" ]] && sudo bpftool net detach tcx_egress dev "${dev}" 2>/dev/null || true
+      done
     fi
-    sudo rm -rf "${PIN_DIR}"
-    sudo mkdir -p "${PIN_DIR}"
+    sudo rm -rf "${PIN_DIR}" "${RUN_DIR}"
   fi
 
-  # Path 3: Legacy clsact tc ingress/egress prio 1 fallback.
-  command -v tc >/dev/null 2>&1 || die "Neither sluice-ebpf, bpftool, nor tc succeeded"
-  for dev in "${ifaces[@]}"; do
-    sudo tc qdisc replace dev "${dev}" clsact
-    sudo tc filter replace dev "${dev}" ingress prio 1 handle 1 bpf da obj "${BPF_OBJ}" sec tcx/ingress
-    if (( ingress_only == 0 )); then
-      sudo tc filter replace dev "${dev}" egress prio 1 handle 1 bpf da obj "${BPF_OBJ}" sec tcx/egress
-    fi
-  done
-  printf 'tc_clsact\n' | sudo tee "${PIN_DIR}/.attach-mode" >/dev/null
-  printf '%s\n' "${ifaces[@]}" | sudo tee "${PIN_DIR}/.attach-ifaces" >/dev/null
-  jq -n \
-    --arg pin_dir "${PIN_DIR}" \
-    --argjson ifaces "$(printf '%s\n' "${ifaces[@]}" | jq -R . | jq -s .)" \
-    --argjson egress "$( (( ingress_only == 0 )) && echo true || echo false )" \
-    '{
-      attached: true,
-      loader: "tc",
-      mode: "clsact_prio1",
-      order: "Order::First",
-      pin_dir: $pin_dir,
-      ingress: true,
-      egress: $egress,
-      interfaces: $ifaces
-    }'
+  die "TCX eBPF attach failed via both sluice-ebpf and bpftool (Linux kernel >= 6.6 TCX with pinned maps is required)"
 }
 
 port_to_le32_key() {
@@ -446,6 +501,7 @@ cmd_proof() {
   local created_machines=()
   local created_disks=()
   local created_net=""
+  local sluice_svc_name="ebpf-hitless"
 
   cleanup_proof() {
     set +e
@@ -468,6 +524,12 @@ cmd_proof() {
       vx disk unpin "${d}" >/dev/null 2>&1 || true
       vx disk remove "${d}" >/dev/null 2>&1 || true
     done
+    # Sweep any unused disks created internally by sluiced for this service.
+    while IFS= read -r leftover_disk; do
+      [[ -n "${leftover_disk}" ]] || continue
+      vx disk unpin "${leftover_disk}" >/dev/null 2>&1 || true
+      vx disk remove "${leftover_disk}" >/dev/null 2>&1 || true
+    done < <(vx disk list --json 2>/dev/null | jq -r --arg svc "${sluice_svc_name}" '.disks[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
     if [[ -n "${created_net}" ]]; then
       vx network remove "${created_net}" >/dev/null 2>&1 || true
     fi
@@ -475,8 +537,12 @@ cmd_proof() {
   }
   trap cleanup_proof EXIT
 
-  # Build minimal zero-dependency Go h2c gRPC helper for Port.{Allocate,Point,Release}
-  # and sustained keep-alive HTTP client driver against both stock PublicPort and Sluice proxy.
+  # Build minimal zero-dependency Go helpers:
+  #   - port-rpc:  h2c gRPC client for Port.{Allocate,Point,Release}
+  #   - backend:   tiny /health + /slow HTTP/1.1 workload for v1/v2 VMs (:8080)
+  #   - helper-vm: runs INSIDE a 3rd Virtax VM (:8089 control) so Phase A PublicPort
+  #                traffic traverses handed_across -> vx-ingress -> backend VM cleanly
+  #   - loadgen:   host-side keep-alive HTTP/1.1 driver for Phase B sluiced proxy (:18090)
   cat > "${tmp_dir}/go.mod" <<'EOF'
 module ebpfproof
 go 1.24
@@ -727,26 +793,210 @@ func main() {
 }
 EOF
 
+  cat > "${tmp_dir}/helper_vm.go" <<'EOF'
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type startReq struct {
+	URL         string `json:"url"`
+	DurationSec int    `json:"duration_sec"`
+	Workers     int    `json:"workers"`
+}
+
+type helperRun struct {
+	cancel  context.CancelFunc
+	doneCh  chan struct{}
+	ok      atomic.Uint64
+	errs    atomic.Uint64
+	rstErrs atomic.Uint64
+}
+
+func (r *helperRun) snapshot(done bool) map[string]any {
+	return map[string]any{
+		"done":                done,
+		"ok":                  r.ok.Load(),
+		"errors":              r.errs.Load(),
+		"client_reset_errors": r.rstErrs.Load(),
+	}
+}
+
+func isResetErr(msg string) bool {
+	for _, needle := range []string{"reset by peer", "EOF", "broken pipe", "closed"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func main() {
+	var mu sync.Mutex
+	var active *helperRun
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"role":"public-port-loadgen-helper"}`)
+	})
+
+	mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		var req startReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.URL == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid start request"}`)
+			return
+		}
+		if req.Workers <= 0 {
+			req.Workers = 8
+		}
+		if req.DurationSec <= 0 {
+			req.DurationSec = 15
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.DurationSec)*time.Second)
+		run := &helperRun{
+			cancel: cancel,
+			doneCh: make(chan struct{}),
+		}
+
+		mu.Lock()
+		if active != nil {
+			active.cancel()
+		}
+		active = run
+		mu.Unlock()
+
+		var wg sync.WaitGroup
+		for i := 0; i < req.Workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tr := &http.Transport{
+					MaxIdleConns:        4,
+					MaxIdleConnsPerHost: 4,
+					IdleConnTimeout:     30 * time.Second,
+					DialContext: (&net.Dialer{
+						Timeout:   2 * time.Second,
+						KeepAlive: 15 * time.Second,
+					}).DialContext,
+				}
+				client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+				for ctx.Err() == nil {
+					resp, err := client.Get(req.URL)
+					if err != nil {
+						run.errs.Add(1)
+						if isResetErr(err.Error()) {
+							run.rstErrs.Add(1)
+						}
+						continue
+					}
+					_, rerr := io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if rerr != nil || resp.StatusCode != http.StatusOK {
+						run.errs.Add(1)
+						if rerr != nil && isResetErr(rerr.Error()) {
+							run.rstErrs.Add(1)
+						}
+					} else {
+						run.ok.Add(1)
+					}
+				}
+			}()
+		}
+
+		go func() {
+			wg.Wait()
+			cancel()
+			close(run.doneCh)
+		}()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"started":true}`)
+	})
+
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		run := active
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if run == nil {
+			_, _ = io.WriteString(w, `{"done":false,"ok":0,"errors":0,"client_reset_errors":0}`)
+			return
+		}
+		done := false
+		select {
+		case <-run.doneCh:
+			done = true
+		default:
+		}
+		_ = json.NewEncoder(w).Encode(run.snapshot(done))
+	})
+
+	mux.HandleFunc("/stop", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		run := active
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if run == nil {
+			_, _ = io.WriteString(w, `{"done":true,"ok":0,"errors":0,"client_reset_errors":0}`)
+			return
+		}
+		run.cancel()
+		select {
+		case <-run.doneCh:
+		case <-time.After(10 * time.Second):
+		}
+		_ = json.NewEncoder(w).Encode(run.snapshot(true))
+	})
+
+	if err := http.ListenAndServe(":8089", mux); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+EOF
+
   cat > "${tmp_dir}/loadgen.go" <<'EOF'
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 func main() {
 	url := flag.String("url", "", "target URL")
-	durSec := flag.Int("duration", 5, "duration seconds")
+	durSec := flag.Int("duration", 20, "max duration seconds")
 	workers := flag.Int("workers", 8, "concurrent workers")
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	var okCount, errCount, rstErrCount atomic.Uint64
 	deadline := time.Now().Add(time.Duration(*durSec) * time.Second)
@@ -766,7 +1016,7 @@ func main() {
 				}).DialContext,
 			}
 			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
-			for time.Now().Before(deadline) {
+			for ctx.Err() == nil && time.Now().Before(deadline) {
 				resp, err := client.Get(*url)
 				if err != nil {
 					errCount.Add(1)
@@ -799,16 +1049,7 @@ func main() {
 
 func isResetErr(msg string) bool {
 	for _, needle := range []string{"reset by peer", "EOF", "broken pipe", "closed"} {
-		if contains(msg, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
+		if strings.Contains(msg, needle) {
 			return true
 		}
 	}
@@ -821,10 +1062,12 @@ EOF
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o port-rpc port_rpc.go
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o loadgen loadgen.go
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o backend backend.go
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o helper-vm helper_vm.go
+    chmod 0755 backend helper-vm
   )
 
-  # Push thin v1 & v2 OCI images to local registry:2.
-  local v1_img v2_img
+  # Push thin v1, v2, and helper-vm OCI images to local registry:2.
+  local v1_img v2_img helper_img
   for rev in v1 v2; do
     cat > "${tmp_dir}/Dockerfile.${rev}" <<EOF
 FROM scratch
@@ -845,15 +1088,31 @@ EOF
     fi
   done
 
-  log "Provisioning Virtax network and two KVM backend VMs (v1, v2)"
+  cat > "${tmp_dir}/Dockerfile.helper" <<'EOF'
+FROM scratch
+COPY helper-vm /helper-vm
+EXPOSE 8089
+ENTRYPOINT ["/helper-vm"]
+EOF
+  docker build --provenance=false -f "${tmp_dir}/Dockerfile.helper" \
+    -t "127.0.0.1:5000/sluice-ebpf-helper:v1" "${tmp_dir}" >/dev/null
+  docker push "127.0.0.1:5000/sluice-ebpf-helper:v1" >/dev/null
+  local helper_dig
+  helper_dig="$(docker inspect --format='{{index .RepoDigests 0}}' "127.0.0.1:5000/sluice-ebpf-helper:v1" | awk -F'@' '{print $2}')"
+  helper_img="${SLUICE_REGISTRY}/sluice-ebpf-helper@${helper_dig}"
+
+  log "Provisioning Virtax network, backend VMs (v1, v2), and Phase A helper VM"
   created_net="$(vx network create --name "sluice-ebpf-net-$$" --json | jq -r '.id')"
-  local disk_v1 disk_v2
+  local disk_v1 disk_v2 disk_helper
   disk_v1="$(vx disk from-image "${v1_img}" --credentials "${SLUICE_REGISTRY_CRED}" --name "sluice-ebpf-v1-$$" --json | jq -r '.id')"
   created_disks+=("${disk_v1}")
   disk_v2="$(vx disk from-image "${v2_img}" --credentials "${SLUICE_REGISTRY_CRED}" --name "sluice-ebpf-v2-$$" --json | jq -r '.id')"
   created_disks+=("${disk_v2}")
+  disk_helper="$(vx disk from-image "${helper_img}" --credentials "${SLUICE_REGISTRY_CRED}" --name "sluice-ebpf-helper-$$" --json | jq -r '.id')"
+  created_disks+=("${disk_helper}")
   vx disk wait "${disk_v1}" >/dev/null
   vx disk wait "${disk_v2}" >/dev/null
+  vx disk wait "${disk_helper}" >/dev/null
 
   local disk_v1_stock disk_v2_stock
   disk_v1_stock="$(vx disk copy "${disk_v1}" --name "sluice-ebpf-stock-v1-$$" --json | jq -r '.id')"
@@ -883,31 +1142,70 @@ EOF
     done
   done
 
-  # Attach passive read-only eBPF TCX observer (`Order::First`, returns TCX_NEXT).
-  local attach_meta
-  attach_meta="$(cmd_attach)"
-  log "Attached read-only eBPF TCX observer: ${attach_meta}"
-
-  # Phase A: Stock Virtax `Port.Point` (`vx port route`) cutover under live keep-alive HTTP streams.
+  # Allocate stock Virtax PublicPort targeting vm1:8080.
   local port_json stock_addr stock_port
   port_json="$("${tmp_dir}/port-rpc" allocate ports "${SLUICE_HOST_ADDR:-${VIRTAX_API}}" "${vm1_id}" 8080)"
   created_port="$(printf '%s' "${port_json}" | jq -r '.id')"
   stock_addr="$(printf '%s' "${port_json}" | jq -r '.address')"
   stock_port="$(printf '%s' "${port_json}" | jq -r '.port')"
   [[ -n "${created_port}" && "${stock_port}" != "0" ]] || die "Failed to allocate Virtax PublicPort"
-  log "Phase A (Stock vx port route): PublicPort ${created_port} at ${stock_addr}:${stock_port}"
 
-  local load_dur=$(( (CUTOVER_ROUNDS * 4) / 10 + 2 ))
-  if (( load_dur < 5 )); then
-    load_dur=5
+  # Launch 3rd helper Virtax VM whose egress permits HOST_ADDR:30000-32767 (and denies all other egress)
+  # so Phase A PublicPort traffic genuinely traverses handed_across -> vx-ingress -> backend VMs.
+  local vm3_json vm3_id vm3_ip
+  vm3_json="$(vx machine create "${disk_helper}" --name "ebpf-helper-$$" \
+    --cpus 1 --memory 256MiB \
+    --net "eth0=${created_net}" \
+    --egress "eth0=allow ${stock_addr}/32 tcp 30000-32767" \
+    --egress "eth0=deny 0.0.0.0/0" \
+    --wait --json)"
+  vm3_id="$(printf '%s' "${vm3_json}" | jq -r '.id')"
+  created_machines+=("${vm3_id}")
+  vm3_ip="$(printf '%s' "${vm3_json}" | jq -r '.. | objects | select(.address? != null and (.address | type) == "string") | .address' | head -n 1)"
+
+  local tries=0
+  until curl -fsS --max-time 1 "http://${vm3_ip}:8089/health" >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    (( tries <= 80 )) || die "Helper VM ${vm3_ip}:8089 never became healthy"
+    sleep 0.1
+  done
+
+  # Attach passive read-only eBPF TCX observer (`Order::First`, returns TCX_NEXT)
+  # across vx-ing, virtax-net0, and lo (for Phase B loopback proxy observation).
+  local include_lo="${SLUICE_EBPF_INCLUDE_LOOPBACK:-1}"
+  local attach_args=()
+  if [[ "${include_lo}" == "1" ]]; then
+    attach_args+=(--include-loopback)
   fi
+  local attach_meta
+  attach_meta="$(cmd_attach "${attach_args[@]}")"
+  log "Attached read-only eBPF TCX observer: ${attach_meta}"
 
+  # Phase A: Stock Virtax `Port.Point` (`vx port route`) cutover driven from 3rd helper VM.
+  log "Phase A (Stock vx port route): PublicPort ${created_port} at ${stock_addr}:${stock_port} driven from helper VM ${vm3_id} (${vm3_ip})"
+  local phase_a_max_dur=$(( CUTOVER_ROUNDS * 3 + 20 ))
   local snap_stock_before snap_stock_after
   snap_stock_before="$(cmd_read --port "${stock_port}" --port 8080)"
 
-  "${tmp_dir}/loadgen" -url "http://${stock_addr}:${stock_port}/slow" -duration "${load_dur}" -workers 8 > "${tmp_dir}/stock-load.json" &
-  local stock_load_pid=$!
-  sleep 0.4
+  curl -fsS -X POST "http://${vm3_ip}:8089/start" \
+    -H 'Content-Type: application/json' \
+    -d "$(jq -cn --arg url "http://${stock_addr}:${stock_port}/slow" --argjson dur "${phase_a_max_dur}" '{url: $url, duration_sec: $dur, workers: 8}')" >/dev/null
+
+  # Assert >0 live HTTP 200 responses through stock PublicPort BEFORE the first Port.Point flip.
+  local pre_flip_ok=0
+  tries=0
+  while (( tries < 80 )); do
+    local st_json
+    st_json="$(curl -fsS --max-time 2 "http://${vm3_ip}:8089/status" 2>/dev/null || echo '{}')"
+    pre_flip_ok="$(printf '%s' "${st_json}" | jq -r '.ok // 0')"
+    if (( pre_flip_ok > 0 )); then
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  (( pre_flip_ok > 0 )) || die "Phase A helper VM received 0 HTTP 200 responses from stock PublicPort ${stock_addr}:${stock_port} before first Port.Point flip"
+  log "Phase A pre-flip check passed: helper VM recorded ${pre_flip_ok} HTTP 200 responses via ${stock_addr}:${stock_port}"
 
   for (( i = 0; i < CUTOVER_ROUNDS; i++ )); do
     local target="${vm2_id}"
@@ -917,11 +1215,12 @@ EOF
     "${tmp_dir}/port-rpc" point "${created_port}" "${target}" 8080
     sleep 0.35
   done
-  wait "${stock_load_pid}" || true
 
+  local stock_load_json
+  stock_load_json="$(curl -fsS -X POST --max-time 15 "http://${vm3_ip}:8089/stop")"
   snap_stock_after="$(cmd_read --port "${stock_port}" --port 8080)"
-  local stock_load_json stock_ebpf_pub stock_ebpf_app
-  stock_load_json="$(cat "${tmp_dir}/stock-load.json")"
+
+  local stock_ebpf_pub stock_ebpf_app
   stock_ebpf_pub="$(diff_ebpf_port "${snap_stock_before}" "${snap_stock_after}" "${stock_port}")"
   stock_ebpf_app="$(diff_ebpf_port "${snap_stock_before}" "${snap_stock_after}" 8080)"
 
@@ -937,7 +1236,7 @@ EOF
     >"${tmp_dir}/sluiced.log" 2>&1 &
   sluiced_pid=$!
 
-  local tries=0
+  tries=0
   until curl -fsS --max-time 1 "http://127.0.0.1:${api_port}/v1/health" >/dev/null 2>&1; do
     tries=$((tries + 1))
     (( tries <= 80 )) || die "sluiced did not become healthy on :${api_port}"
@@ -945,21 +1244,21 @@ EOF
   done
 
   "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" up \
-    --service ebpf-hitless \
+    --service "${sluice_svc_name}" \
     --app-port 8080 \
     --network "${created_net}" \
     --listen-port "${proxy_port}" \
     --protocol http1 >/dev/null
 
-  "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" deploy ebpf-hitless \
+  "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" deploy "${sluice_svc_name}" \
     --revision v1 --disk "${disk_v1}" --replicas 1 --cpus 1 --memory-mib 256 >/dev/null
-  "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" deploy ebpf-hitless \
+  "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" deploy "${sluice_svc_name}" \
     --revision v2 --disk "${disk_v2}" --replicas 1 --no-cutover --cpus 1 --memory-mib 256 >/dev/null
 
   # Track sluiced-created machines for guaranteed cleanup.
   while IFS= read -r mid; do
     [[ -n "${mid}" ]] && created_machines+=("${mid}")
-  done < <(curl -fsS "http://127.0.0.1:${api_port}/v1/services/ebpf-hitless" | jq -r '.replicas[].id')
+  done < <(curl -fsS "http://127.0.0.1:${api_port}/v1/services/${sluice_svc_name}" | jq -r '.replicas[].id')
 
   # Wait for both Sluice-managed backend VMs to serve /health on overlay before starting Phase B.
   while IFS= read -r rip; do
@@ -970,25 +1269,28 @@ EOF
       (( tries <= 120 )) || die "Sluice replica ${rip}:8080 never became healthy"
       sleep 0.15
     done
-  done < <(curl -fsS "http://127.0.0.1:${api_port}/v1/services/ebpf-hitless" | jq -r '.replicas[].overlay_ip')
+  done < <(curl -fsS "http://127.0.0.1:${api_port}/v1/services/${sluice_svc_name}" | jq -r '.replicas[].overlay_ip')
 
   log "Phase B (Sluice Hitless): running ${CUTOVER_ROUNDS} rolling cutovers via sluiced on 127.0.0.1:${proxy_port}"
+  local phase_b_max_dur=$(( CUTOVER_ROUNDS * 3 + 20 ))
   local snap_sluice_before snap_sluice_after
   snap_sluice_before="$(cmd_read --port "${proxy_port}" --port 8080)"
 
-  "${tmp_dir}/loadgen" -url "http://127.0.0.1:${proxy_port}/slow" -duration "${load_dur}" -workers 8 > "${tmp_dir}/sluice-load.json" &
+  "${tmp_dir}/loadgen" -url "http://127.0.0.1:${proxy_port}/slow" -duration "${phase_b_max_dur}" -workers 8 > "${tmp_dir}/sluice-load.json" &
   local sluice_load_pid=$!
-  sleep 0.4
+  sleep 0.5
 
   for (( i = 0; i < CUTOVER_ROUNDS; i++ )); do
     local target_rev="v2"
     if (( i % 2 == 1 )); then
       target_rev="v1"
     fi
-    "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" cutover ebpf-hitless \
+    "${SLUICE_CLI_BIN}" --api "http://127.0.0.1:${api_port}" cutover "${sluice_svc_name}" \
       --to "${target_rev}" --keep-old >/dev/null
     sleep 0.35
   done
+
+  kill -TERM "${sluice_load_pid}" >/dev/null 2>&1 || true
   wait "${sluice_load_pid}" || true
 
   snap_sluice_after="$(cmd_read --port "${proxy_port}" --port 8080)"
@@ -997,15 +1299,25 @@ EOF
   sluice_ebpf_proxy="$(diff_ebpf_port "${snap_sluice_before}" "${snap_sluice_after}" "${proxy_port}")"
   sluice_ebpf_app="$(diff_ebpf_port "${snap_sluice_before}" "${snap_sluice_after}" 8080)"
 
-  local stock_kernel_rst sluice_kernel_rst sluice_client_errs passed
+  # Strictly attribute RST counts to observed service ports (never global_rst_delta).
+  local stock_kernel_rst sluice_kernel_rst sluice_client_errs sluice_ok
+  local sluice_proxy_tcp sluice_app_tcp passed
   stock_kernel_rst="$(jq -n --argjson pub "${stock_ebpf_pub}" --argjson app "${stock_ebpf_app}" \
-    '[($pub.rst_total // 0), ($app.rst_total // 0), ($pub.global_rst_delta // 0)] | max')"
+    '($pub.rst_total // 0) + ($app.rst_total // 0)')"
   sluice_kernel_rst="$(jq -n --argjson prx "${sluice_ebpf_proxy}" --argjson app "${sluice_ebpf_app}" \
     '($app.rst_total // 0) + ($prx.rst_total // 0)')"
   sluice_client_errs="$(printf '%s' "${sluice_load_json}" | jq '.errors')"
+  sluice_ok="$(printf '%s' "${sluice_load_json}" | jq '.ok')"
+  sluice_proxy_tcp="$(printf '%s' "${sluice_ebpf_proxy}" | jq '.tcp_packets // 0')"
+  sluice_app_tcp="$(printf '%s' "${sluice_ebpf_app}" | jq '.tcp_packets // 0')"
+
+  local proxy_obs_ok=1
+  if [[ "${include_lo}" == "1" ]] && (( sluice_proxy_tcp <= 0 )); then
+    proxy_obs_ok=0
+  fi
 
   passed="false"
-  if (( stock_kernel_rst > 0 && sluice_kernel_rst == 0 && sluice_client_errs == 0 )); then
+  if (( pre_flip_ok > 0 && stock_kernel_rst > 0 && sluice_kernel_rst == 0 && sluice_client_errs == 0 && sluice_ok > 0 && sluice_app_tcp > 0 && proxy_obs_ok == 1 )); then
     passed="true"
   fi
 
@@ -1015,9 +1327,12 @@ EOF
     --arg virtax_version "${VIRTAX_VERSION}" \
     --arg kernel "$(uname -r)" \
     --arg commit_sha "$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)" \
+    --arg helper_vm_id "${vm3_id}" \
+    --arg helper_vm_ip "${vm3_ip}" \
     --argjson cutover_rounds "${CUTOVER_ROUNDS}" \
     --argjson attach "${attach_meta}" \
     --argjson stock_port "${stock_port}" \
+    --argjson pre_flip_ok "${pre_flip_ok}" \
     --argjson proxy_port "${proxy_port}" \
     --argjson stock_load "${stock_load_json}" \
     --argjson stock_ebpf_pub "${stock_ebpf_pub}" \
@@ -1038,10 +1353,19 @@ EOF
         kernel_release: $kernel,
         commit_sha: $commit_sha
       },
-      observer: $attach,
+      observer: ($attach + {
+        datapath_notes: {
+          "vx-ing": "Observes plain IPv4/TCP return frames and VM-emitted RSTs rewritten to src=HOST_ADDR:stock_port after back_out.",
+          "virtax-net0": "Observes DirectOverlay host<->VM :8080 TCP frames and worker direct returns.",
+          "lo": "Observes Phase B client<->sluiced loopback proxy :18090 TCP frames when attached."
+        }
+      }),
       cutover_rounds: $cutover_rounds,
       stock_port_route: {
         public_port: $stock_port,
+        helper_vm_id: $helper_vm_id,
+        helper_vm_ip: $helper_vm_ip,
+        pre_flip_http_200: $pre_flip_ok,
         kernel_rst_frames: $stock_kernel_rst,
         ebpf_public_port_delta: $stock_ebpf_pub,
         ebpf_backend_8080_delta: $stock_ebpf_app,
@@ -1061,9 +1385,15 @@ EOF
       }
     }' > "${out_file}"
 
-  log "Wrote kernel eBPF TCP RST proof receipt to ${out_file} (passed=${passed}, stock_rst=${stock_kernel_rst}, sluice_rst=${sluice_kernel_rst})"
+  # Verify zero operator secret leakage into ebpf-rst-proof.json.
+  if grep -Fq "${VIRTAX_API_KEY}" "${out_file}"; then
+    rm -f "${out_file}"
+    die "VIRTAX_API_KEY leaked into ${out_file}"
+  fi
+
+  log "Wrote kernel eBPF TCP RST proof receipt to ${out_file} (passed=${passed}, pre_flip_ok=${pre_flip_ok}, stock_rst=${stock_kernel_rst}, sluice_rst=${sluice_kernel_rst})"
   cat "${out_file}"
-  [[ "${passed}" == "true" ]] || die "Kernel eBPF RST proof failed criteria (stock_rst=${stock_kernel_rst}, sluice_rst=${sluice_kernel_rst}, sluice_errs=${sluice_client_errs})"
+  [[ "${passed}" == "true" ]] || die "Kernel eBPF RST proof failed criteria (pre_flip_ok=${pre_flip_ok}, stock_rst=${stock_kernel_rst}, sluice_rst=${sluice_kernel_rst}, sluice_errs=${sluice_client_errs})"
 }
 
 usage() {
@@ -1071,11 +1401,11 @@ usage() {
 Usage: infra/ebpf/attach_rst_obs.sh <command> [options]
 
 Commands:
-  build                                        Compile sluice_rst_obs.bpf.o and sluice-ebpf
-  attach [--iface <dev> ...] [--ingress-only]  Attach read-only TCX observer at Order::First
-  read   [--port <port> ...]                   Read pinned per-CPU kernel RST/SYN/FIN counters as JSON
-  detach                                       Detach TCX links and remove /sys/fs/bpf/sluice
-  proof                                        Run live-KVM Stock vx port route vs. Sluice Hitless RST proof
+  build                                                             Compile sluice_rst_obs.bpf.o and sluice-ebpf
+  attach [--iface <dev> ...] [--ingress-only] [--include-loopback]  Attach read-only TCX observer at Order::First
+  read   [--port <port> ...]                                        Read pinned per-CPU kernel RST/SYN/FIN counters as JSON
+  detach [--pin-dir <dir>] [--run-dir <dir>]                        Detach TCX links and remove pins/runtime metadata
+  proof                                                             Run live-KVM Stock vx port route vs. Sluice Hitless RST proof
 EOF
 }
 

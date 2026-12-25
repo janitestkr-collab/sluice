@@ -16,7 +16,8 @@
  *
  * - rst_packets:   wire frames with tcp->rst == 1 targeting dst_port == key
  * - rst_from_port: wire frames with tcp->rst == 1 emitted from src_port == key
- *                  (captures backend/ingress-generated TCP RST responses)
+ *                  when src_port != dst_port (captures backend/ingress-generated
+ *                  TCP RST responses without double-counting sport == dport)
  */
 struct sluice_port_stats {
 	__u64 tcp_packets;

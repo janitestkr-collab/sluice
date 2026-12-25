@@ -158,7 +158,7 @@ server {
         default_type application/json;
         add_header X-Sluice-Workload "nginx-alpine" always;
         add_header X-Nginx-Revision "${rev}" always;
-        return 200 '{"workload":"nginx:alpine","revision":"${rev}","host":"$hostname"}\n';
+        return 200 '{"workload":"nginx:alpine","revision":"${rev}","host":"\$hostname"}\n';
     }
 
     # Stock ngx_http_core_module limit_rate (~1.5s live in-flight transfer per 96 KiB request).
@@ -209,6 +209,7 @@ EOF
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -217,20 +218,25 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 func main() {
 	baseURL := flag.String("base-url", "", "proxy base URL")
-	durationSec := flag.Int("duration", 10, "load duration seconds")
+	durationSec := flag.Int("duration", 60, "max safety load duration seconds")
 	fastWorkers := flag.Int("fast-workers", 8, "keep-alive fast HTTP workers")
 	streamWorkers := flag.Int("stream-workers", 4, "slow /stream integrity workers")
 	expectBytes := flag.Int64("expect-bytes", 98304, "expected /stream byte length")
 	expectSha := flag.String("expect-sha256", "", "expected /stream SHA-256 hex")
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	var fastOK, fastErr, v1Hits, v2Hits, nginxServerHdr atomic.Uint64
 	var streamOK, streamErr, streamBadHash atomic.Uint64
@@ -252,7 +258,7 @@ func main() {
 				}).DialContext,
 			}
 			client := &http.Client{Transport: tr, Timeout: 4 * time.Second}
-			for time.Now().Before(deadline) {
+			for ctx.Err() == nil && time.Now().Before(deadline) {
 				resp, err := client.Get(*baseURL + "/")
 				if err != nil {
 					fastErr.Add(1)
@@ -288,7 +294,7 @@ func main() {
 				IdleConnTimeout:     30 * time.Second,
 			}
 			client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
-			for time.Now().Before(deadline) {
+			for ctx.Err() == nil && time.Now().Before(deadline) {
 				resp, err := client.Get(*baseURL + "/stream")
 				if err != nil {
 					streamErr.Add(1)
@@ -444,7 +450,8 @@ main() {
     -H 'Content-Type: application/json' \
     -d "${spec_json}" >/dev/null
 
-  local drops_before
+  local cow_before drops_before
+  cow_before="$(sudo "${PROBE_BIN}" cow)"
   drops_before="$(sudo "${PROBE_BIN}" drops)"
 
   # Stage A: Deploy cold OCI Nginx v1 through sluiced and measure real cold boot latency.
@@ -474,14 +481,16 @@ main() {
   v2_ip="$(curl -fsS "${api_base}/v1/services/${P6_SERVICE}" | jq -r --arg id "${v2_mch}" '.replicas[] | select(.id == $id) | .overlay_ip')"
   wait_http_health_rev "http://${v2_ip}:8080/health" "v2" 30 || die "Nginx v2 (${v2_ip}) never became healthy"
 
-  local load_duration=$(( P6_CUTOVERS + 4 ))
-  if (( load_duration < 10 )); then
-    load_duration=10
+  # Run load driver across ALL rolling cutovers (including final drain fence)
+  # and stop cleanly via SIGTERM only AFTER the final cutover finishes.
+  local max_load_duration=$(( P6_CUTOVERS * 4 + 30 ))
+  if (( max_load_duration < 45 )); then
+    max_load_duration=45
   fi
 
   "${TMP_DIR}/p6-driver" \
     -base-url "${proxy_base}" \
-    -duration "${load_duration}" \
+    -duration "${max_load_duration}" \
     -fast-workers 8 \
     -stream-workers 4 \
     -expect-bytes "${PAYLOAD_BYTES}" \
@@ -510,6 +519,8 @@ main() {
     fi
   done
 
+  sleep 0.3
+  kill -TERM "${driver_pid}" >/dev/null 2>&1 || true
   wait "${driver_pid}" || true
   local load_json
   load_json="$(cat "${TMP_DIR}/p6-load.json")"
@@ -533,6 +544,7 @@ main() {
   local burst_driver="sluiced_native"
   local golden_point_id=""
   local burst_fork_ms_list=()
+  local burst_rpc_ms_list=()
   local burst_machine_ids=()
   local disk_bank_hits=0
 
@@ -545,25 +557,31 @@ main() {
     CREATED_POINTS+=("${golden_point_id}")
     log "sluiced native Point capture + dry-boot drill passed: ${golden_point_id}"
 
-    local burst_resp
-    burst_resp="$(curl -fsS -X POST "${api_base}/v1/services/${P6_SERVICE}/burst" \
-      -H 'Content-Type: application/json' \
-      -d "$(jq -n --argjson cnt "${P6_BURST_COUNT}" '{count: $cnt, wait_ready_ms: 15000}')")"
-
-    while IFS= read -r row; do
-      local fid fip fms dbhit
+    # Issue single-replica burst requests and measure true end-to-end fork-to-HTTP-200
+    # wall-clock latency (apples-to-apples comparable with cold_oci_nginx_ms), while
+    # recording sluiced creation RPC latency separately.
+    for (( f = 0; f < P6_BURST_COUNT; f++ )); do
+      local t0_f burst_resp row fid fip rpc_ms dbhit e2e_ms
+      t0_f="$(now_ms)"
+      burst_resp="$(curl -fsS -X POST "${api_base}/v1/services/${P6_SERVICE}/burst" \
+        -H 'Content-Type: application/json' \
+        -d '{"count": 1, "wait_ready_ms": 15000}')"
+      row="$(printf '%s' "${burst_resp}" | jq -c '.forks[0] // empty')"
+      [[ -n "${row}" ]] || die "sluiced /burst returned no fork entry on iteration ${f}"
       fid="$(printf '%s' "${row}" | jq -r '.machine_id')"
       fip="$(printf '%s' "${row}" | jq -r '.overlay_ip')"
-      fms="$(printf '%s' "${row}" | jq -r '.fork_ms')"
+      rpc_ms="$(printf '%s' "${row}" | jq -r '.fork_ms // 0')"
       dbhit="$(printf '%s' "${row}" | jq -r '.disk_bank_hit')"
       track_machine_unique "${fid}"
       burst_machine_ids+=("${fid}")
       wait_http_health_rev "http://${fip}:8080/health" "v2" 20 || die "Burst Nginx replica ${fid} (${fip}) never served /health"
-      burst_fork_ms_list+=("${fms}")
+      e2e_ms=$(( $(now_ms) - t0_f ))
+      burst_fork_ms_list+=("${e2e_ms}")
+      burst_rpc_ms_list+=("${rpc_ms}")
       if [[ "${dbhit}" == "true" ]]; then
         disk_bank_hits=$((disk_bank_hits + 1))
       fi
-    done < <(printf '%s' "${burst_resp}" | jq -c '.forks[]')
+    done
   else
     # Transparent fallback if sluiced's RunningPhaseDrillProbe races async Machine.Start on KVM.
     burst_driver="vx_point_diskbank_fallback"
@@ -616,9 +634,14 @@ main() {
     done
   fi
 
-  # Compute p50 warm-Point fork latency and speedup factor vs cold OCI Nginx boot.
-  local burst_ms_json p50_warm_fork_ms speedup_factor
+  # Compute p50 warm-Point end-to-end fork-to-HTTP-200 latency and speedup vs cold OCI boot.
+  local burst_ms_json burst_rpc_ms_json p50_warm_fork_ms speedup_factor
   burst_ms_json="$(printf '%s\n' "${burst_fork_ms_list[@]}" | jq -s 'map(tonumber) | sort')"
+  if (( ${#burst_rpc_ms_list[@]} > 0 )); then
+    burst_rpc_ms_json="$(printf '%s\n' "${burst_rpc_ms_list[@]}" | jq -s 'map(tonumber) | sort')"
+  else
+    burst_rpc_ms_json="[]"
+  fi
   p50_warm_fork_ms="$(printf '%s' "${burst_ms_json}" | jq 'if length == 0 then 0 else .[((length - 1) / 2 | floor)] end')"
   speedup_factor="$(jq -n --argjson cold "${cold_oci_nginx_ms}" --argjson warm "${p50_warm_fork_ms}" \
     'if $warm > 0 then ((($cold / $warm) * 10 | round) / 10) else 0 end')"
@@ -629,26 +652,62 @@ main() {
   cow_snap="$(sudo "${PROBE_BIN}" cow)"
   drops_after="$(sudo "${PROBE_BIN}" drops)"
 
+  # Align physical_held_mib and shared_pct with Held.in_memory (matching bundle.rs),
+  # while also surfacing per-region private dirty bytes and host in_memory delta.
   local active_v2_ids_json cow_metrics_json
   active_v2_ids_json="$(printf '%s\n' "${v2_mch}" "${burst_machine_ids[@]}" | jq -R . | jq -s .)"
   cow_metrics_json="$(jq -n \
     --argjson cow "${cow_snap}" \
+    --argjson cow_before "${cow_before}" \
     --argjson ids "${active_v2_ids_json}" \
     '
     ($cow.regions | map(select(.machine_id != null and (.machine_id as $m | $ids | index($m) != null)))) as $matched |
     ($matched | map(.size_bytes) | add // 0) as $logical |
     ($matched | map(.held_bytes) | add // 0) as $private |
+    ($cow.in_memory_bytes // 0) as $in_mem |
+    ([$in_mem - ($cow_before.in_memory_bytes // 0), 0] | max) as $in_mem_delta |
+    (if $in_mem > 0 and $logical > 0 then (if $in_mem < $logical then $in_mem else $logical end) else $private end) as $physical |
     {
       abi_version: $cow.abi_version,
       matched_regions: ($matched | length),
       logical_committed_mib: (($logical / 1048576) * 10 | round / 10),
-      physical_held_mib: (($private / 1048576) * 10 | round / 10),
-      shared_pct: (if $logical > 0 then (((($logical - $private) / $logical) * 1000) | round / 10) else 0 end)
+      physical_held_mib: (($physical / 1048576) * 10 | round / 10),
+      private_dirty_mib: (($private / 1048576) * 10 | round / 10),
+      host_in_memory_mib: (($in_mem / 1048576) * 10 | round / 10),
+      host_in_memory_delta_mib: (($in_mem_delta / 1048576) * 10 | round / 10),
+      shared_pct: (if $logical > 0 then (((($logical - $physical) / $logical) * 1000) | round / 10) else 0 end)
     }')"
 
   local egress_delta node_delta
   egress_delta=$(( $(printf '%s' "${drops_after}" | jq '.slots[9]') - $(printf '%s' "${drops_before}" | jq '.slots[9]') ))
   node_delta=$(( $(printf '%s' "${drops_after}" | jq '.slots[19]') - $(printf '%s' "${drops_before}" | jq '.slots[19]') ))
+
+  # Stage E: Active --egress=none isolation check from inside Nginx v2 VM to 1.1.1.1:443.
+  # Executed strictly after Stage D drops_after so workload egress_delta stays 0 while
+  # verifying that intentional outbound dialing increments VIRTAX_DROPS slot 9 (Reason::Egress).
+  log "Stage E: Verifying --egress=none blocks outbound TCP 1.1.1.1:443 from ${v2_mch}"
+  local drops_pre_egress_probe drops_post_egress_probe egress_probe_out egress_probe_drop_delta
+  drops_pre_egress_probe="$(sudo "${PROBE_BIN}" drops)"
+  egress_probe_out="$(vx machine exec "${v2_mch}" --no-terminal --timeout 10s -- /bin/sh -c '
+    if command -v nc >/dev/null 2>&1; then
+      if nc -z -w 2 1.1.1.1 443 >/dev/null 2>&1; then
+        echo CONNECTED
+      else
+        echo BLOCKED
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q -T 2 -O /dev/null http://1.1.1.1:443 >/dev/null 2>&1; then
+        echo CONNECTED
+      else
+        echo BLOCKED
+      fi
+    else
+      echo NO_TOOL
+    fi
+  ' 2>/dev/null | tr -d '\r\n' || echo EXEC_ERROR)"
+  drops_post_egress_probe="$(sudo "${PROBE_BIN}" drops)"
+  egress_probe_drop_delta=$(( $(printf '%s' "${drops_post_egress_probe}" | jq '.slots[9]') - $(printf '%s' "${drops_pre_egress_probe}" | jq '.slots[9]') ))
+  log "Egress isolation probe result: status=${egress_probe_out}, virtax_drops_egress_delta=${egress_probe_drop_delta}"
 
   local events_json
   events_json="$(curl -fsS "${api_base}/v1/events?service=${P6_SERVICE}&limit=100" | jq '.events // []')"
@@ -671,7 +730,7 @@ main() {
   stream_err="$(printf '%s' "${load_json}" | jq '.stream_errors')"
   stream_bad="$(printf '%s' "${load_json}" | jq '.stream_integrity_fails')"
 
-  local chk_unmodified="false" chk_cutovers="false" chk_streams="false" chk_burst="false" chk_cow="false"
+  local chk_unmodified="false" chk_cutovers="false" chk_streams="false" chk_burst="false" chk_cow="false" chk_egress="false"
   if [[ "${live_server_hdr,,}" == nginx* ]] && (( nginx_hdr_hits > 0 && fast_ok > 0 )); then
     chk_unmodified="true"
   fi
@@ -690,9 +749,12 @@ main() {
   if (( cow_abi == 2 && cow_matched >= 2 && egress_delta == 0 && node_delta == 0 )); then
     chk_cow="true"
   fi
+  if [[ "${egress_probe_out}" == "BLOCKED" ]] && (( egress_probe_drop_delta > 0 )); then
+    chk_egress="true"
+  fi
 
   local overall_passed="false"
-  if [[ "${chk_unmodified}" == "true" && "${chk_cutovers}" == "true" && "${chk_streams}" == "true" && "${chk_burst}" == "true" && "${chk_cow}" == "true" ]]; then
+  if [[ "${chk_unmodified}" == "true" && "${chk_cutovers}" == "true" && "${chk_streams}" == "true" && "${chk_burst}" == "true" && "${chk_cow}" == "true" && "${chk_egress}" == "true" ]]; then
     overall_passed="true"
   fi
 
@@ -712,11 +774,13 @@ main() {
     --arg server_header "${live_server_hdr}" \
     --arg burst_driver "${burst_driver}" \
     --arg golden_point_id "${golden_point_id}" \
+    --arg egress_probe_status "${egress_probe_out}" \
     --argjson cutovers "${P6_CUTOVERS}" \
     --argjson cold_ms "${cold_oci_nginx_ms}" \
     --argjson warm_p50_ms "${p50_warm_fork_ms}" \
     --argjson speedup "${speedup_factor}" \
     --argjson burst_ms_list "${burst_ms_json}" \
+    --argjson burst_rpc_ms_list "${burst_rpc_ms_json}" \
     --argjson burst_count "${#burst_machine_ids[@]}" \
     --argjson disk_bank_hits "${disk_bank_hits}" \
     --argjson load "${load_json}" \
@@ -725,15 +789,19 @@ main() {
     --argjson cow_metrics "${cow_metrics_json}" \
     --argjson egress_delta "${egress_delta}" \
     --argjson node_delta "${node_delta}" \
+    --argjson egress_probe_drop_delta "${egress_probe_drop_delta}" \
+    --argjson cow_before "${cow_before}" \
     --argjson cow_snap "${cow_snap}" \
     --argjson drops_before "${drops_before}" \
     --argjson drops_after "${drops_after}" \
+    --argjson drops_post_egress_probe "${drops_post_egress_probe}" \
     --argjson events "${events_json}" \
     --argjson chk_unmodified "${chk_unmodified}" \
     --argjson chk_cutovers "${chk_cutovers}" \
     --argjson chk_streams "${chk_streams}" \
     --argjson chk_burst "${chk_burst}" \
     --argjson chk_cow "${chk_cow}" \
+    --argjson chk_egress "${chk_egress}" \
     --argjson passed "${overall_passed}" \
     '{
       schema_version: "sluice.proof.v1",
@@ -773,9 +841,13 @@ main() {
         cow_abi_version: $cow_metrics.abi_version,
         cow_logical_committed_mib: $cow_metrics.logical_committed_mib,
         cow_physical_held_mib: $cow_metrics.physical_held_mib,
+        cow_private_dirty_mib: $cow_metrics.private_dirty_mib,
+        cow_host_in_memory_mib: $cow_metrics.host_in_memory_mib,
         cow_shared_pct: $cow_metrics.shared_pct,
         egress_drop_delta: $egress_delta,
-        node_drop_delta: $node_delta
+        node_drop_delta: $node_delta,
+        egress_probe_blocked: $chk_egress,
+        egress_probe_drop_delta: $egress_probe_drop_delta
       },
       checks: [
         {
@@ -830,6 +902,7 @@ main() {
             burst_replicas_created: $burst_count,
             disk_bank_hits: $disk_bank_hits,
             fork_latencies_ms: $burst_ms_list,
+            fork_rpc_latencies_ms: $burst_rpc_ms_list,
             p50_warm_fork_ms: $warm_p50_ms,
             cold_oci_nginx_ms: $cold_ms,
             speedup_factor: $speedup
@@ -842,11 +915,22 @@ main() {
           passed: $chk_cow,
           observed: ($cow_metrics + { egress_drop_delta: $egress_delta, node_drop_delta: $node_delta }),
           expected: { abi_version: 2, matched_regions: ">= 2", egress_drop_delta: 0, node_drop_delta: 0 },
-          notes: "Host /dev/virtax-control ABI v2 verified shared CoW memory across forked Nginx VMs with zero DirectOverlay drops."
+          notes: "Host /dev/virtax-control ABI v2 verified shared CoW memory (aligned with Held.in_memory) across forked Nginx VMs with zero DirectOverlay drops."
+        },
+        {
+          name: "nginx_egress_none_blocked",
+          passed: $chk_egress,
+          observed: {
+            target: "1.1.1.1:443",
+            probe_status: $egress_probe_status,
+            egress_drop_delta: $egress_probe_drop_delta
+          },
+          expected: { probe_status: "BLOCKED", egress_drop_delta: "> 0" },
+          notes: "Active outbound TCP probe from inside the Nginx v2 VM to 1.1.1.1:443 was blocked by Virtax eBPF --egress=none with non-zero VIRTAX_DROPS slot 9 delta."
         }
       ],
-      cow_snapshots: [ $cow_snap ],
-      drops_snapshots: [ $drops_before, $drops_after ],
+      cow_snapshots: [ $cow_before, $cow_snap ],
+      drops_snapshots: [ $drops_before, $drops_after, $drops_post_egress_probe ],
       events: $events
     }' > "${out_file}"
 
