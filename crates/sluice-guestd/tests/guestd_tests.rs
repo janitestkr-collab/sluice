@@ -298,10 +298,12 @@ async fn guest_hooks_probe_and_beacon_push_end_to_end_under_200ms() {
     {
         let sent = beacons.lock().unwrap();
         assert_eq!(sent.len(), 1);
+        // On AfterStartFromPoint, guestd omits stale claimed_machine and sends
+        // restored_why == "carried" so hostd resolves authoritative placed.id via WhoIs.
         assert_eq!(
             sent[0],
             ReadyBeaconRequest {
-                claimed_machine: "mch_01guest".to_owned(),
+                claimed_machine: String::new(),
                 restored_seq: 2,
                 restored_why: "carried".to_owned(),
                 app_port,
@@ -329,6 +331,7 @@ async fn guest_hooks_probe_and_beacon_push_end_to_end_under_200ms() {
     {
         let sent = beacons.lock().unwrap();
         assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].claimed_machine, "mch_01guest");
         assert_eq!(sent[1].restored_seq, 3);
         assert_eq!(sent[1].restored_why, "wake");
         assert!(sent[1].app_ready);
@@ -465,4 +468,92 @@ async fn configure_rejects_malformed_json_and_zero_app_port() {
         .await
         .expect_err("app_port == 0 must return InvalidArgument");
     assert_eq!(zero_port.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn from_point_hook_omits_stale_parent_id_and_refreshes_from_hostd_whois_reply() {
+    use sluice_proto::pb::virtax::init::guest_server::Guest as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let restored_path = dir.path().join("restored");
+    std::fs::write(&restored_path, "1 carried\n").expect("write restored");
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+    let app_port = app_listener.local_addr().unwrap().port();
+    let app_task = tokio::spawn(async move {
+        while let Ok((_s, _)) = app_listener.accept().await {}
+    });
+
+    // Mock hostd that echoes authoritative forked machine_id derived from Hosted/WhoIs.
+    let hostd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hostd_addr = hostd_listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<ReadyBeaconRequest>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let hostd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = hostd_listener.accept().await {
+            let seen_srv = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<Incoming>| {
+                    let seen_srv = Arc::clone(&seen_srv);
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        if let Ok(parsed) = serde_json::from_slice::<ReadyBeaconRequest>(&body) {
+                            seen_srv.lock().unwrap().push(parsed);
+                        }
+                        let resp = HttpResponse::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"verified":true,"forwarded":true,"machine_id":"mch_forked_authoritative"}"#,
+                            )))
+                            .unwrap();
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service = GuestService::new(GuestdConfig {
+        socket_path: dir.path().join("sluice-guestd.sock"),
+        restored_path,
+        hostd_url: format!("http://{hostd_addr}/v1/ready"),
+        app_port,
+        probe_timeout: Duration::from_millis(50),
+        beacon_timeout: Duration::from_millis(120),
+    });
+
+    // Golden parent configured as `mch_golden_parent` before Point capture.
+    service
+        .configure(tonic::Request::new(ConfigureRequest {
+            config: "null".to_owned(),
+            machine: "mch_golden_parent".to_owned(),
+            why: Why::Started as i32,
+        }))
+        .await
+        .expect("configure parent");
+    assert_eq!(service.machine_id(), "mch_golden_parent");
+
+    // Fork boots FromPoint without a new Guest.Configure call -> sends empty claimed_machine
+    // with restored_why == "carried", and refreshes local machine_id from hostd response.
+    service
+        .hook(tonic::Request::new(HookRequest {
+            moment: Hook::AfterStartFromPoint as i32,
+        }))
+        .await
+        .expect("after start from point");
+
+    let captured = seen.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].claimed_machine, "");
+    assert_eq!(captured[0].restored_why, "carried");
+    assert_eq!(captured[0].restored_seq, 1);
+    assert!(captured[0].app_ready);
+    assert_eq!(service.machine_id(), "mch_forked_authoritative");
+
+    app_task.abort();
+    hostd_task.abort();
 }

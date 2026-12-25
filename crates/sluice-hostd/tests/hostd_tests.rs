@@ -12,7 +12,7 @@ use prost::Message as _;
 use sluice_hostd::{
     BeaconForwarder, DEFAULT_GUEST_SERVICE, DEFAULT_HOSTD_PORT, HostdConfig, PROBE_QUIESCE_METHOD,
     PROBE_STATUS_METHOD, WorkerHostedClient, load_config, parse_cli_args, resolve_listen_addr,
-    start_hostd_server,
+    start_hostd_server, start_hostd_server_with_limits,
 };
 use sluice_proto::ReadyBeaconRequest;
 use sluice_proto::pb::sluice::probe::{QuiesceReply, QuiesceRequest, StatusReply, StatusRequest};
@@ -21,6 +21,7 @@ use sluice_proto::pb::virtax::cluster::{
     HostedCallRequest, HostedCallStart, HostedChunk, Placed, WhoIsRequest, hosted_call_request,
 };
 use sluice_sys::beacon::{DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
@@ -323,11 +324,47 @@ async fn ready_endpoint_verifies_whois_rejects_spoof_with_403_and_forwards_valid
     assert!(received.app_ready);
     assert_eq!(received.restored_seq, 4);
     assert_eq!(received.restored_why, "carried");
-    assert_eq!(
-        received.labels.get("sluice.service").map(String::as_str),
-        Some("payments-grpc")
-    );
+    assert_eq!(received.labels.get("sluice.service").map(String::as_str), Some("payments-grpc"));
     assert!(received.verified_at_ns > 0);
+
+    // 4b. CARRIED FORK BEACON (empty claimed_machine + restored_why == "carried") resolves
+    // authoritative placed.id from Hosted/WhoIs(peer_ip) -> 200 OK + forwarded!
+    let carried_payload = serde_json::to_vec(&ReadyBeaconRequest {
+        claimed_machine: String::new(),
+        restored_seq: 5,
+        restored_why: "carried".to_owned(),
+        app_port: 8080,
+        app_ready: true,
+    })
+    .unwrap();
+    let (carried_status, carried_body) =
+        send_http(hostd_addr, Method::POST, "/v1/ready", Some(carried_payload)).await;
+    assert_eq!(carried_status, StatusCode::OK);
+    assert_eq!(carried_body["verified"], true);
+    assert_eq!(carried_body["forwarded"], true);
+    assert_eq!(carried_body["machine_id"], "mch_real");
+
+    let carried_event = tokio::time::timeout(Duration::from_secs(2), beacon_rx.recv())
+        .await
+        .expect("timed out waiting for carried beacon")
+        .expect("beacon channel open");
+    assert_eq!(carried_event.machine_id, "mch_real");
+    assert_eq!(carried_event.restored_seq, 5);
+    assert_eq!(carried_event.restored_why, "carried");
+
+    // 4c. Empty claimed_machine with non-"carried" restored_why is rejected with 400 BAD_REQUEST.
+    let empty_wake_payload = serde_json::to_vec(&ReadyBeaconRequest {
+        claimed_machine: String::new(),
+        restored_seq: 6,
+        restored_why: "wake".to_owned(),
+        app_port: 8080,
+        app_ready: true,
+    })
+    .unwrap();
+    let (empty_wake_status, empty_wake_body) =
+        send_http(hostd_addr, Method::POST, "/v1/ready", Some(empty_wake_payload)).await;
+    assert_eq!(empty_wake_status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_wake_body["error"], "invalid_beacon_fields");
 
     // 5. UNKNOWN PEER IP: remove 127.0.0.1 from worker table -> 403 FORBIDDEN!
     worker_mock.by_ip.lock().unwrap().clear();
@@ -454,6 +491,52 @@ async fn hosted_call_proxies_guest_probe_status_and_quiesce() {
             PROBE_QUIESCE_METHOD.to_owned()
         )
     );
+
+    hostd.shutdown();
+    worker_task.abort();
+}
+
+#[tokio::test]
+async fn hostd_enforces_header_read_timeout_and_connection_semaphore() {
+    let worker_mock = MockWorkerHosted::default();
+    let (worker_addr, worker_task) = spawn_mock_worker(worker_mock).await;
+    let worker_client =
+        WorkerHostedClient::connect_uri(&format!("http://{worker_addr}"), Duration::from_secs(2))
+            .expect("connect worker client");
+    let forwarder = BeaconForwarder::new(None, None, None, Duration::from_secs(1));
+
+    let hostd = start_hostd_server_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        worker_client,
+        forwarder,
+        DEFAULT_GUEST_SERVICE.to_owned(),
+        Duration::from_millis(80),
+        2,
+    )
+    .await
+    .expect("start hostd with limits");
+    let hostd_addr = hostd.local_addr();
+
+    // Open 2 stalled Slowloris TCP connections saturating the Semaphore(2).
+    let mut slow1 = TcpStream::connect(hostd_addr).await.unwrap();
+    let mut slow2 = TcpStream::connect(hostd_addr).await.unwrap();
+
+    // Once the 80ms header_read_timeout fires, both Slowloris sockets are closed cleanly
+    // and permits are released so a legitimate /healthz request succeeds immediately.
+    let mut buf1 = [0u8; 64];
+    let mut buf2 = [0u8; 64];
+    let r1 = tokio::time::timeout(Duration::from_secs(1), slow1.read(&mut buf1))
+        .await
+        .expect("slow1 must time out and close");
+    let r2 = tokio::time::timeout(Duration::from_secs(1), slow2.read(&mut buf2))
+        .await
+        .expect("slow2 must time out and close");
+    assert!(r1.is_ok());
+    assert!(r2.is_ok());
+
+    let (status, body) = send_http(hostd_addr, Method::GET, "/healthz", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
 
     hostd.shutdown();
     worker_task.abort();

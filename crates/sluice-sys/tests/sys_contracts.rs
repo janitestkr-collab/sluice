@@ -1,24 +1,28 @@
 use std::collections::BTreeMap;
 use std::mem::{align_of, size_of};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sluice_proto::BeaconEvent;
 use sluice_sys::SysError;
 use sluice_sys::abi::{
-    ABI_VERSION, Held, Holds, IOCTL_HELD, IOCTL_REGIONS, Layer, Listed, Open, Pages, Region,
-    Regions, Release, Runs, Take, Written, build_cow_snapshot, c_name_to_string,
-    extract_machine_id, name_from_str, parse_abi_version,
+    ABI_VERSION, Held, Holds, IOCTL_HELD, IOCTL_REGIONS, Layer, Listed, Open, PAGE_SIZE, Pages,
+    Region, Regions, Release, Runs, Take, Written, build_cow_snapshot, c_name_to_string,
+    cow_physical_delta, extract_machine_id, name_from_str, parse_abi_version,
 };
 use sluice_sys::beacon::{
     DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer, PeerUidPolicy,
-    send_loopback_beacon,
+    send_loopback_beacon, send_signed_loopback_frame,
 };
 use sluice_sys::ebpf::{
     BPF_MAP_TYPE_PERCPU_ARRAY, BpfAttrGetId, BpfAttrGetInfo, BpfAttrLookup, BpfMapInfo,
     VIRTAX_DROPS_MAP_NAME, VIRTAX_DROPS_MAX_ENTRIES, aggregate_per_cpu_drops,
     is_virtax_drops_map_info, parse_cpu_range_list, reason,
 };
+use tokio::io::AsyncReadExt as _;
+use tokio::net::TcpStream;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -96,14 +100,17 @@ fn abi_parsers_and_cow_snapshot_builder_work_cross_platform() {
         layers: 5,
         regions: 2,
     };
+    // Listed.held and Listed.away are 4 KiB page counts per Virtax ABI v2 (control.rs:416-418).
+    let twelve_mib_pages = (12 * 1024 * 1024) / PAGE_SIZE;
+    let one_mib_pages = (1024 * 1024) / PAGE_SIZE;
     let listed = vec![
         Listed {
             region: name_from_str("reg_a"),
             own: name_from_str("lyr_a"),
             memory: name_from_str("virtax-mch_01a"),
             size: 64 * 1024 * 1024,
-            held: 12 * 1024 * 1024,
-            away: 0,
+            held: twelve_mib_pages,
+            away: one_mib_pages,
             taken: 1,
             mapped: 1,
         },
@@ -112,7 +119,7 @@ fn abi_parsers_and_cow_snapshot_builder_work_cross_platform() {
             own: name_from_str("lyr_b"),
             memory: name_from_str("virtax-mch_02b"),
             size: 64 * 1024 * 1024,
-            held: 12 * 1024 * 1024,
+            held: twelve_mib_pages,
             away: 0,
             taken: 1,
             mapped: 1,
@@ -124,17 +131,46 @@ fn abi_parsers_and_cow_snapshot_builder_work_cross_platform() {
     assert_eq!(snap.in_memory_bytes, 96 * 1024 * 1024);
     assert_eq!(snap.regions.len(), 2);
     assert_eq!(snap.regions[0].machine_id.as_deref(), Some("mch_01a"));
+    assert_eq!(snap.regions[0].held_bytes, 12 * 1024 * 1024);
+    assert_eq!(snap.regions[0].away_bytes, 1024 * 1024);
     assert_eq!(snap.regions[1].machine_id.as_deref(), Some("mch_02b"));
+    assert_eq!(snap.regions[1].held_bytes, 12 * 1024 * 1024);
     assert!((snap.shared_ratio_for_machines(&["mch_01a", "mch_02b"]) - 0.8125).abs() < 1e-9);
+
+    // Physical delta helper compares Held.in_memory growth against unshared cold baseline.
+    let baseline = build_cow_snapshot(
+        2,
+        &Held {
+            in_memory: 16 * 1024 * 1024,
+            put_away: 0,
+            room: 512 * 1024 * 1024,
+            layers: 1,
+            regions: 0,
+        },
+        &[],
+        1_798_185_599_000,
+    );
+    let phys = cow_physical_delta(
+        &snap,
+        &baseline,
+        &["mch_01a", "mch_02b"],
+        Some(64 * 1024 * 1024),
+    );
+    assert_eq!(phys.in_memory_delta_bytes, 80 * 1024 * 1024);
+    assert_eq!(phys.private_held_bytes, 24 * 1024 * 1024);
+    // 2 cold VMs = 128 MiB; actual physical growth = 80 MiB -> 37.5% physical savings.
+    assert!((phys.physical_savings_ratio.unwrap() - 0.375).abs() < 1e-9);
 }
 
 #[test]
 fn cpu_range_list_and_virtax_drops_per_cpu_aggregation() {
     assert_eq!(parse_cpu_range_list("0\n").unwrap(), 1);
     assert_eq!(parse_cpu_range_list("0-3\n").unwrap(), 4);
-    assert_eq!(parse_cpu_range_list("0-1,4-7").unwrap(), 6);
-    assert_eq!(parse_cpu_range_list("0,2,5-6").unwrap(), 4);
+    assert_eq!(parse_cpu_range_list("0-1,4-7").unwrap(), 8);
+    assert_eq!(parse_cpu_range_list("4-7,0-1").unwrap(), 8);
+    assert_eq!(parse_cpu_range_list("0,2,5-6").unwrap(), 7);
     assert!(parse_cpu_range_list("").is_err());
+    assert!(parse_cpu_range_list("0-1,").is_err());
     assert!(parse_cpu_range_list("5-2").is_err());
     assert!(parse_cpu_range_list("abc").is_err());
 
@@ -230,6 +266,113 @@ fn peer_uid_policy_and_hmac_beacon_verification() {
         ),
         Err(SysError::TimestampOutOfWindow { .. })
     ));
+
+    // Replaying the exact signed frame within the 60s window must be rejected!
+    assert!(matches!(
+        auth.verify(&frame, ts + 500, DEFAULT_MAX_CLOCK_SKEW_MS),
+        Err(SysError::ReplayDetected)
+    ));
+
+    // Fresh sign() generates a distinct nonce and verifies cleanly.
+    let frame2 = auth.sign(&ev, ts + 500).expect("sign second frame");
+    assert_ne!(frame.nonce, frame2.nonce);
+    assert_eq!(
+        auth.verify(&frame2, ts + 600, DEFAULT_MAX_CLOCK_SKEW_MS)
+            .expect("fresh nonce verifies"),
+        ev
+    );
+}
+
+#[test]
+fn peer_uid_policy_with_usernames_dynamically_reresolves_on_miss() {
+    let user_created = Arc::new(AtomicBool::new(false));
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let created_flag = Arc::clone(&user_created);
+    let lookup_count = Arc::clone(&lookups);
+
+    // At startup, `virtax-sluice-hostd` does not exist yet (returns None).
+    let policy = PeerUidPolicy::from_uids([0])
+        .with_usernames(["virtax-sluice-hostd"])
+        .with_resolver(move |name| {
+            lookup_count.fetch_add(1, Ordering::SeqCst);
+            if name == "virtax-sluice-hostd" && created_flag.load(Ordering::Acquire) {
+                Some(997)
+            } else {
+                None
+            }
+        });
+
+    assert!(policy.is_allowed(0));
+    assert!(!policy.is_allowed(997));
+
+    // Simulate `virtax-worker` asynchronously creating `virtax-sluice-hostd` (UID 997).
+    user_created.store(true, Ordering::Release);
+    assert!(
+        policy.is_allowed(997),
+        "cache miss must dynamically re-resolve username"
+    );
+    let after_first_hit = lookups.load(Ordering::SeqCst);
+    // Subsequent checks for 997 hit the resolved cache without re-running getpwnam_r.
+    assert!(policy.is_allowed(997));
+    assert_eq!(lookups.load(Ordering::SeqCst), after_first_hit);
+    // Unrelated UID still rejected.
+    assert!(!policy.is_allowed(1000));
+}
+
+#[tokio::test]
+async fn loopback_beacon_rejects_replay_and_enforces_read_timeout() {
+    let auth = HmacBeaconAuth::new(b"loopback-replay-timeout-key-32b!").unwrap();
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    let (server, mut rx) = LoopbackBeaconServer::bind_with_limits(
+        bind_addr,
+        auth.clone(),
+        DEFAULT_MAX_CLOCK_SKEW_MS,
+        Duration::from_millis(80),
+        4,
+    )
+    .await
+    .expect("bind loopback server with limits");
+    let addr = server.local_addr();
+
+    let ev = sample_beacon();
+    let frame = auth.sign(&ev, now_ms()).expect("sign frame");
+
+    // 1. First delivery succeeds.
+    send_signed_loopback_frame(addr, &frame)
+        .await
+        .expect("initial frame accepted");
+    let got = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("recv timeout")
+        .expect("channel open");
+    assert_eq!(got, ev);
+
+    // 2. Exact wire replay within 60s is rejected with ReplayDetected and never forwarded.
+    let err = send_signed_loopback_frame(addr, &frame)
+        .await
+        .expect_err("replayed frame must be rejected");
+    assert!(matches!(err, SysError::ReplayDetected));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), rx.recv())
+            .await
+            .is_err(),
+        "replayed beacon must not be forwarded"
+    );
+
+    // 3. Stalled Slowloris TCP connection is closed after read timeout.
+    let mut slow_stream = TcpStream::connect(addr).await.expect("connect slow");
+    let mut reply = String::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(1),
+        slow_stream.read_to_string(&mut reply),
+    )
+    .await
+    .expect("slow client must be closed promptly");
+    assert!(read_res.is_ok());
+    assert_eq!(reply.trim(), "ERR timeout");
+
+    server.shutdown();
 }
 
 #[tokio::test]

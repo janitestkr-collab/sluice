@@ -15,7 +15,7 @@ hyper-util.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sluice-proto.workspace = true
+sluice-proto = { path = "../sluice-proto", default-features = false }
 sluice-sys.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

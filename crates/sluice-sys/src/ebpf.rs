@@ -141,16 +141,24 @@ const _: () = {
     assert!(offset_of!(BpfAttrLookup, flags) == 24);
 };
 
-/// Parses Linux `/sys/devices/system/cpu/possible` range lists (e.g. `"0-3"`, `"0-1,4-7"`).
+/// Parses Linux `/sys/devices/system/cpu/possible` range lists (e.g. `"0-3"`, `"0-1,4-7"`)
+/// and returns the per-CPU slot span (`max_cpu_id + 1`).
+///
+/// Linux `bpf_percpu_array_copy` indexes `buf + cpu * step` up to `max_possible_cpu_id`,
+/// so callers allocating `BPF_MAP_LOOKUP_ELEM` buffers MUST size by `max_cpu_id + 1`
+/// rather than the population count of listed CPUs.
 pub fn parse_cpu_range_list(spec: &str) -> Result<usize, SysError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(SysError::InvalidCpuSpec(spec.to_owned()));
     }
-    let mut count = 0usize;
+    let mut max_cpu_id: Option<usize> = None;
     for part in trimmed.split(',') {
         let part = part.trim();
-        if let Some((start_str, end_str)) = part.split_once('-') {
+        if part.is_empty() {
+            return Err(SysError::InvalidCpuSpec(spec.to_owned()));
+        }
+        let part_max = if let Some((start_str, end_str)) = part.split_once('-') {
             let start: usize = start_str
                 .parse()
                 .map_err(|_| SysError::InvalidCpuSpec(spec.to_owned()))?;
@@ -160,22 +168,16 @@ pub fn parse_cpu_range_list(spec: &str) -> Result<usize, SysError> {
             if end < start {
                 return Err(SysError::InvalidCpuSpec(spec.to_owned()));
             }
-            count = count
-                .checked_add(end - start + 1)
-                .ok_or_else(|| SysError::InvalidCpuSpec(spec.to_owned()))?;
+            end
         } else {
-            let _single: usize = part
-                .parse()
-                .map_err(|_| SysError::InvalidCpuSpec(spec.to_owned()))?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| SysError::InvalidCpuSpec(spec.to_owned()))?;
-        }
+            part.parse::<usize>()
+                .map_err(|_| SysError::InvalidCpuSpec(spec.to_owned()))?
+        };
+        max_cpu_id = Some(max_cpu_id.map_or(part_max, |cur| cur.max(part_max)));
     }
-    if count == 0 {
-        return Err(SysError::InvalidCpuSpec(spec.to_owned()));
-    }
-    Ok(count)
+    max_cpu_id
+        .and_then(|max_id| max_id.checked_add(1))
+        .ok_or_else(|| SysError::InvalidCpuSpec(spec.to_owned()))
 }
 
 pub fn is_virtax_drops_map_info(
@@ -380,7 +382,8 @@ pub fn read_virtax_drops() -> Result<DropsSnapshot, SysError> {
                 flags: 0,
             };
             // SAFETY: `key` is a valid 4-byte key and `per_cpu` is an 8-byte aligned
-            // buffer of `num_possible_cpus` `u64` entries matching `value_size == 8`.
+            // buffer of `max_possible_cpu_id + 1` `u64` slots matching `value_size == 8`,
+            // covering every index written by `bpf_percpu_array_copy` even on sparse CPU masks.
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_bpf,

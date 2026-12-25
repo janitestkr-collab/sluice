@@ -64,6 +64,10 @@ pub enum SpecError {
     InvalidRetainedPoints(usize),
     #[error("max_5xx_ratio must be in [0.0, 1.0]")]
     InvalidErrorRatio,
+    #[error(
+        "invalid egress rule port range {port_start}..={port_end} (use 0..=0 for all ports or 1..=65535 with port_start <= port_end)"
+    )]
+    InvalidEgressPortRange { port_start: u16, port_end: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +253,19 @@ impl ServiceSpec {
         {
             return Err(SpecError::InvalidErrorRatio);
         }
+        if let EgressPolicy::Rules { rules } = &self.egress_mode {
+            for rule in rules {
+                let all_ports = rule.port_start == 0 && rule.port_end == 0;
+                let valid_range =
+                    rule.port_start > 0 && rule.port_end > 0 && rule.port_start <= rule.port_end;
+                if !all_ports && !valid_range {
+                    return Err(SpecError::InvalidEgressPortRange {
+                        port_start: rule.port_start,
+                        port_end: rule.port_end,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -371,6 +388,19 @@ pub struct CowSnapshot {
     pub regions: Vec<CowRegionEntry>,
 }
 
+/// Host-level physical memory delta derived from `/dev/virtax-control` `Held.in_memory`
+/// alongside per-region writable private `Listed.held * 4096` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CowPhysicalDelta {
+    pub in_memory_delta_bytes: u64,
+    pub put_away_delta_bytes: u64,
+    pub logical_bytes: u64,
+    pub private_held_bytes: u64,
+    pub machine_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_savings_ratio: Option<f64>,
+}
+
 impl CowSnapshot {
     pub fn logical_bytes_for_machines(&self, machine_ids: &[&str]) -> u64 {
         self.regions
@@ -406,6 +436,56 @@ impl CowSnapshot {
         let private = self.private_held_bytes_for_machines(machine_ids);
         let shared = logical.saturating_sub(private);
         shared as f64 / logical as f64
+    }
+
+    /// Physical host RAM increase (`Held.in_memory`) relative to an earlier baseline snapshot.
+    pub fn physical_in_memory_delta_since(&self, baseline: &Self) -> u64 {
+        self.in_memory_bytes.saturating_sub(baseline.in_memory_bytes)
+    }
+
+    /// Compares actual host `Held.in_memory` growth for `vm_count` CoW forks against
+    /// `vm_count * single_vm_in_memory_delta` unshared cold VMs.
+    pub fn physical_cow_savings_ratio(
+        &self,
+        baseline: &Self,
+        single_vm_in_memory_delta: u64,
+        vm_count: usize,
+    ) -> f64 {
+        let unshared = single_vm_in_memory_delta.saturating_mul(vm_count as u64);
+        if unshared == 0 {
+            return 0.0;
+        }
+        let actual_delta = self.physical_in_memory_delta_since(baseline);
+        let saved = unshared.saturating_sub(actual_delta);
+        (saved as f64 / unshared as f64).clamp(0.0, 1.0)
+    }
+
+    /// Computes both host physical `Held.in_memory` delta and per-machine private dirty bytes.
+    pub fn physical_delta_since(
+        &self,
+        baseline: &Self,
+        machine_ids: &[&str],
+        single_vm_in_memory_delta: Option<u64>,
+    ) -> CowPhysicalDelta {
+        let in_memory_delta_bytes = self.physical_in_memory_delta_since(baseline);
+        let put_away_delta_bytes = self.put_away_bytes.saturating_sub(baseline.put_away_bytes);
+        let logical_bytes = self.logical_bytes_for_machines(machine_ids);
+        let private_held_bytes = self.private_held_bytes_for_machines(machine_ids);
+        let physical_savings_ratio = single_vm_in_memory_delta.and_then(|single_delta| {
+            if single_delta == 0 || machine_ids.is_empty() {
+                None
+            } else {
+                Some(self.physical_cow_savings_ratio(baseline, single_delta, machine_ids.len()))
+            }
+        });
+        CowPhysicalDelta {
+            in_memory_delta_bytes,
+            put_away_delta_bytes,
+            logical_bytes,
+            private_held_bytes,
+            machine_count: machine_ids.len(),
+            physical_savings_ratio,
+        }
     }
 }
 

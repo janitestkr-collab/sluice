@@ -41,6 +41,10 @@ pub enum SysError {
     InvalidSignature,
     #[error("beacon timestamp skew {delta_ms} ms exceeds allowed window")]
     TimestampOutOfWindow { delta_ms: i64 },
+    #[error("replayed beacon nonce detected")]
+    ReplayDetected,
+    #[error("beacon connection read timed out")]
+    ReadTimeout,
     #[error("malformed beacon frame: {0}")]
     MalformedBeacon(String),
 }

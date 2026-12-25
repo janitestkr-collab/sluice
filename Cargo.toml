@@ -57,7 +57,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 toml = "1"
-tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "router", "server", "transport"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = { version = "0.5", features = ["util"] }
