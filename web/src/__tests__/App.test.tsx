@@ -1,9 +1,12 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { App } from '../App';
 
 describe('Sluice Operator Workbench', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
   it('renders Live Cutover hero, single Cutover v1 -> v2 CTA, and honest pre_kvm_fixture provenance', () => {
     render(<App />);
     expect(
@@ -65,5 +68,64 @@ describe('Sluice Operator Workbench', () => {
 
     await user.click(screen.getByRole('button', { name: /Run proof suite/i }));
     expect(screen.getByRole('heading', { name: /Warm-point burst scaling/i })).toBeInTheDocument();
+  });
+
+  it('switches active Virtax service via custom matte ServiceDropdown without raw select elements', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    expect(container.querySelectorAll('select')).toHaveLength(0);
+
+    const trigger = screen.getByRole('button', { name: /Active Virtax service/i });
+    await user.click(trigger);
+
+    const listbox = screen.getByRole('listbox', { name: /Active Virtax service/i });
+    expect(listbox).toBeInTheDocument();
+
+    const ledgerOpt = screen.getByRole('option', { name: /ledger-ws/i });
+    await user.pointer({ target: ledgerOpt, keys: '[MouseLeft]' });
+
+    expect(screen.getByText(/\$ sluice cutover ledger-ws/i)).toBeInTheDocument();
+  });
+
+  it('renders live SVG packet-flow topology and filters #141816 console receipts across All/Drain/WhoIs/Kernel', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(
+      screen.getByRole('img', { name: /Live Virtax packet-flow and replica drain topology diagram/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Unbroken emerald flow, amber drain/i)).toBeInTheDocument();
+
+    const pauseBtn = screen.getByRole('button', { name: 'Pause flow' });
+    await user.click(pauseBtn);
+    expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Kernel' }));
+    expect(screen.getByText('COW_IOCTL')).toBeInTheDocument();
+    expect(screen.getByText('EBPF_DROP')).toBeInTheDocument();
+    expect(screen.queryByText('ARC_SWAP')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'All' }));
+    await user.click(screen.getByRole('button', { name: 'Stock vx route' }));
+    expect(screen.getByText(/Crimson TCP RST drops/i)).toBeInTheDocument();
+  });
+
+  it('uses custom matte selectors in Zero-Trust & Spec and triggers CopyButton checkmark state', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const copyBtn = screen.getByRole('button', { name: /Copy Sluice CLI command/i });
+    await user.click(copyBtn);
+    expect(screen.getByText('Copied')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
+    const protocolTrigger = screen.getByRole('button', { name: /Protocol/i });
+    await user.click(protocolTrigger);
+    const http1Opt = screen.getByRole('option', { name: 'http1' });
+    await user.pointer({ target: http1Opt, keys: '[MouseLeft]' });
+
+    const specEditor = screen.getByRole('textbox', { name: /ServiceSpec JSON/i }) as HTMLTextAreaElement;
+    expect(specEditor.value).toContain('"protocol": "http1"');
   });
 });

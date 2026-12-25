@@ -10,9 +10,9 @@ html {
   font-size: 16px;
   line-height: 1.5;
   color: var(--color-ink);
-  background-color: var(--color-canvas-soft);
+  background-color: var(--surface-canvas);
   caret-color: var(--color-primary-deep);
-  scrollbar-color: var(--color-hairline-strong) var(--color-canvas-soft);
+  scrollbar-color: var(--color-hairline-strong) var(--surface-canvas);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -22,7 +22,7 @@ body {
   min-height: 100dvh;
   overflow-x: clip;
   color: var(--color-ink);
-  background-color: var(--color-canvas-soft);
+  background-color: var(--surface-canvas);
   font-family: var(--font-body);
   font-size: var(--text-body);
   font-weight: 400;
@@ -43,6 +43,11 @@ ol,
 figure,
 pre {
   margin: 0;
+}
+
+b,
+strong {
+  font-weight: 600;
 }
 
 h1,
@@ -86,6 +91,7 @@ button {
   cursor: pointer;
 }
 
+/* Instant focus-visible rings (zero transition delay) */
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
@@ -120,7 +126,7 @@ button {
   position: fixed;
   top: var(--space-sm);
   left: var(--space-sm);
-  z-index: 50;
+  z-index: 60;
   padding: var(--space-sm) var(--space-md);
   border-radius: var(--radius-sm);
   background-color: var(--color-ink);
@@ -130,8 +136,23 @@ button {
   text-decoration: none;
 }
 
+@media (prefers-contrast: more) {
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible,
+  .console-surface :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline-width: 3px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible,
+  .console-surface :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: 2px;
   }
 }

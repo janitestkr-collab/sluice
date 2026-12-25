@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BurstCowProofTab } from './components/BurstCowProofTab';
-import { StatusMark } from './components/Icons';
+import {
+  CutoverIcon,
+  PlayProofIcon,
+  StatusMark,
+  ValidateSpecIcon,
+} from './components/Icons';
 import { LiveCutoverTab } from './components/LiveCutoverTab';
+import { ServiceDropdown } from './components/ServiceDropdown';
 import { SluiceLogo } from './components/SluiceLogo';
 import {
   ZeroTrustSpecTab,
@@ -17,6 +23,7 @@ import {
   triggerHibernateWakeAction,
   type LiveCutoverState,
 } from './lib/cutoverEngine';
+import { useSlidingCapsule } from './lib/motion';
 import {
   getDefaultFixtureBundle,
   receiptEventToConsoleLine,
@@ -76,8 +83,21 @@ export function App() {
   const clusterTokenRef = useRef('');
   const closeStreamRef = useRef<(() => void) | null>(null);
   const tabButtonRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const tabListRef = useRef<HTMLDivElement | null>(null);
+
+  useSlidingCapsule(tabListRef, activeTab);
 
   const specValidation = useMemo(() => validateServiceSpecJson(specText), [specText]);
+
+  const serviceOptions = useMemo(
+    () =>
+      Object.entries(SERVICE_PRESETS).map(([key, spec]) => ({
+        value: key,
+        label: key,
+        meta: `${spec.protocol} / ${spec.transport === 'direct_overlay' ? 'DirectOverlay' : 'InsideTunnel'}`,
+      })),
+    [],
+  );
 
   useEffect(() => {
     const labels: Record<WorkbenchTabId, string> = {
@@ -218,7 +238,7 @@ export function App() {
         const line = receiptEventToConsoleLine(ev);
         setCutoverState((prev) => ({
           ...prev,
-          receipts: [...prev.receipts.slice(-9), line],
+          receipts: [...prev.receipts.slice(-11), line],
         }));
         setClusterState((prev) => ({
           ...prev,
@@ -279,8 +299,7 @@ export function App() {
         ? 'Live KVM receipt'
         : 'Pre-KVM fixture';
 
-  const provenanceTone =
-    bundle.provenance === 'pre_kvm_fixture' ? 'amber' : 'primary';
+  const provenanceTone = bundle.provenance === 'pre_kvm_fixture' ? 'amber' : 'primary';
 
   return (
     <div className="app-shell">
@@ -303,21 +322,21 @@ export function App() {
               <span className="brand-name">Sluice</span>
             </a>
 
-            <select
-              className="service-select"
-              aria-label="Active Virtax service"
+            <ServiceDropdown
               value={SERVICE_PRESETS[activeSpec.name] ? activeSpec.name : 'payments-grpc'}
-              onChange={(e) => handleServiceSwitch(e.target.value)}
-            >
-              {Object.keys(SERVICE_PRESETS).map((key) => (
-                <option key={key} value={key}>
-                  {key} ({bundle.virtaxVersion})
-                </option>
-              ))}
-            </select>
+              version={bundle.virtaxVersion}
+              options={serviceOptions}
+              onChange={handleServiceSwitch}
+              ariaLabel="Active Virtax service"
+            />
           </div>
 
-          <div className="tablist" role="tablist" aria-label="Sluice operator views">
+          <div
+            ref={tabListRef}
+            className="tablist capsule-track"
+            role="tablist"
+            aria-label="Sluice operator views"
+          >
             {TABS.map((tab, index) => (
               <button
                 key={tab.id}
@@ -327,7 +346,7 @@ export function App() {
                 type="button"
                 id={`tab-${tab.id}`}
                 role="tab"
-                className="tab-button"
+                className="tab-button btn-press-md"
                 aria-selected={activeTab === tab.id}
                 tabIndex={activeTab === tab.id ? 0 : -1}
                 onClick={() => selectTab(tab.id)}
@@ -346,11 +365,18 @@ export function App() {
 
             <button
               type="button"
-              className="btn-primary"
+              className="btn-primary btn-press-md"
               onClick={handlePrimaryAction}
               disabled={activeTab === 'burst' && proofRunning}
             >
-              {primaryCtaLabel}
+              {activeTab === 'cutover' ? (
+                <CutoverIcon />
+              ) : activeTab === 'burst' ? (
+                <PlayProofIcon />
+              ) : (
+                <ValidateSpecIcon />
+              )}
+              <span>{primaryCtaLabel}</span>
             </button>
           </div>
         </div>
@@ -359,6 +385,7 @@ export function App() {
       <main id="workbench-main" className="main-workspace" tabIndex={-1}>
         <div
           role="tabpanel"
+          className="tab-stage"
           aria-labelledby="tab-cutover"
           hidden={activeTab !== 'cutover'}
         >
@@ -366,6 +393,8 @@ export function App() {
             <LiveCutoverTab
               state={cutoverState}
               transport={activeSpec.transport}
+              arcSwapLatencyMs={bundle.cutover.arcSwapLatencyMs}
+              cowSharedPct={bundle.cow.sharedPct}
               streamConnected={clusterState.status === 'connected'}
               streamPaused={streamPaused}
               onToggleStreamPause={() => setStreamPaused((p) => !p)}
@@ -388,6 +417,7 @@ export function App() {
 
         <div
           role="tabpanel"
+          className="tab-stage"
           aria-labelledby="tab-burst"
           hidden={activeTab !== 'burst'}
         >
@@ -402,6 +432,7 @@ export function App() {
 
         <div
           role="tabpanel"
+          className="tab-stage"
           aria-labelledby="tab-spec"
           hidden={activeTab !== 'spec'}
         >
