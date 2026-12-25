@@ -1,0 +1,31 @@
+[package]
+name = "sluice-hostd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Virtax Host Service validating guest readiness beacons via virtax.cluster.Hosted/{WhoIs,Call} and forwarding verified events via sluice-sys"
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sluice-proto.workspace = true
+sluice-sys.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
