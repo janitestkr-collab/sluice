@@ -17,11 +17,9 @@ sluice-ctrl.workspace = true
 sluice-proto.workspace = true
 sluice-proxy.workspace = true
 sluice-sys.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

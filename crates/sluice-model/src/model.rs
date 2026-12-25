@@ -315,7 +315,7 @@ pub const fn validate_virtax_rpc(
     }
 }
 
-// Bitfield layout inside `CompactState(u64)` (45 bits used, 19 bits spare; zero synthetic flags or padding):
+// Bitfield layout inside `CompactState(u64)` (44 bits used, 20 bits spare; zero synthetic flags or padding):
 //   0..3    phase[0]           (3 bits: ReplicaPhase 0..=5)
 //   3..6    phase[1]           (3 bits: ReplicaPhase 0..=5)
 //   6..8    in_flight[0]       (2 bits: 0..=3)
@@ -338,7 +338,6 @@ pub const fn validate_virtax_rpc(
 //   38..40  vx_wanted[1]       (2 bits: VirtaxPhase 0..=3)
 //   40      sluiced_alive      (1 bit)
 //   41..44  point_state        (3 bits: PointState 0..=4)
-//   44      disk_bank_ready    (1 bit)
 
 const SHIFT_PHASE_V1: u32 = 0;
 const SHIFT_PHASE_V2: u32 = 3;
@@ -362,9 +361,8 @@ const SHIFT_VX_PHASE_V2: u32 = 36;
 const SHIFT_VX_WANTED_V2: u32 = 38;
 const SHIFT_SLUICED_ALIVE: u32 = 40;
 const SHIFT_POINT_STATE: u32 = 41;
-const SHIFT_DISK_BANK_READY: u32 = 44;
 
-pub const COMPACT_STATE_USED_BITS: u32 = 45;
+pub const COMPACT_STATE_USED_BITS: u32 = 44;
 pub const COMPACT_STATE_SPARE_BITS: u32 = 64 - COMPACT_STATE_USED_BITS;
 
 /// Descriptor for one packed bitfield in `CompactState`, used by automated anti-padding proofs.
@@ -382,8 +380,8 @@ impl StateFieldSpec {
     }
 }
 
-/// Complete non-overlapping inventory of all 26 bitfields covering all 45 used bits of `CompactState`.
-pub const ALL_STATE_FIELDS: [StateFieldSpec; 26] = [
+/// Complete non-overlapping inventory of all 25 bitfields covering all 44 used bits of `CompactState`.
+pub const ALL_STATE_FIELDS: [StateFieldSpec; 25] = [
     StateFieldSpec { name: "phase_v1", shift: SHIFT_PHASE_V1, width: 3 },
     StateFieldSpec { name: "phase_v2", shift: SHIFT_PHASE_V2, width: 3 },
     StateFieldSpec { name: "in_flight_v1", shift: SHIFT_IN_FLIGHT_V1, width: 2 },
@@ -409,10 +407,9 @@ pub const ALL_STATE_FIELDS: [StateFieldSpec; 26] = [
     StateFieldSpec { name: "vx_wanted_v2", shift: SHIFT_VX_WANTED_V2, width: 2 },
     StateFieldSpec { name: "sluiced_alive", shift: SHIFT_SLUICED_ALIVE, width: 1 },
     StateFieldSpec { name: "point_state", shift: SHIFT_POINT_STATE, width: 3 },
-    StateFieldSpec { name: "disk_bank_ready", shift: SHIFT_DISK_BANK_READY, width: 1 },
 ];
 
-// Compile-time bitfield layout verification: zero overlaps, zero gaps, exact 45/64 bits.
+// Compile-time bitfield layout verification: zero overlaps, zero gaps, exact 44/64 bits.
 const _: () = {
     let mut union_mask = 0u64;
     let mut total_width = 0u32;
@@ -427,8 +424,8 @@ const _: () = {
     }
     assert!(total_width == COMPACT_STATE_USED_BITS);
     assert!(union_mask == (1u64 << COMPACT_STATE_USED_BITS) - 1);
-    assert!(COMPACT_STATE_USED_BITS == 45);
-    assert!(COMPACT_STATE_SPARE_BITS == 19);
+    assert!(COMPACT_STATE_USED_BITS == 44);
+    assert!(COMPACT_STATE_SPARE_BITS == 20);
 };
 
 /// Canonical 64-bit packed state encoding the Sluice + Virtax + SQLite WAL model.
@@ -455,7 +452,6 @@ impl CompactState {
         s = s.with_vx_wanted(1, VirtaxPhase::Absent);
         s = s.with_sluiced_alive(true);
         s = s.with_point_state(PointState::None);
-        s = s.with_disk_bank_ready(false);
         s
     }
 
@@ -718,20 +714,10 @@ impl CompactState {
         self.set_bits(SHIFT_POINT_STATE, 0b111, state as u8)
     }
 
-    #[inline]
-    pub const fn disk_bank_ready(self) -> bool {
-        self.get_bits(SHIFT_DISK_BANK_READY, 0b1) != 0
-    }
-
-    #[inline]
-    pub const fn with_disk_bank_ready(self, ready: bool) -> Self {
-        self.set_bits(SHIFT_DISK_BANK_READY, 0b1, ready as u8)
-    }
-
     /// Derived storage-pool utilization percentage enforced by `PoolBudgetGuard` (`<= 75%`).
     ///
-    /// Couples active VM disks (`25%` each), retained Point layers (`25%`), and `DiskBank`
-    /// pre-copied scratch disks (`15%`) without introducing artificial state-space dimensions.
+    /// Couples active VM disks (`25%` each) and retained Point layers (`25%`) without introducing
+    /// inert or artificial state-space dimensions.
     #[inline]
     pub const fn pool_utilization_pct(self) -> u8 {
         let mut pct: u8 = 0;
@@ -743,9 +729,6 @@ impl CompactState {
         }
         if !matches!(self.point_state(), PointState::None) {
             pct += 25;
-        }
-        if self.disk_bank_ready() {
-            pct += 15;
         }
         pct
     }
@@ -770,7 +753,6 @@ impl CompactState {
             virtax_wanted: [self.vx_wanted(0), self.vx_wanted(1)],
             sluiced_alive: self.sluiced_alive(),
             point_state: self.point_state(),
-            disk_bank_ready: self.disk_bank_ready(),
         }
     }
 
@@ -870,7 +852,6 @@ pub struct DecodedState {
     pub virtax_wanted: [VirtaxPhase; 2],
     pub sluiced_alive: bool,
     pub point_state: PointState,
-    pub disk_bank_ready: bool,
 }
 
 /// Formal safety, liveness, and protocol contract invariants verified structurally on every
@@ -1048,7 +1029,6 @@ pub enum Action {
     DispatchFromPointWake {
         replica: u8,
         egress: VirtaxEgressEncoding,
-        disk_bank_hit: bool,
     },
     NotifyWakeFailed,
     WakeRpcFailed(u8),
@@ -1060,7 +1040,6 @@ pub enum Action {
     CreateMachineFromPoint {
         replica: u8,
         egress: VirtaxEgressEncoding,
-        disk_bank_hit: bool,
     },
     StartMachine(u8),
     VirtaxSettle(u8),
@@ -1083,7 +1062,6 @@ pub enum Action {
     },
     PointReadyAndPin,
     PointDrillPromoteGolden,
-    ReplenishDiskBank,
     PointUnpin,
     PointRemove,
     SigkillSluiced,
@@ -1105,28 +1083,16 @@ impl Action {
             Self::HoldGateArrive => "HoldGateArrive".to_owned(),
             Self::HoldGateClientCancel => "HoldGateClientCancel".to_owned(),
             Self::DispatchWakeRpc(r) => format!("Machine.Wake(v{})", r + 1),
-            Self::DispatchFromPointWake {
-                replica,
-                disk_bank_hit,
-                ..
-            } => format!(
-                "Machine.CreateFromPointWake(v{}, bank_hit={})",
-                replica + 1,
-                disk_bank_hit
-            ),
+            Self::DispatchFromPointWake { replica, .. } => {
+                format!("Machine.CreateFromPointWake(v{})", replica + 1)
+            }
             Self::NotifyWakeFailed => "HoldGate.NotifyWakeFailed".to_owned(),
             Self::WakeRpcFailed(r) => format!("WakeRpcFailed(v{})", r + 1),
             Self::HoldGateRelease => "HoldGateRelease".to_owned(),
             Self::CreateMachineOci { replica, .. } => format!("Machine.CreateOci(v{})", replica + 1),
-            Self::CreateMachineFromPoint {
-                replica,
-                disk_bank_hit,
-                ..
-            } => format!(
-                "Machine.CreateFromPoint(v{}, bank_hit={})",
-                replica + 1,
-                disk_bank_hit
-            ),
+            Self::CreateMachineFromPoint { replica, .. } => {
+                format!("Machine.CreateFromPoint(v{})", replica + 1)
+            }
             Self::StartMachine(r) => format!("Machine.Start(v{})", r + 1),
             Self::VirtaxSettle(r) => format!("VirtaxSettle(v{})", r + 1),
             Self::BeaconPromoteHealthy(r) => format!("BeaconPromoteHealthy(v{})", r + 1),
@@ -1147,11 +1113,87 @@ impl Action {
             Self::CapturePointStart { .. } => "CapturePointStart".to_owned(),
             Self::PointReadyAndPin => "PointReadyAndPin".to_owned(),
             Self::PointDrillPromoteGolden => "PointDrillPromoteGolden".to_owned(),
-            Self::ReplenishDiskBank => "ReplenishDiskBank".to_owned(),
             Self::PointUnpin => "PointUnpin".to_owned(),
             Self::PointRemove => "PointRemove".to_owned(),
             Self::SigkillSluiced => "SigkillSluiced".to_owned(),
             Self::RestartSluiced => "RestartSluiced".to_owned(),
+        }
+    }
+
+    /// Canonical variant name without decorative payloads, used for replay coverage and anti-padding audits.
+    pub const fn kind_name(self) -> &'static str {
+        match self {
+            Self::Initial => "Initial",
+            Self::LoadSnapshot(_) => "LoadSnapshot",
+            Self::BeginTryAcquire(_) => "BeginTryAcquire",
+            Self::CommitAcquireStream(_) => "CommitAcquireStream",
+            Self::RollbackAcquireStream(_) => "RollbackAcquireStream",
+            Self::ReleaseStream(_) => "ReleaseStream",
+            Self::StartWsUpgrade(_) => "StartWsUpgrade",
+            Self::FinishWsUpgrade(_) => "FinishWsUpgrade",
+            Self::CloseWs(_) => "CloseWs",
+            Self::HoldGateArrive => "HoldGateArrive",
+            Self::HoldGateClientCancel => "HoldGateClientCancel",
+            Self::DispatchWakeRpc(_) => "DispatchWakeRpc",
+            Self::DispatchFromPointWake { .. } => "DispatchFromPointWake",
+            Self::NotifyWakeFailed => "NotifyWakeFailed",
+            Self::WakeRpcFailed(_) => "WakeRpcFailed",
+            Self::HoldGateRelease => "HoldGateRelease",
+            Self::CreateMachineOci { .. } => "CreateMachineOci",
+            Self::CreateMachineFromPoint { .. } => "CreateMachineFromPoint",
+            Self::StartMachine(_) => "StartMachine",
+            Self::VirtaxSettle(_) => "VirtaxSettle",
+            Self::BeaconPromoteHealthy(_) => "BeaconPromoteHealthy",
+            Self::ReplicaStartupFault(_) => "ReplicaStartupFault",
+            Self::CommitWalTarget => "CommitWalTarget",
+            Self::StartCanarySplit => "StartCanarySplit",
+            Self::AutoRollbackCanary => "AutoRollbackCanary",
+            Self::AtomicCutover(_) => "AtomicCutover",
+            Self::DrainTimeout(_) => "DrainTimeout",
+            Self::AbortHibernateAfterDrainTimeout(_) => "AbortHibernateAfterDrainTimeout",
+            Self::FinishDrain(_) => "FinishDrain",
+            Self::StopMachine(_) => "StopMachine",
+            Self::RemoveMachine(_) => "RemoveMachine",
+            Self::BeginHibernateService => "BeginHibernateService",
+            Self::HibernateMachine(_) => "HibernateMachine",
+            Self::CapturePointStart { .. } => "CapturePointStart",
+            Self::PointReadyAndPin => "PointReadyAndPin",
+            Self::PointDrillPromoteGolden => "PointDrillPromoteGolden",
+            Self::PointUnpin => "PointUnpin",
+            Self::PointRemove => "PointRemove",
+            Self::SigkillSluiced => "SigkillSluiced",
+            Self::RestartSluiced => "RestartSluiced",
+        }
+    }
+
+    /// Target replica index (`Some(0)` or `Some(1)`) when this action addresses a specific replica.
+    pub const fn target_replica(self) -> Option<u8> {
+        match self {
+            Self::LoadSnapshot(r)
+            | Self::BeginTryAcquire(r)
+            | Self::CommitAcquireStream(r)
+            | Self::RollbackAcquireStream(r)
+            | Self::ReleaseStream(r)
+            | Self::StartWsUpgrade(r)
+            | Self::FinishWsUpgrade(r)
+            | Self::CloseWs(r)
+            | Self::DispatchWakeRpc(r)
+            | Self::DispatchFromPointWake { replica: r, .. }
+            | Self::WakeRpcFailed(r)
+            | Self::CreateMachineOci { replica: r, .. }
+            | Self::CreateMachineFromPoint { replica: r, .. }
+            | Self::StartMachine(r)
+            | Self::VirtaxSettle(r)
+            | Self::BeaconPromoteHealthy(r)
+            | Self::ReplicaStartupFault(r)
+            | Self::AtomicCutover(r)
+            | Self::DrainTimeout(r)
+            | Self::AbortHibernateAfterDrainTimeout(r)
+            | Self::FinishDrain(r)
+            | Self::StopMachine(r)
+            | Self::RemoveMachine(r)
+            | Self::HibernateMachine(r) => Some(r),
+            _ => None,
         }
     }
 
@@ -1460,13 +1502,12 @@ pub fn next_transitions(
         // In-flight captures are abandoned on restart; PinnedUndrilled, GoldenDrilled, and
         // UnpinnedGc persist in Virtax/WAL and complete cleanly after restart.
         if state.point_state() == PointState::Capturing {
-            next = next
-                .with_point_state(PointState::None)
-                .with_disk_bank_ready(false);
+            next = next.with_point_state(PointState::None);
         }
 
         // Reconcile each VM against authoritative Virtax (phase, wanted).
         let mut any_waking = false;
+        let mut any_warming_settled = false;
         for r in 0..2usize {
             let vx_p = next.vx_phase(r);
             let vx_w = next.vx_wanted(r);
@@ -1475,6 +1516,9 @@ pub fn next_transitions(
                     if restored_target.routes_to(r) {
                         ReplicaPhase::Healthy
                     } else if next.phase(r) == ReplicaPhase::Warming {
+                        if restored_target == RoutingTarget::NoneHeld {
+                            any_warming_settled = true;
+                        }
                         ReplicaPhase::Warming
                     } else if next.phase(r) == ReplicaPhase::Healthy
                         && restored_target != RoutingTarget::NoneHeld
@@ -1506,11 +1550,12 @@ pub fn next_transitions(
 
         if any_waking {
             next = next.with_wake_latch(true).with_wake_rpcs_active(1);
+        } else if any_warming_settled {
+            next = next.with_wake_latch(true).with_wake_rpcs_active(0);
         } else if matches!(mutant, Some(MutantId::M17DeadlockMissingSigkillReconcile))
             && restored_target == RoutingTarget::NoneHeld
-            && state.wake_latch()
         {
-            // M17: restart forgets to reset HoldGate wake_latch after SIGKILL dropped wake_tx.
+            // M17: restart leaves HoldGate wake_latch latched with no active wake task after SIGKILL.
             next = next.with_wake_latch(true).with_wake_rpcs_active(0);
         } else {
             next = next.with_wake_latch(false).with_wake_rpcs_active(0);
@@ -1748,19 +1793,16 @@ pub fn next_transitions(
                 && !state.acquiring(0)
                 && state.stale_reader() != StaleReader::ReadingV1
             {
-                let disk_bank_hit = state.disk_bank_ready();
                 let next = state
                     .with_wake_queued(false)
                     .with_wake_rpcs_active(1)
                     .with_phase(0, ReplicaPhase::Warming)
                     .with_vx_phase(0, VirtaxPhase::Stopped)
-                    .with_vx_wanted(0, VirtaxPhase::Running)
-                    .with_disk_bank_ready(false);
+                    .with_vx_wanted(0, VirtaxPhase::Running);
                 out.push((
                     Action::DispatchFromPointWake {
                         replica: 0,
                         egress: encode_zero_egress(mutant),
-                        disk_bank_hit,
                     },
                     next,
                 ));
@@ -1836,17 +1878,14 @@ pub fn next_transitions(
             };
             let egress = encode_zero_egress(mutant);
             if use_from_point {
-                let disk_bank_hit = state.disk_bank_ready();
                 let next = state
                     .with_phase(r, ReplicaPhase::Warming)
                     .with_vx_phase(r, VirtaxPhase::Stopped)
-                    .with_vx_wanted(r, VirtaxPhase::Running)
-                    .with_disk_bank_ready(false);
+                    .with_vx_wanted(r, VirtaxPhase::Running);
                 out.push((
                     Action::CreateMachineFromPoint {
                         replica: r as u8,
                         egress,
-                        disk_bank_hit,
                     },
                     next,
                 ));
@@ -2212,23 +2251,16 @@ pub fn next_transitions(
             }
             out.push((
                 Action::PointUnpin,
-                state
-                    .with_point_state(PointState::UnpinnedGc)
-                    .with_disk_bank_ready(false),
+                state.with_point_state(PointState::UnpinnedGc),
             ));
             if matches!(mutant, Some(MutantId::M22RemovePinnedPointWithoutUnpin)) {
                 out.push((
                     Action::PointRemove,
-                    state
-                        .with_point_state(PointState::None)
-                        .with_disk_bank_ready(false),
+                    state.with_point_state(PointState::None),
                 ));
             }
         }
         PointState::GoldenDrilled => {
-            if !state.disk_bank_ready() && state.pool_utilization_pct() + 15 <= 75 {
-                out.push((Action::ReplenishDiskBank, state.with_disk_bank_ready(true)));
-            }
             // Protected-point guard: never unpin/GC the active GoldenDrilled Point while the
             // service is scaled to zero (`NoneHeld`), since an in-flight FromPoint wake could
             // fail and strand the service with zero VMs and zero golden Points.
@@ -2236,9 +2268,7 @@ pub fn next_transitions(
             if !protected_golden {
                 out.push((
                     Action::PointUnpin,
-                    state
-                        .with_point_state(PointState::UnpinnedGc)
-                        .with_disk_bank_ready(false),
+                    state.with_point_state(PointState::UnpinnedGc),
                 ));
             }
             if matches!(mutant, Some(MutantId::M22RemovePinnedPointWithoutUnpin))
@@ -2246,25 +2276,21 @@ pub fn next_transitions(
             {
                 out.push((
                     Action::PointRemove,
-                    state
-                        .with_point_state(PointState::None)
-                        .with_disk_bank_ready(false),
+                    state.with_point_state(PointState::None),
                 ));
             }
         }
         PointState::UnpinnedGc => {
             out.push((
                 Action::PointRemove,
-                state
-                    .with_point_state(PointState::None)
-                    .with_disk_bank_ready(false),
+                state.with_point_state(PointState::None),
             ));
         }
         _ => {}
     }
 
     // -------------------------------------------------------------------------
-    // 9. Sudden SIGKILL of sluiced at any live control-plane state
+    // 9. Sudden SIGKILL of sluiced at any live control-plane state (wipes all volatile RAM)
     // -------------------------------------------------------------------------
     let crashed = state
         .with_sluiced_alive(false)
@@ -2280,6 +2306,7 @@ pub fn next_transitions(
         .with_drain_timed_out(1, false)
         .with_stale_reader(StaleReader::None)
         .with_hold_gate_held(0)
+        .with_wake_latch(false)
         .with_wake_queued(false);
     out.push((Action::SigkillSluiced, crashed));
 }

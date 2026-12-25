@@ -2263,3 +2263,392 @@ async fn l7_health_probe_http_and_grpc_support_inside_tunnel_and_fallback() {
     http_task.abort();
     grpc_task.abort();
 }
+
+struct WalOrderSpyBackend {
+    inner: Arc<InMemoryVirtaxBackend>,
+    db_path: std::path::PathBuf,
+    service_name: String,
+    stop_observations: std::sync::Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl WalOrderSpyBackend {
+    fn new(
+        inner: Arc<InMemoryVirtaxBackend>,
+        db_path: std::path::PathBuf,
+        service_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner,
+            db_path,
+            service_name: service_name.into(),
+            stop_observations: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn stop_observations(&self) -> Vec<(String, Option<String>)> {
+        self.stop_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl VirtaxControlBackend for WalOrderSpyBackend {
+    fn cluster_version(
+        &self,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<sluice_ctrl::ClusterVersionInfo, CtrlError>>
+    {
+        self.inner.cluster_version()
+    }
+
+    fn cluster_pool(&self) -> sluice_ctrl::backend::BoxFuture<'_, Result<PoolUsage, CtrlError>> {
+        self.inner.cluster_pool()
+    }
+
+    fn subscribe_events(
+        &self,
+        after: Option<u64>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<tokio::sync::mpsc::Receiver<ClusterEvent>, CtrlError>,
+    > {
+        self.inner.subscribe_events(after)
+    }
+
+    fn create_disk_from_image(
+        &self,
+        image: &str,
+        credential: Option<String>,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::machine::Disk, CtrlError>,
+    > {
+        self.inner
+            .create_disk_from_image(image, credential, name, labels)
+    }
+
+    fn copy_disk(
+        &self,
+        source_disk_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::machine::Disk, CtrlError>,
+    > {
+        self.inner.copy_disk(source_disk_id, name, labels)
+    }
+
+    fn wait_disk_ready(
+        &self,
+        disk_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::machine::Disk, CtrlError>,
+    > {
+        self.inner.wait_disk_ready(disk_id)
+    }
+
+    fn list_disks(
+        &self,
+        unused: Option<bool>,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<Vec<sluice_proto::pb::virtax::machine::Disk>, CtrlError>,
+    > {
+        self.inner.list_disks(unused, labels)
+    }
+
+    fn remove_disk(&self, disk_id: &str) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        self.inner.remove_disk(disk_id)
+    }
+
+    fn create_machine(
+        &self,
+        spec: CreateMachineSpec,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::cluster::Placed, CtrlError>,
+    > {
+        self.inner.create_machine(spec)
+    }
+
+    fn get_machine(
+        &self,
+        machine_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::cluster::Placed, CtrlError>,
+    > {
+        self.inner.get_machine(machine_id)
+    }
+
+    fn list_machines(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<Vec<sluice_proto::pb::virtax::cluster::Placed>, CtrlError>,
+    > {
+        self.inner.list_machines(labels)
+    }
+
+    fn start_machine(
+        &self,
+        machine_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        self.inner.start_machine(machine_id)
+    }
+
+    fn stop_machine(
+        &self,
+        machine_id: &str,
+        force: bool,
+        grace_ms: Option<u64>,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        let wal_rev = StateStore::open(&self.db_path)
+            .ok()
+            .and_then(|s| s.get_service(&self.service_name).ok().flatten())
+            .map(|svc| svc.active_revision);
+        self.stop_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((machine_id.to_owned(), wal_rev));
+        self.inner.stop_machine(machine_id, force, grace_ms)
+    }
+
+    fn hibernate_machine(
+        &self,
+        machine_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        self.inner.hibernate_machine(machine_id)
+    }
+
+    fn wake_machine(
+        &self,
+        machine_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        self.inner.wake_machine(machine_id)
+    }
+
+    fn remove_machine(
+        &self,
+        machine_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Vec<String>, CtrlError>> {
+        self.inner.remove_machine(machine_id)
+    }
+
+    fn resize_machine(
+        &self,
+        machine_id: &str,
+        cpus: Option<u32>,
+        memory_bytes: Option<u64>,
+    ) -> sluice_ctrl::backend::BoxFuture<
+        '_,
+        Result<sluice_proto::pb::virtax::cluster::Placed, CtrlError>,
+    > {
+        self.inner
+            .resize_machine(machine_id, cpus, memory_bytes)
+    }
+
+    fn capture_point(
+        &self,
+        machine_id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Point, CtrlError>> {
+        self.inner.capture_point(machine_id, name, labels)
+    }
+
+    fn wait_point_ready(
+        &self,
+        point_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Point, CtrlError>> {
+        self.inner.wait_point_ready(point_id)
+    }
+
+    fn pin_point(
+        &self,
+        point_id: &str,
+        workers: Vec<String>,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Point, CtrlError>> {
+        self.inner.pin_point(point_id, workers)
+    }
+
+    fn unpin_point(
+        &self,
+        point_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Point, CtrlError>> {
+        self.inner.unpin_point(point_id)
+    }
+
+    fn get_point(
+        &self,
+        point_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Point, CtrlError>> {
+        self.inner.get_point(point_id)
+    }
+
+    fn list_points(
+        &self,
+        labels: BTreeMap<String, String>,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<Vec<Point>, CtrlError>> {
+        self.inner.list_points(labels)
+    }
+
+    fn remove_point(
+        &self,
+        point_id: &str,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<(), CtrlError>> {
+        self.inner.remove_point(point_id)
+    }
+
+    fn write_file_chunked(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> sluice_ctrl::backend::BoxFuture<'_, Result<sluice_ctrl::FsWriteReport, CtrlError>> {
+        self.inner.write_file_chunked(machine_id, path, data, mode)
+    }
+
+    fn inside_tunnel_dialer(&self) -> Option<Arc<dyn InsideTunnelDialer>> {
+        self.inner.inside_tunnel_dialer()
+    }
+}
+
+#[tokio::test]
+async fn cutover_commits_wal_before_stopping_old_vm_and_hibernate_timeout_restores_healthy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("ctr3-wal.sqlite");
+    let store = Arc::new(StateStore::open(&db_path).expect("open on-disk WAL store"));
+    assert_eq!(
+        store.journal_mode().expect("journal_mode").to_lowercase(),
+        "wal"
+    );
+
+    let inner_backend = Arc::new(InMemoryVirtaxBackend::new());
+    let spy = Arc::new(WalOrderSpyBackend::new(
+        Arc::clone(&inner_backend),
+        db_path.clone(),
+        "ctr3-svc",
+    ));
+    let orch = Orchestrator::new(
+        spy.clone(),
+        Arc::clone(&store),
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(true),
+    );
+
+    let mut spec = sample_spec("ctr3-svc");
+    spec.drain.drain_timeout_ms = 30;
+    orch.upsert_service(spec).expect("upsert service");
+
+    let dep = orch
+        .deploy_revision(
+            "ctr3-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+    let v1_vm = dep.machines[0].clone();
+
+    let cutover = orch
+        .cutover(
+            "ctr3-svc",
+            CutoverRequest {
+                to_revision: "v2".to_owned(),
+                image: Some("demo:v2".to_owned()),
+                stop_old: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cutover v1->v2");
+    let v2_vm = cutover.new_machines[0].clone();
+
+    // CTR-3: At the exact instant Machine.Stop(v1) ran, on-disk SQLite WAL MUST already
+    // have committed active_revision == "v2".
+    let observations = spy.stop_observations();
+    assert!(
+        !observations.is_empty(),
+        "expected Machine.Stop observation for replaced v1 replica"
+    );
+    let (stopped_id, observed_wal_rev) = &observations[0];
+    assert_eq!(stopped_id, &v1_vm);
+    assert_eq!(
+        observed_wal_rev.as_deref(),
+        Some("v2"),
+        "CTR-3 violation: SQLite WAL active_revision must commit 'v2' BEFORE Machine.Stop(v1)"
+    );
+
+    // Simulate SIGKILL + restart against the same on-disk WAL + Virtax backend.
+    drop(orch);
+    drop(store);
+    let reopened = Arc::new(StateStore::open(&db_path).expect("reopen WAL store"));
+    let recovered = Orchestrator::new(
+        inner_backend.clone(),
+        reopened,
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(true),
+    );
+    recovered
+        .reconcile_after_restart()
+        .await
+        .expect("reconcile after restart");
+    assert_eq!(
+        recovered
+            .service_status("ctr3-svc")
+            .expect("service status")
+            .active_revision,
+        "v2"
+    );
+    assert!(
+        recovered.routing().has_healthy_replica("ctr3-svc"),
+        "reconciled v2 replica must remain Healthy and routable after SIGKILL"
+    );
+
+    // Hibernate DrainOutcome::TimedOut MUST restore ReplicaPhase::Healthy and routing snapshot.
+    let v2_rep = recovered
+        .get_replica_state("ctr3-svc", &v2_vm)
+        .expect("v2 replica present");
+    let active_guard = v2_rep.try_acquire_stream().expect("acquire active stream");
+    let err = recovered
+        .hibernate_service("ctr3-svc")
+        .await
+        .expect_err("hibernate must time out while active stream is held");
+    assert!(
+        matches!(
+            err,
+            CtrlError::DrainTimedOut {
+                remaining_in_flight: 1,
+                remaining_ws: 0,
+                ..
+            }
+        ),
+        "unexpected hibernate error: {err:?}"
+    );
+    assert_eq!(
+        v2_rep.phase(),
+        ReplicaPhase::Healthy,
+        "DrainOutcome::TimedOut must restore ReplicaPhase::Healthy instead of stranding Draining"
+    );
+    assert!(
+        recovered.routing().has_healthy_replica("ctr3-svc"),
+        "DrainOutcome::TimedOut must rebuild routing snapshot with Healthy v2 replica"
+    );
+    let second_guard = v2_rep
+        .try_acquire_stream()
+        .expect("new stream admission must succeed after hibernate timeout recovery");
+    drop(second_guard);
+    drop(active_guard);
+}

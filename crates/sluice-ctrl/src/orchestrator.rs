@@ -2654,6 +2654,28 @@ impl Orchestrator {
             .and_then(|s| s.pools.iter().find(|p| p.revision_id == new_revision))
             .map(|p| Arc::clone(&p.slo));
 
+        // CTR-3 WAL durability: durably commit active_revision = new_revision to SQLite WAL
+        // BEFORE stopping or removing any replaced old replicas so SIGKILL mid-teardown
+        // always reconciles onto live new_revision VMs.
+        let stored_svc = {
+            let mut services = self.lock_services();
+            let rt = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.active_revision = new_revision.to_owned();
+            rt.canary_revision = None;
+            rt.canary_weight = 0;
+            rt.last_activity_at = Instant::now();
+            if let Some(slo) = installed_slo {
+                rt.slo_trackers.insert(new_revision.to_owned(), slo);
+            }
+            for rep in &new_replicas {
+                rt.replicas.insert(rep.id.clone(), Arc::clone(rep));
+            }
+            rt.to_stored_service()
+        };
+        self.store.upsert_service(&stored_svc)?;
+
         // Mechanically fenced: old replicas have ALREADY completed drain (in_flight == 0 && active_ws == 0).
         let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)
             .clamp(Duration::from_secs(10), Duration::from_secs(30));
@@ -2676,28 +2698,8 @@ impl Orchestrator {
                 }
                 let _ = self.store.delete_replica(&old.id);
             }
-        } else {
-            for old in &old_replicas_to_stop {
-                let _ = self
-                    .store
-                    .update_replica_phase(&old.id, ReplicaPhase::Quiesced);
-            }
-        }
-
-        // Persist updated active revision & prune stopped old replicas from active map.
-        let stored_svc = {
             let mut services = self.lock_services();
-            let rt = services
-                .get_mut(service_name)
-                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            rt.active_revision = new_revision.to_owned();
-            rt.canary_revision = None;
-            rt.canary_weight = 0;
-            rt.last_activity_at = Instant::now();
-            if let Some(slo) = installed_slo {
-                rt.slo_trackers.insert(new_revision.to_owned(), slo);
-            }
-            if stop_old {
+            if let Some(rt) = services.get_mut(service_name) {
                 for old in &old_replicas_to_stop {
                     rt.replicas.remove(&old.id);
                     rt.replica_roles.remove(&old.id);
@@ -2705,12 +2707,13 @@ impl Orchestrator {
                     rt.replica_boot_disks.remove(&old.id);
                 }
             }
-            for rep in &new_replicas {
-                rt.replicas.insert(rep.id.clone(), Arc::clone(rep));
+        } else {
+            for old in &old_replicas_to_stop {
+                let _ = self
+                    .store
+                    .update_replica_phase(&old.id, ReplicaPhase::Quiesced);
             }
-            rt.to_stored_service()
-        };
-        self.store.upsert_service(&stored_svc)?;
+        }
 
         let swap_elapsed_ms = report.swap_elapsed.as_millis() as u64;
         let cutover_elapsed = cutover_started.elapsed();
@@ -3125,22 +3128,41 @@ impl Orchestrator {
             self.proxy.retire_replica(&rep.id);
         }
 
+        let restore_unhibernated = || {
+            for r in &active_replicas {
+                if matches!(r.phase(), ReplicaPhase::Draining | ReplicaPhase::Quiesced) {
+                    r.set_phase(ReplicaPhase::Healthy);
+                }
+            }
+            self.rebuild_service_routing_snapshot(service_name);
+            let hg = {
+                let services = self.lock_services();
+                services.get(service_name).map(|rt| Arc::clone(&rt.hold_gate))
+            };
+            if let Some(hg) = hg {
+                hg.notify_ready();
+            }
+        };
+
         // Mechanical drain fence: never call Machine.Hibernate until in_flight == 0 && active_ws == 0
         // and the Virtax machine is settled in Phase::Running.
         let mut hibernated = Vec::with_capacity(active_replicas.len());
         for rep in &active_replicas {
             match rep.drain(drain_policy).await {
                 DrainOutcome::Drained { .. } => {
-                    wait_for_machine_phase(
+                    if let Err(err) = wait_for_machine_phase(
                         self.backend.as_ref(),
                         &rep.id,
                         Phase::Running,
                         Duration::from_secs(15),
                     )
-                    .await?;
+                    .await
+                    {
+                        restore_unhibernated();
+                        return Err(err);
+                    }
                     if let Err(err) = self.backend.hibernate_machine(&rep.id).await {
-                        rep.set_phase(ReplicaPhase::Healthy);
-                        self.rebuild_service_routing_snapshot(service_name);
+                        restore_unhibernated();
                         return Err(err);
                     }
                     wait_for_machine_phase(
@@ -3159,6 +3181,7 @@ impl Orchestrator {
                     remaining_in_flight,
                     remaining_ws,
                 } => {
+                    restore_unhibernated();
                     return Err(CtrlError::DrainTimedOut {
                         replica_id: rep.id.clone(),
                         remaining_in_flight,
