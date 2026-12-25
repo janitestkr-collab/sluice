@@ -1464,11 +1464,17 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
+ "http",
  "serde",
  "serde_json",
  "sha2",
+ "sluice-ctrl",
+ "sluice-proto",
+ "sluice-proxy",
+ "sluice-sys",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

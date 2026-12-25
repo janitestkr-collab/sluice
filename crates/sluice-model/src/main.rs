@@ -10,7 +10,7 @@ use sluice_model::{run_full_verification, write_receipt_json};
 #[derive(Debug, Parser)]
 #[command(
     name = "sluice-model",
-    about = "Exhaustive BFS state-space model checker and 20-mutant fault-injection verifier for Sluice"
+    about = "Exhaustive BFS state-space verifier, production refinement checker, and structural mutant suite for Sluice"
 )]
 struct Cli {
     /// Output path for the canonical JSON verification receipt.
@@ -51,14 +51,26 @@ fn main() -> ExitCode {
             }
         }
     } else if !cli.quiet {
+        let cf_bad =
+            receipt.state_space.crash_free_deadlocks + receipt.state_space.crash_free_unrecoverable;
+        let cr_bad = receipt.state_space.crash_recovery_deadlocks
+            + receipt.state_space.crash_recovery_unrecoverable;
         println!(
-            "sluice-model: verdict={} states={} transitions={} max_depth={} settled_goals={} deadlocks={} mutants={}/{} digest={}",
+            "sluice-model: verdict={} states={} transitions={} max_depth={} crash_free_goals={} crash_free_bad={} crash_recovery_bad={} refinement_traces={}/{} mutants={}/{} digest={}",
             if receipt.passed { "PASS" } else { "FAIL" },
             receipt.state_space.distinct_states,
             receipt.state_space.transitions,
             receipt.state_space.max_bfs_depth,
-            receipt.state_space.settled_goal_states,
-            receipt.state_space.deadlocked_states + receipt.state_space.unrecoverable_states,
+            receipt.state_space.crash_free_settled_goals,
+            cf_bad,
+            cr_bad,
+            receipt
+                .production_refinement
+                .replayed_traces
+                .iter()
+                .filter(|t| t.passed)
+                .count(),
+            receipt.production_refinement.replayed_traces.len(),
             receipt.mutation_suite.killed_mutants,
             receipt.mutation_suite.total_mutants,
             &receipt.deterministic_digest_sha256[..16],
