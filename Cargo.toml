@@ -10,6 +10,7 @@ members = [
     "crates/sluice-ctrl",
     "crates/sluice-cli",
     "crates/sluice-bench",
+    "crates/sluice-model",
 ]
 
 [workspace.package]
