@@ -12,9 +12,11 @@ import { SluiceLogo } from './components/SluiceLogo';
 import {
   ZeroTrustSpecTab,
   type ClusterConnectionState,
+  type SpecActionNote,
 } from './components/ZeroTrustSpecTab';
 import { SERVICE_PRESETS } from './data/presets';
 import {
+  buildCutoverCliCommand,
   createInitialCutoverState,
   switchRoutingEngine,
   triggerBurst300Action,
@@ -39,10 +41,10 @@ import type { ServiceSpec, WorkbenchBundle } from './types/sluice';
 
 export type WorkbenchTabId = 'cutover' | 'burst' | 'spec';
 
-const TABS: { id: WorkbenchTabId; label: string }[] = [
-  { id: 'cutover', label: 'Live Cutover' },
-  { id: 'burst', label: 'Burst & CoW Proof' },
-  { id: 'spec', label: 'Zero-Trust & Spec' },
+const TABS: { id: WorkbenchTabId; label: string; shortLabel: string }[] = [
+  { id: 'cutover', label: 'Live Cutover', shortLabel: 'Cutover' },
+  { id: 'burst', label: 'Burst & CoW Proof', shortLabel: 'Burst & CoW' },
+  { id: 'spec', label: 'Zero-Trust & Spec', shortLabel: 'Spec' },
 ];
 
 function readInitialTab(): WorkbenchTabId {
@@ -61,6 +63,7 @@ export function App() {
   const [specText, setSpecText] = useState<string>(() =>
     JSON.stringify(SERVICE_PRESETS['payments-grpc'], null, 2),
   );
+  const [specActionNote, setSpecActionNote] = useState<SpecActionNote | null>(null);
   const [cutoverState, setCutoverState] = useState<LiveCutoverState>(() =>
     createInitialCutoverState(getDefaultFixtureBundle()),
   );
@@ -74,7 +77,7 @@ export function App() {
   const [clusterState, setClusterState] = useState<ClusterConnectionState>({
     status: 'disconnected',
     url: 'http://127.0.0.1:9480',
-    message: 'Disconnected. Viewing bundled pre_kvm_fixture receipts until connected.',
+    message: 'Disconnected. Viewing bundled pre-KVM fixture receipts until connected.',
     eventCount: 0,
   });
   const [streamPaused, setStreamPaused] = useState(false);
@@ -88,6 +91,15 @@ export function App() {
   useSlidingCapsule(tabListRef, activeTab);
 
   const specValidation = useMemo(() => validateServiceSpecJson(specText), [specText]);
+
+  const serviceCtx = useMemo(
+    () => ({
+      serviceName: activeSpec.name,
+      networkId: activeSpec.network_id,
+      appPort: activeSpec.app_port,
+    }),
+    [activeSpec.name, activeSpec.network_id, activeSpec.app_port],
+  );
 
   const serviceOptions = useMemo(
     () =>
@@ -145,9 +157,14 @@ export function App() {
     if (!preset) return;
     setActiveSpec(preset);
     setSpecText(JSON.stringify(preset, null, 2));
+    setSpecActionNote(null);
     setCutoverState((prev) => ({
       ...prev,
-      cliCommand: `sluice cutover ${preset.name} --to rev_${prev.activeRevision}`,
+      cliCommand: buildCutoverCliCommand(prev.engine, prev.activeRevision, {
+        serviceName: preset.name,
+        networkId: preset.network_id,
+        appPort: preset.app_port,
+      }),
     }));
   }
 
@@ -263,7 +280,7 @@ export function App() {
     setClusterState((prev) => ({
       status: 'disconnected',
       url: prev.url,
-      message: 'Disconnected from sluiced. Showing bundled pre_kvm_fixture receipts.',
+      message: 'Disconnected from sluiced. Showing bundled pre-KVM fixture receipts.',
       eventCount: 0,
     }));
     setBundle(getDefaultFixtureBundle());
@@ -271,13 +288,30 @@ export function App() {
 
   function handlePrimaryAction() {
     if (activeTab === 'cutover') {
-      setCutoverState((prev) => triggerCutoverAction(prev, activeSpec.name));
+      setCutoverState((prev) => triggerCutoverAction(prev, serviceCtx));
     } else if (activeTab === 'burst') {
       handleRunProofSuite();
     } else {
       const result = validateServiceSpecJson(specText);
       if (result.valid && result.parsed) {
         setActiveSpec(result.parsed);
+        setCutoverState((prev) => ({
+          ...prev,
+          cliCommand: buildCutoverCliCommand(prev.engine, prev.activeRevision, {
+            serviceName: result.parsed!.name,
+            networkId: result.parsed!.network_id,
+            appPort: result.parsed!.app_port,
+          }),
+        }));
+        setSpecActionNote({
+          tone: 'primary',
+          text: `Applied "${result.parsed.name}" (${result.parsed.transport}) to workbench views.`,
+        });
+      } else {
+        setSpecActionNote({
+          tone: 'crimson',
+          text: 'Resolve ServiceSpec validation errors before applying.',
+        });
       }
     }
   }
@@ -290,7 +324,11 @@ export function App() {
         ? proofRunning
           ? 'Running suite...'
           : 'Run proof suite'
-        : 'Validate spec';
+        : 'Apply spec';
+
+  const primaryCtaDisabled =
+    (activeTab === 'burst' && proofRunning) ||
+    (activeTab === 'spec' && (!specValidation.valid || !specValidation.parsed));
 
   const provenanceLabel =
     bundle.provenance === 'live_cluster'
@@ -352,7 +390,10 @@ export function App() {
                 onClick={() => selectTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, index)}
               >
-                {tab.label}
+                <span className="tab-label-full">{tab.label}</span>
+                <span className="tab-label-short" aria-hidden="true">
+                  {tab.shortLabel}
+                </span>
               </button>
             ))}
           </div>
@@ -367,7 +408,7 @@ export function App() {
               type="button"
               className="btn-primary btn-press-md"
               onClick={handlePrimaryAction}
-              disabled={activeTab === 'burst' && proofRunning}
+              disabled={primaryCtaDisabled}
             >
               {activeTab === 'cutover' ? (
                 <CutoverIcon />
@@ -399,16 +440,16 @@ export function App() {
               streamPaused={streamPaused}
               onToggleStreamPause={() => setStreamPaused((p) => !p)}
               onSelectEngine={(eng) =>
-                setCutoverState((prev) => switchRoutingEngine(prev, eng, activeSpec.name))
+                setCutoverState((prev) => switchRoutingEngine(prev, eng, serviceCtx))
               }
               onTriggerBurst={() =>
-                setCutoverState((prev) => triggerBurst300Action(prev, activeSpec.name))
+                setCutoverState((prev) => triggerBurst300Action(prev, serviceCtx))
               }
               onTriggerCanaryFault={() =>
-                setCutoverState((prev) => triggerCanaryFaultAction(prev, activeSpec.name))
+                setCutoverState((prev) => triggerCanaryFaultAction(prev, serviceCtx))
               }
               onTriggerHibernateWake={() =>
-                setCutoverState((prev) => triggerHibernateWakeAction(prev, activeSpec.name))
+                setCutoverState((prev) => triggerHibernateWakeAction(prev, serviceCtx))
               }
               onReset={() => setCutoverState(createInitialCutoverState(bundle))}
             />
@@ -441,15 +482,10 @@ export function App() {
               bundle={bundle}
               specText={specText}
               specValidation={specValidation}
+              specActionNote={specActionNote}
               clusterState={clusterState}
               onChangeSpecText={setSpecText}
-              onApplySpec={(spec) => {
-                setActiveSpec(spec);
-                setCutoverState((prev) => ({
-                  ...prev,
-                  cliCommand: `sluice cutover ${spec.name} --to rev_${prev.activeRevision}`,
-                }));
-              }}
+              onSetSpecActionNote={setSpecActionNote}
               onConnectCluster={(url, token) => void handleConnectCluster(url, token)}
               onDisconnectCluster={handleDisconnectCluster}
               onPushSpecToCluster={(spec) =>
@@ -477,8 +513,8 @@ export function App() {
             counters.
           </p>
           <p className="scope-line">
-            Active provenance is {bundle.provenance} ({bundle.schema_version}); connect a live
-            sluiced endpoint or drop in a verbatim GHA KVM proof JSON in Zero-Trust &amp; Spec.
+            Active source: {provenanceLabel} ({bundle.schema_version}). Connect a live sluiced
+            daemon or drop a verbatim GitHub Actions KVM proof JSON in Zero-Trust &amp; Spec.
           </p>
         </div>
       </footer>

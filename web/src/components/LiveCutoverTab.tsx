@@ -18,8 +18,10 @@ const CONSOLE_FILTERS: { id: ConsoleFilterId; label: string }[] = [
 const DRAIN_TAGS = new Set([
   'ARC_SWAP',
   'DRAIN',
+  'VX_PORT',
   'VX_ROUTE',
   'TCP_RST',
+  'NO_DRAIN',
   'SLO_TRIP',
   'ROLLBACK',
   'CANARY_5XX',
@@ -39,7 +41,7 @@ const WHOIS_TAGS = new Set([
   'COLD_OCI',
 ]);
 
-const KERNEL_TAGS = new Set(['COW_IOCTL', 'EBPF_DROP', 'POOL_CAP', 'RECONCILE']);
+const KERNEL_TAGS = new Set(['COW_IOCTL', 'EBPF_DROP', 'EBPF_DNAT', 'POOL_CAP', 'RECONCILE']);
 
 function matchesConsoleFilter(entry: ConsoleReceiptLine, filter: ConsoleFilterId): boolean {
   if (filter === 'all') return true;
@@ -91,6 +93,9 @@ export function LiveCutoverTab({
     [state.receipts, consoleFilter],
   );
 
+  const tickCount = state.continuityTicks.length;
+  const chartWidth = tickCount * 10;
+
   return (
     <div className="tab-panel-inner">
       <section className="hero-header" aria-labelledby="cutover-hero-title">
@@ -126,39 +131,41 @@ export function LiveCutoverTab({
 
           <span className="control-divider" aria-hidden="true" />
 
-          <button
-            type="button"
-            className="btn-secondary btn-press-md"
-            aria-pressed={state.scenario === 'burst_300_rps'}
-            onClick={onTriggerBurst}
-          >
-            <BurstIcon />
-            <span>300 RPS Burst</span>
-          </button>
-          <button
-            type="button"
-            className="btn-secondary btn-press-md"
-            aria-pressed={state.scenario === 'canary_25_fault'}
-            onClick={onTriggerCanaryFault}
-          >
-            <CanaryIcon />
-            <span>Canary 25% Fault</span>
-          </button>
-          <button
-            type="button"
-            className="btn-secondary btn-press-md"
-            aria-pressed={state.scenario === 'hibernate_wake'}
-            onClick={onTriggerHibernateWake}
-          >
-            <HibernateIcon />
-            <span>Hibernate &amp; Wake</span>
-          </button>
-          {state.scenario !== 'baseline' || state.engine !== 'sluice' ? (
-            <button type="button" className="btn-secondary btn-press-md" onClick={onReset}>
-              <ResetIcon />
-              <span>Reset</span>
+          <div className="scenario-grid">
+            <button
+              type="button"
+              className="btn-secondary btn-press-md"
+              aria-pressed={state.scenario === 'burst_300_rps'}
+              onClick={onTriggerBurst}
+            >
+              <BurstIcon />
+              <span>300 RPS Burst</span>
             </button>
-          ) : null}
+            <button
+              type="button"
+              className="btn-secondary btn-press-md"
+              aria-pressed={state.scenario === 'canary_25_fault'}
+              onClick={onTriggerCanaryFault}
+            >
+              <CanaryIcon />
+              <span>Canary 25% Fault</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-press-md"
+              aria-pressed={state.scenario === 'hibernate_wake'}
+              onClick={onTriggerHibernateWake}
+            >
+              <HibernateIcon />
+              <span>Hibernate &amp; Wake</span>
+            </button>
+            {state.scenario !== 'baseline' || state.engine !== 'sluice' ? (
+              <button type="button" className="btn-secondary btn-press-md" onClick={onReset}>
+                <ResetIcon />
+                <span>Reset</span>
+              </button>
+            ) : null}
+          </div>
         </div>
       </section>
 
@@ -167,23 +174,6 @@ export function LiveCutoverTab({
           className="workbench-frame"
           aria-label="Live replica draining and cutover continuity"
         >
-          <div className="pipeline-bar">
-            <div className="pipeline-protocols" aria-label="Supported protocols">
-              <code className="proto-code">HTTP/1.1</code>
-              <code className="proto-code">gRPC h2c</code>
-              <code className="proto-code">WS</code>
-            </div>
-            <div className="pipeline-metrics tabular">
-              <span>
-                HoldGate: <RollingNumber value={state.holdGateQueued} /> queued
-              </span>
-              <span>
-                ArcSwap: v1 <RollingNumber value={state.v1Weight} />% / v2{' '}
-                <RollingNumber value={state.v2Weight} />%
-              </span>
-            </div>
-          </div>
-
           <TopologyCanvas state={state} transport={transport} />
 
           <ul className="replica-list" role="list" aria-label="Active Virtax machine replicas">
@@ -238,18 +228,18 @@ export function LiveCutoverTab({
               </span>
               <svg
                 className="continuity-chart"
-                viewBox="0 0 900 18"
+                viewBox={`0 0 ${chartWidth} 18`}
                 preserveAspectRatio="none"
                 role="img"
-                aria-label={`Stock vx route 90-tick continuity strip showing ${state.stockTcpResets} TCP resets`}
+                aria-label={`Stock vx route ${tickCount}-cutover continuity strip showing ${state.stockTcpResets} TCP resets`}
               >
                 {state.continuityTicks.map((tick, i) => (
                   <rect
                     key={`stock-${tick.index}`}
                     x={i * 10}
-                    y={tick.stockDropped ? 0 : 3}
-                    width={6}
-                    height={tick.stockDropped ? 18 : 12}
+                    y={2}
+                    width={7}
+                    height={14}
                     rx={2}
                     fill={
                       tick.stockDropped ? 'var(--color-crimson)' : 'var(--color-hairline-strong)'
@@ -266,25 +256,21 @@ export function LiveCutoverTab({
               </span>
               <svg
                 className="continuity-chart"
-                viewBox="0 0 900 18"
+                viewBox={`0 0 ${chartWidth} 18`}
                 preserveAspectRatio="none"
                 role="img"
-                aria-label={`Sluice Hitless 90-tick continuity strip showing ${state.sluiceDroppedStreams} dropped streams`}
+                aria-label={`Sluice Hitless ${tickCount}-cutover continuity strip showing ${state.sluiceDroppedStreams} dropped streams`}
               >
                 {state.continuityTicks.map((tick, i) => (
                   <rect
                     key={`sluice-${tick.index}`}
                     x={i * 10}
-                    y={1 + (i % 3 === 0 ? 0 : 1)}
-                    width={6}
-                    height={i % 3 === 0 ? 16 : 14}
+                    y={2}
+                    width={7}
+                    height={14}
                     rx={2}
                     fill={
-                      tick.sluiceDropped
-                        ? 'var(--color-crimson)'
-                        : i % 5 === 0
-                          ? 'var(--color-primary)'
-                          : 'var(--color-primary-deep)'
+                      tick.sluiceDropped ? 'var(--color-crimson)' : 'var(--color-primary-deep)'
                     }
                   />
                 ))}
@@ -302,7 +288,7 @@ export function LiveCutoverTab({
                   className="console-transport mono"
                   data-tone={state.engine === 'stock' ? 'crimson' : 'primary'}
                 >
-                  {state.engine === 'stock' ? 'vx route' : transportLabel}
+                  {state.engine === 'stock' ? 'vx port route' : transportLabel}
                 </span>
                 {streamConnected ? (
                   <button
@@ -318,7 +304,7 @@ export function LiveCutoverTab({
 
             <div className="console-telemetry tabular" aria-label="Console telemetry summary">
               <div className="console-stat">
-                <span className="console-stat-key">ArcSwap</span>
+                <span className="console-stat-key">Cutover</span>
                 <span
                   className="console-stat-val mono"
                   data-tone={state.engine === 'stock' ? 'crimson' : 'primary'}
@@ -342,7 +328,13 @@ export function LiveCutoverTab({
               <div className="console-stat">
                 <span className="console-stat-key">CoW shared</span>
                 <span className="console-stat-val mono">
-                  <RollingNumber value={cowSharedPct} decimals={1} />%
+                  {state.engine === 'stock' ? (
+                    '0.0%'
+                  ) : (
+                    <>
+                      <RollingNumber value={cowSharedPct} decimals={1} />%
+                    </>
+                  )}
                 </span>
               </div>
             </div>

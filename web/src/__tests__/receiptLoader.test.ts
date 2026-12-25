@@ -3,23 +3,34 @@ import { getDefaultFixtureBundle, parseReceiptJson } from '../lib/receiptLoader'
 import { PROOF_SCHEMA_VERSION, type ProofReport } from '../types/sluice';
 
 describe('receiptLoader', () => {
-  it('labels bundled default telemetry honestly as pre_kvm_fixture', () => {
+  it('labels bundled default telemetry honestly with exact 50 cutover ticks and reconciled 6-replica CoW math', () => {
     const bundle = getDefaultFixtureBundle();
     expect(bundle.provenance).toBe('pre_kvm_fixture');
     expect(bundle.schema_version).toBe(PROOF_SCHEMA_VERSION);
-    expect(bundle.cutover.continuityTicks).toHaveLength(90);
-    expect(bundle.cow.rows).toHaveLength(4);
+    expect(bundle.environment.kernel_release).toBe('7.0.0-1024-azure-pending-kvm');
+    expect(bundle.cutover.continuityTicks).toHaveLength(50);
+    expect(bundle.cutover.continuityTicks.filter((t) => t.stockDropped)).toHaveLength(47);
+    expect(bundle.cutover.continuityTicks.filter((t) => t.sluiceDropped)).toHaveLength(0);
+
+    // CoW table math parity
+    expect(bundle.cow.rows).toHaveLength(bundle.cow.replicaCount);
+    const committedSum = bundle.cow.rows.reduce((sum, r) => sum + r.committedMiB, 0);
+    const heldSum = bundle.cow.rows.reduce((sum, r) => sum + r.heldMiB, 0);
+    expect(committedSum).toBe(bundle.cow.logicalCommittedMiB);
+    expect(heldSum).toBe(bundle.cow.physicalHeldMiB);
+    const expectedShared = Number((((committedSum - heldSum) / committedSum) * 100).toFixed(1));
+    expect(bundle.cow.sharedPct).toBe(expectedShared);
   });
 
-  it('ingests a verbatim GHA KVM sluice.proof.v1 ProofReport and upgrades provenance', () => {
-    const ghaProof: ProofReport = {
+  it('ingests a verbatim GitHub Actions KVM sluice.proof.v1 ProofReport and upgrades provenance', () => {
+    const kvmProof: ProofReport = {
       schema_version: PROOF_SCHEMA_VERSION,
       suite: 'p1-p5-kvm',
       passed: true,
       generated_at_rfc3339: '2026-12-25T05:00:00Z',
       environment: {
         virtax_version: '0.1.20',
-        kernel_release: '6.8.0-49-generic',
+        kernel_release: '7.0.0-1024-azure',
         cpu_count: 4,
         memory_bytes: 17179869184,
         commit_sha: '191d9f6abcdef',
@@ -87,11 +98,12 @@ describe('receiptLoader', () => {
       ],
     };
 
-    const parsed = parseReceiptJson(JSON.stringify(ghaProof));
+    const parsed = parseReceiptJson(JSON.stringify(kvmProof));
     expect(parsed.ok).toBe(true);
     expect(parsed.bundle?.provenance).toBe('kvm_receipt');
     expect(parsed.bundle?.burst.p50WarmForkMs).toBe(198);
     expect(parsed.bundle?.cow.rows).toHaveLength(2);
+    expect(parsed.bundle?.cow.replicaCount).toBe(2);
     expect(parsed.bundle?.cutover.initialReceipts[0].tag).toBe('DRAIN');
   });
 

@@ -1,12 +1,10 @@
 import { useRef, useState } from 'react';
-import { SERVICE_PRESETS } from '../data/presets';
-import { useSlidingCapsule } from '../lib/motion';
 import { parseReceiptJson } from '../lib/receiptLoader';
 import {
   validateServiceSpecJson,
   type SpecValidationResult,
 } from '../lib/specValidator';
-import type { ServiceSpec, WorkbenchBundle } from '../types/sluice';
+import type { ProvenanceKind, ServiceSpec, WorkbenchBundle } from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import { UploadIcon } from './Icons';
 import { MatteSelect, type DropdownOption } from './ServiceDropdown';
@@ -18,13 +16,19 @@ export interface ClusterConnectionState {
   eventCount: number;
 }
 
+export interface SpecActionNote {
+  tone: 'primary' | 'crimson';
+  text: string;
+}
+
 interface ZeroTrustSpecTabProps {
   bundle: WorkbenchBundle;
   specText: string;
   specValidation: SpecValidationResult;
+  specActionNote: SpecActionNote | null;
   clusterState: ClusterConnectionState;
   onChangeSpecText: (next: string) => void;
-  onApplySpec: (spec: ServiceSpec) => void;
+  onSetSpecActionNote: (note: SpecActionNote | null) => void;
   onConnectCluster: (url: string, token: string) => void;
   onDisconnectCluster: () => void;
   onPushSpecToCluster: (spec: ServiceSpec) => Promise<{ ok: boolean; error?: string }>;
@@ -49,13 +53,20 @@ const EGRESS_OPTIONS: DropdownOption[] = [
   { value: 'all', label: 'all' },
 ];
 
+function formatProvenanceLabel(kind: ProvenanceKind): string {
+  if (kind === 'live_cluster') return 'Live sluiced stream';
+  if (kind === 'kvm_receipt') return 'Live KVM receipt';
+  return 'Pre-KVM fixture';
+}
+
 export function ZeroTrustSpecTab({
   bundle,
   specText,
   specValidation,
+  specActionNote,
   clusterState,
   onChangeSpecText,
-  onApplySpec,
+  onSetSpecActionNote,
   onConnectCluster,
   onDisconnectCluster,
   onPushSpecToCluster,
@@ -68,23 +79,10 @@ export function ZeroTrustSpecTab({
     tone: 'neutral' | 'primary' | 'crimson';
     text: string;
   } | null>(null);
-  const [specActionNote, setSpecActionNote] = useState<{
-    tone: 'primary' | 'crimson';
-    text: string;
-  } | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const presetTrackRef = useRef<HTMLDivElement | null>(null);
 
   const parsedSpec = specValidation.parsed;
-  useSlidingCapsule(presetTrackRef, parsedSpec?.name ?? 'payments-grpc');
-
-  function handlePresetSelect(presetKey: string) {
-    const preset = SERVICE_PRESETS[presetKey];
-    if (!preset) return;
-    onChangeSpecText(JSON.stringify(preset, null, 2));
-    setSpecActionNote(null);
-  }
 
   function updateSpecField(mutator: (draft: ServiceSpec) => void) {
     const current = specValidation.parsed;
@@ -92,7 +90,7 @@ export function ZeroTrustSpecTab({
     const next = structuredClone(current);
     mutator(next);
     onChangeSpecText(JSON.stringify(next, null, 2));
-    setSpecActionNote(null);
+    onSetSpecActionNote(null);
   }
 
   async function ingestReceiptFile(file: File) {
@@ -108,7 +106,7 @@ export function ZeroTrustSpecTab({
     onLoadReceiptBundle(result.bundle);
     setReceiptFeedback({
       tone: 'primary',
-      text: `Loaded ${file.name} (${result.bundle.provenance}, ${result.bundle.schema_version}).`,
+      text: `Loaded ${file.name} (${formatProvenanceLabel(result.bundle.provenance)}, ${result.bundle.schema_version}).`,
     });
   }
 
@@ -126,7 +124,7 @@ export function ZeroTrustSpecTab({
   async function handlePushCluster() {
     const check = validateServiceSpecJson(specText);
     if (!check.valid || !check.parsed) {
-      setSpecActionNote({
+      onSetSpecActionNote({
         tone: 'crimson',
         text: 'Fix ServiceSpec contract validation issues before pushing to sluiced.',
       });
@@ -134,12 +132,12 @@ export function ZeroTrustSpecTab({
     }
     const res = await onPushSpecToCluster(check.parsed);
     if (res.ok) {
-      setSpecActionNote({
+      onSetSpecActionNote({
         tone: 'primary',
         text: `Applied ServiceSpec "${check.parsed.name}" to ${clusterState.url}.`,
       });
     } else {
-      setSpecActionNote({
+      onSetSpecActionNote({
         tone: 'crimson',
         text: res.error ?? 'Cluster rejected ServiceSpec.',
       });
@@ -172,41 +170,43 @@ export function ZeroTrustSpecTab({
               }}
               className="form-stack"
             >
-              <div className="field-group">
-                <label className="field-label" htmlFor="cluster-url-input">
-                  sluiced API endpoint
-                </label>
-                <span className="field-hint" id="cluster-url-hint">
-                  Queries GET /v1/health and subscribes to SSE /v1/stream.
-                </span>
-                <input
-                  id="cluster-url-input"
-                  type="url"
-                  className="text-input mono"
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  aria-describedby="cluster-url-hint"
-                  placeholder="http://127.0.0.1:9480"
-                  required
-                />
-              </div>
+              <div className="spec-inline-inputs">
+                <div className="field-group">
+                  <label className="field-label" htmlFor="cluster-url-input">
+                    sluiced API endpoint
+                  </label>
+                  <span className="field-hint" id="cluster-url-hint">
+                    GET /v1/health and SSE /v1/stream.
+                  </span>
+                  <input
+                    id="cluster-url-input"
+                    type="url"
+                    className="text-input mono"
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    aria-describedby="cluster-url-hint"
+                    placeholder="http://127.0.0.1:9480"
+                    required
+                  />
+                </div>
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="cluster-token-input">
-                  Bearer token (optional)
-                </label>
-                <span className="field-hint" id="cluster-token-hint">
-                  Held in memory for this tab only and never written to browser storage.
-                </span>
-                <input
-                  id="cluster-token-input"
-                  type="password"
-                  className="text-input mono"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  aria-describedby="cluster-token-hint"
-                  autoComplete="off"
-                />
+                <div className="field-group">
+                  <label className="field-label" htmlFor="cluster-token-input">
+                    Bearer token (optional)
+                  </label>
+                  <span className="field-hint" id="cluster-token-hint">
+                    Held in tab memory only; never persisted.
+                  </span>
+                  <input
+                    id="cluster-token-input"
+                    type="password"
+                    className="text-input mono"
+                    value={tokenInput}
+                    onChange={(e) => setTokenInput(e.target.value)}
+                    aria-describedby="cluster-token-hint"
+                    autoComplete="off"
+                  />
+                </div>
               </div>
 
               <div className="action-row">
@@ -305,7 +305,7 @@ export function ZeroTrustSpecTab({
                       onRestoreFixture();
                       setReceiptFeedback({
                         tone: 'neutral',
-                        text: 'Restored bundled pre_kvm_fixture receipt.',
+                        text: 'Restored bundled pre-KVM fixture receipt.',
                       });
                     }}
                   >
@@ -328,7 +328,7 @@ export function ZeroTrustSpecTab({
             <div className="meta-grid">
               <div className="meta-item">
                 <span className="meta-key">Provenance</span>
-                <span className="meta-val">{bundle.provenance}</span>
+                <span className="meta-val">{formatProvenanceLabel(bundle.provenance)}</span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">Schema version</span>
@@ -347,8 +347,10 @@ export function ZeroTrustSpecTab({
                 <span className="meta-val">{bundle.environment.commit_sha}</span>
               </div>
               <div className="meta-item">
-                <span className="meta-key">GHA run ID</span>
-                <span className="meta-val">{bundle.environment.gha_run_id ?? 'none (fixture)'}</span>
+                <span className="meta-key">CI run ID</span>
+                <span className="meta-val">
+                  {bundle.environment.gha_run_id ?? 'pending live KVM run'}
+                </span>
               </div>
             </div>
           </section>
@@ -358,25 +360,6 @@ export function ZeroTrustSpecTab({
           <div className="proof-cell-heading">
             <h2 id="spec-editor-heading">ServiceSpec editor and validator</h2>
             <CopyButton text={specText} label="Copy ServiceSpec JSON" variant="secondary" />
-          </div>
-
-          <div
-            ref={presetTrackRef}
-            className="segmented-control capsule-track preset-track"
-            role="group"
-            aria-label="ServiceSpec presets"
-          >
-            {Object.keys(SERVICE_PRESETS).map((key) => (
-              <button
-                key={key}
-                type="button"
-                className="segment-btn btn-press-md"
-                aria-pressed={parsedSpec?.name === key}
-                onClick={() => handlePresetSelect(key)}
-              >
-                {key}
-              </button>
-            ))}
           </div>
 
           {parsedSpec ? (
@@ -451,10 +434,10 @@ export function ZeroTrustSpecTab({
 
           <div className="field-group">
             <label className="field-label" htmlFor="service-spec-json">
-              ServiceSpec JSON (deny_unknown_fields)
+              ServiceSpec JSON (strict schema)
             </label>
             <span className="field-hint" id="service-spec-hint">
-              Mirrors crates/sluice-proto/src/types.rs ServiceSpec::validate() bounds.
+              Validated against Sluice ServiceSpec contract bounds.
             </span>
             <textarea
               id="service-spec-json"
@@ -462,7 +445,7 @@ export function ZeroTrustSpecTab({
               value={specText}
               onChange={(e) => {
                 onChangeSpecText(e.target.value);
-                setSpecActionNote(null);
+                onSetSpecActionNote(null);
               }}
               aria-describedby="service-spec-hint"
               aria-invalid={!specValidation.valid}
@@ -498,24 +481,8 @@ export function ZeroTrustSpecTab({
             )}
           </div>
 
-          <div className="action-row">
-            <button
-              type="button"
-              className="btn-secondary btn-press-md"
-              disabled={!specValidation.valid || !parsedSpec}
-              onClick={() => {
-                if (!parsedSpec) return;
-                onApplySpec(parsedSpec);
-                setSpecActionNote({
-                  tone: 'primary',
-                  text: `Applied "${parsedSpec.name}" (${parsedSpec.transport}) to local workbench views.`,
-                });
-              }}
-            >
-              Apply to workbench
-            </button>
-
-            {clusterState.status === 'connected' ? (
+          {clusterState.status === 'connected' ? (
+            <div className="action-row">
               <button
                 type="button"
                 className="btn-secondary btn-press-md"
@@ -524,8 +491,8 @@ export function ZeroTrustSpecTab({
               >
                 Push to sluiced
               </button>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
 
           {specActionNote ? (
             <div

@@ -1,26 +1,28 @@
-# Upstream RFC: Native Connection-Drain Hooks and Immutable `Placed.origin_point` Metadata for `boxd-sh/virtax`
+# Upstream RFC: Native Connection-Drain Hooks, Immutable `Placed.origin_point`, and `FromPoint` Guest Service Reconfiguration for `boxd-sh/virtax`
 
 - **Status:** Design RFC / Issue Proposal (per `CONTRIBUTING.md`, `boxd-sh/virtax` accepts design issues and does not merge external PRs)
 - **Target Baseline:** `boxd-sh/virtax` `v0.1.20` (`applies: { from: 5, to: 9 }`)
 - **Author:** Sluice Contributors
-- **License Note:** Protocol additions below target the `Apache-2.0` interface layer (`cluster/proto/**`, `control/api/proto/**`) and describe internal changes for Boxd maintainers inside `virtax-ingress`, `virtax-cluster`, and `virtax-worker`.
+- **License Note:** Protocol additions below target the `Apache-2.0` interface layer (`cluster/proto/**`, `control/api/proto/**`, `guest/init/proto/**`) and describe internal changes for Boxd maintainers inside `virtax-ingress`, `virtax-cluster`, `virtax-worker`, and `virtax-init`.
 
 ---
 
 ## 1. Motivation
 
-While building **Sluice** — a zero-patch L7/gRPC ingress proxy and warm-Point burst autoscaler on stock Virtax `v0.1.20` — we verified four concrete limitations directly in the `v0.1.20` codebase that prevent zero-downtime rolling upgrades, upstream HTTP/2 (`h2c`) / gRPC serving, and tamper-resistant fork lineage checks without an external host-side proxy:
+While building **Sluice** — a zero-patch L7/gRPC ingress proxy and warm-Point burst autoscaler on stock Virtax `v0.1.20` — we verified five concrete limitations and one guest-init bug directly in the `v0.1.20` codebase that affect zero-downtime rolling upgrades, upstream HTTP/2 (`h2c`) / gRPC serving, tamper-resistant fork lineage checks, and `FromPoint` guest service identity:
 
 1. **Stateless L4 cutover resets live TCP streams (`ingress/ebpf/src/edge.rs:28-59`):**
    In `decide()`, `at_the_edge` looks up `maps::public(&port)` on every inbound packet, unconditionally rewrites the destination IP/port to `public.address:public.port`, and only inserts the return mapping into `VIRTAX_ENTERED` (`maps::entered(&entered, back(flow.destination))`) *after* rewriting. Updating a public port target via `virtax.control.port.Port/Point` (`vx port route`) causes the very next packet of every established TCP connection to be DNATed to the new machine, which responds with `TCP RST` or drops the segment.
-2. **Per-connection `Host` snapshot pins keep-alive, HTTP/2, and WebSocket clients (`ingress/bin/src/proxy/secure.rs:118`):**
-   When `secure::handle` accepts a TLS connection for `Served::Host(host)`, it clones `host` once at TLS accept and moves `Box::new(host.clone())` into `Forwarding::new(...)`. Inside `Forwarding::pass`, `wakes.reach(&self.learned, host)` resolves the static `host.to` captured at accept time rather than re-reading the current `HostTarget` from `self.learned`. Calling `virtax.control.host.Host/Point` (`vx host route`) leaves every open HTTP/1.1 keep-alive, HTTP/2, and WebSocket connection pinned to the old VM, which fails with `502 Bad Gateway` or abrupt EOF once the old machine stops.
+2. **Per-connection `Host` snapshot pins keep-alive, HTTP/2, and WebSocket clients (`ingress/bin/src/proxy/secure.rs:117, 222`):**
+   When `secure::handle` accepts a TLS connection for `Served::Host(host)`, it clones `host` once at accept (`secure.rs:117`, `let host = host.clone();`) and moves `Upstream::Machine { host: Box::new(host.clone()), wakes }` into `Forwarding::new(...)` (`secure.rs:222-225`). Inside `Forwarding::pass`, `wakes.reach(&self.learned, host)` resolves the static `host.to` captured at accept time rather than re-reading the current `HostTarget` from `self.learned`. Calling `virtax.control.host.Host/Point` (`vx host route`) leaves every open HTTP/1.1 keep-alive, HTTP/2, and WebSocket connection pinned to the old VM, which fails with `502 Bad Gateway` or abrupt EOF once the old machine stops.
 3. **Hardcoded upstream HTTP/1.1 blocks gRPC and HTTP/2 (`ingress/bin/src/proxy/forward.rs:144`):**
    `Forwarding::pass` unconditionally forces `parts.version = Version::HTTP_11;` and strips `TE` / `TRAILER` in `HOP_BY_HOP` for all `MODE_HTTP` hosts, preventing end-to-end HTTP/2 (`h2c`) and gRPC trailer delivery even though the downstream listener already negotiates ALPN `h2` (`secure.rs`).
 4. **Transient `Placed.from` drops Point lineage after startup (`cluster/proto/virtax/cluster/cluster.proto:238-270`, `worker/bin/src/services/hosted.rs:58-65`):**
    `virtax.cluster.Placed` carries `optional string from = 14`, which represents the *pending* point a machine should start, move, or wake from. Once the worker confirms the machine has entered `PHASE_RUNNING` or `PHASE_PAUSED`, `from` is cleared to `None` (and overwritten on hibernation or live moves). Consequently, when a Host Service calls `virtax.cluster.Hosted/WhoIs(WhoIsRequest { address })` for a running VM forked from a golden Point, `Placed.from` is already `None`. Host services must fall back to mutable user `labels` or out-of-band control-plane queries to verify fork lineage.
+5. **Stale guest service `machine` ID across `FromPoint` forks (`guest/init/src/services.rs:180-192`):**
+   When a new VM forks from a golden Point (`Machine.Create` with `from_point`), `guest/init/src/machine.rs:1146` invokes `self.services.keep(&request.services, &request.machine)`. Because the guest service is already running inside the restored memory snapshot, `Services::keep_from` (`guest/init/src/services.rs:180-192`) finds `kept.get(&service.service)` present, compares only `Order::Run { config }`, and never updates `Keeper.machine` or re-calls `virtax.init.Guest/Configure` with the new forked machine ID. Every forked guest service keeps reporting the parent golden VM's ID after `Hook(AfterStartFromPoint)`.
 
-This RFC proposes two focused, backward-compatible upstream additions — **Proposal A (Connection-Drain Hooks + Optional `h2c` Upstream)** and **Proposal B (Immutable `Placed.origin_point` Metadata)** — plus two small observability improvements discovered during kernel/eBPF integration.
+This RFC proposes three focused, backward-compatible upstream additions — **Proposal A (Connection-Drain Hooks + Optional `h2c` Upstream)**, **Proposal B (Immutable `Placed.origin_point` Metadata)**, and **Proposal C (`FromPoint` Guest Service Identity Refresh in `virtax-init`)** — plus two small observability improvements discovered during kernel/eBPF integration.
 
 ---
 
@@ -30,11 +32,13 @@ This RFC proposes two focused, backward-compatible upstream additions — **Prop
 
 Currently, `ingress/ebpf/src/edge.rs:28-59` only populates `VIRTAX_ENTERED` (`LruHashMap<FlowKey, Back>`) for return traffic (`back_out`). It has no forward flow table for established ingress connections.
 
+**Important `AnswersLeave::FromWorker` Constraint:** Under Virtax's `AnswersLeave::FromWorker` path (`ingress/ebpf/src/edge.rs:64-67`, `worker/ebpf/src/machine.rs:130-144`), return packets leave directly from the worker node (`answer::send`) and **never traverse `ingress/ebpf/src/edge.rs` again**. Therefore, `edge.rs` cannot rely on observing server-side `FIN`/`RST` segments to evict forward flow entries.
+
 **Proposed Change:**
 1. Add a pinned `VIRTAX_INGRESS_FLOWS` `LruHashMap<FlowKey, Point>` (keyed by `(client_addr, client_port, public_addr, public_port, proto)`) checked **before** `maps::public(&port)` in `edge.rs:decide()`:
-   - For TCP packets with `SYN && !ACK` (or first UDP datagram), resolve `maps::public(&port)` as today, insert `(forward_key -> machine)` into `VIRTAX_INGRESS_FLOWS`, and record `VIRTAX_ENTERED` for the reverse path.
-   - For established non-`SYN` TCP packets, look up `VIRTAX_INGRESS_FLOWS` first; if an entry exists and `maps::net(entry.address)` is still reachable, forward to the pinned `entry` instead of `maps::public(&port)`.
-   - Evict or mark the flow entry on `FIN`/`RST` (or LRU expiry when the old machine stops and disappears from `VIRTAX_NETS`).
+   - For TCP packets with `SYN && !ACK` (or first UDP datagram), resolve `maps::public(&port)` as today, insert `(forward_key -> machine, last_seen_ns)` into `VIRTAX_INGRESS_FLOWS`, and record `VIRTAX_ENTERED` for the reverse path.
+   - For established non-`SYN` TCP packets, look up `VIRTAX_INGRESS_FLOWS` first; if an entry exists, is within its drain TTL, and `maps::net(entry.address)` is still reachable, forward to the pinned `entry` instead of `maps::public(&port)`.
+   - Evict forward flow entries via **client-side `FIN`/`RST` observed on inbound traffic**, **LRU + idle TTL expiry**, and **`maps::net(entry.address)` liveness checks** (which immediately drop stale pins once the retired machine stops and disappears from `VIRTAX_NETS`), keeping eviction fully sound under both `AnswersLeave::FromWorker` and ingress-return topologies.
 2. Add an optional drain window to `virtax.control.port.PointRequest` (`control/api/proto/virtax/control/port.proto:47-50`):
 
 ```protobuf
@@ -53,7 +57,7 @@ message PointRequest {
 ### 2.2 L7 Host Draining, Live Target Re-Read & Optional `h2c` in `ingress/bin`
 
 Currently:
-- `secure.rs:118` clones `Host` once per TLS connection and passes `Upstream::Machine { host: Box::new(host.clone()), wakes }` into `Forwarding`.
+- `secure.rs:117` clones `Host` once per TLS connection (`let host = host.clone();`) and `secure.rs:222-225` passes `Upstream::Machine { host: Box::new(host.clone()), wakes }` into `Forwarding::new(...)`.
 - `forward.rs:101` calls `wakes.reach(&self.learned, host)` using that stale `Host` snapshot.
 - `forward.rs:144` forces `parts.version = Version::HTTP_11;`.
 - `cluster/proto/virtax/cluster/ingress.proto:98-101` defines a scalar `HostTarget { string machine = 1; uint32 port = 2; }`.
@@ -143,7 +147,67 @@ message Placed {
 
 ---
 
-## 4. Two Minor Observability Ergonomics Notes (`v0.1.20`)
+## 4. Proposal C: Re-Invoke `Guest.Configure` With Updated `machine` ID on `FromPoint` Forks (`guest/init/src/services.rs:180-192`)
+
+### 4.1 Exact Upstream Bug in `v0.1.20`
+
+When a machine starts via `FromPoint`, `virtax-init` handles `Begin` in `guest/init/src/machine.rs:1140-1147`:
+
+```rust
+if made_from_another(state.begun.as_ref(), &request) {
+    self.told.forget();
+}
+state.begun = Some(request.clone());
+// ...
+self.services.keep(&request.services, &request.machine);
+```
+
+Inside `Services::keep_from` (`guest/init/src/services.rs:180-192`), every guest service that was already running when the parent golden Point was captured is present in `kept`:
+
+```rust
+for service in wanted {
+    let order = Order::Run {
+        config: config_text(service),
+    };
+    if let Some(known) = kept.get(&service.service) {
+        known.orders.send_if_modified(|current| {
+            let changed = *current != order;
+            *current = order.clone();
+            changed
+        });
+        continue;
+    }
+    // ... Keeper { machine: machine.to_owned(), ... } only initialized on first spawn!
+}
+```
+
+Because `Order::Run` carries only `config` (not `machine`) and `Keeper.machine` is captured once at spawn (`services.rs:196`) and read inside `Keeper::watch` (`services.rs:488`):
+
+1. When a forked VM retains the same guest-service `config` as its parent Point, `*current != order` is `false`, so `Keeper::watch` never wakes and never calls `virtax.init.Guest/Configure`.
+2. Even if `config` *does* change on the fork, `Keeper::watch` passes the stale parent `self.machine` string to `configure(&self.places, &self.name, &self.machine, &config, why)`.
+3. Consequently, when `Hook(AfterStartFromPoint)` fires on the forked VM, any guest service that cached `ConfigureRequest.machine` (such as a readiness beacon daemon or per-VM telemetry agent) still identifies itself as the **parent golden VM's machine ID**, causing cryptographic caller checks against `virtax.cluster.Hosted/WhoIs` to reject every real `FromPoint` fork with `403`.
+
+### 4.2 Proposed Fix & Wire Addition
+
+1. **Carry `machine` in `Order::Run` inside `guest/init/src/services.rs`:**
+   Change `Order::Run { config: String }` to `Order::Run { config: String, machine: String }`, and compare both `(config, machine)` in `Services::keep_from` (`services.rs:180-192`) and `Keeper::watch` (`services.rs:468-515`). When `machine` changes across a `FromPoint` fork, update `self.machine` and invoke `Guest.Configure` **before** dispatching `Hook(AfterStartFromPoint)`.
+2. **Add an explicit `Why` variant (optional, backward-compatible) in `guest/init/proto/virtax/init/guest.proto`:**
+
+```protobuf
+enum Why {
+  WHY_UNSPECIFIED = 0;
+  WHY_STARTED = 1;
+  WHY_CONFIG_CHANGED = 2;
+  // Machine identity changed after restoring from another machine's Point.
+  WHY_RESTORED = 3;
+}
+```
+
+**Backward Compatibility:** Existing guest services that ignore `Why` and overwrite their cached `machine_id` on `Guest.Configure` automatically receive the true forked `machine_id` before `AfterStartFromPoint` runs, with zero extra guest privileges and zero config-change workarounds.
+
+---
+
+## 5. Two Minor Observability Ergonomics Notes (`v0.1.20`)
 
 While implementing read-only kernel and eBPF telemetry in `crates/sluice-sys` (consuming only `GPL-2.0-only OR MIT` ABI and map layout definitions), we encountered two minor host-side friction points worth flagging:
 
@@ -154,11 +218,12 @@ While implementing read-only kernel and eBPF telemetry in `crates/sluice-sys` (c
 
 ---
 
-## 5. Mapping to Sluice Today (Zero-Patch Stock `v0.1.20`)
+## 6. Mapping to Sluice Today (Zero-Patch Stock `v0.1.20`)
 
 | Capability | Stock Virtax `v0.1.20` | Sluice Today (Zero Patches) | With This RFC Upstream |
 |---|---|---|---|
-| Graceful cutover without `TCP RST` / `502` | `edge.rs:28-59` & `secure.rs:118` reset/pin live flows | `sluice-proxy` (`ArcSwap` + RAII `TrackedBody` drain + `Machine.Stop` fence) | Native `drain_ms` in `virtax-ingress` for single-target hosts; Sluice focuses on multi-replica pools, canary SLOs & burst elasticity |
+| Graceful cutover without `TCP RST` / `502` | `edge.rs:28-59` & `secure.rs:117, 222` reset/pin live flows | `sluice-proxy` (`ArcSwap` + RAII `TrackedBody` drain + `Machine.Stop` fence) | Native `drain_ms` in `virtax-ingress` for single-target hosts (client-side `FIN`/`RST` + TTL + `maps::net` liveness under `AnswersLeave::FromWorker`); Sluice focuses on multi-replica pools, canary SLOs & burst elasticity |
 | Upstream HTTP/2 & gRPC (`h2c` trailers) | `forward.rs:144` forces `Version::HTTP_11` | `sluice-proxy` end-to-end `h2c` + TLS ALPN `h2` + RFC 9113 two-step `GOAWAY` | Native `UPSTREAM_PROTOCOL_H2C` on `HostTarget` |
 | Fork lineage inside `Hosted/WhoIs` | `Placed.from` cleared on start | `sluice.origin_point` label cross-checked with `Hosted/WhoIs` + SQLite WAL | Immutable, unforgeable `Placed.origin_point` (field `22`) |
+| Guest service identity after `FromPoint` fork | `services.rs:180-192` keeps stale parent `Keeper.machine` | `sluice-hostd` resolves authoritative `Placed.id` via `Hosted/WhoIs(peer_v4)` while still rejecting explicit spoofs with `403` | `virtax-init` re-invokes `Guest.Configure` (`WHY_RESTORED`) with the forked `machine` ID before `AfterStartFromPoint` |
 | `VIRTAX_DROPS` & CoW RAM telemetry | Unpinned map + raw `/dev/virtax-control` ioctls | `sluice-sys` `BPF_MAP_GET_NEXT_ID` scan + ABI v2 `HELD(12)`/`REGIONS(16)` | Direct pinned `VIRTAX_DROPS` path + documented ABI v2 / `virtax-module-look` |

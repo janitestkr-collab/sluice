@@ -1,29 +1,29 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: supabase (by request) · surface: absolute · posture: restrained · nav: top-bar · footer: scope-line · signature: live DirectOverlay packet-flow topology, hitless drain meters, and #141816 receipt console · v2.0.0 */
-/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · cut decorative chrome and raw native selects; led with live SVG DirectOverlay drain topology, GPU sliding spring capsules, and #141816 filterable receipt telemetry */
-/* Hallmark · waive 7b · stamp declares surface: absolute and contrast passes · supabase DESIGN.md mandates #ffffff elevated matte cards on #f4f6f5 daylight ground for Sluice */
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: supabase (by request) · surface: absolute · posture: restrained · nav: top-bar · footer: scope-line · signature: live DirectOverlay packet-flow topology, 50-cutover continuity strip, and #1c1c1c receipt console · v2.1.0 */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · single-elevation hairline borders on #ffffff/#fafafa daylight canvas, #1c1c1c matte console, GPU sliding capsules, zero card shadows, zero topbar blur */
+/* Hallmark · waive 7b · stamp declares surface: absolute and contrast passes · supabase DESIGN.md locks #ffffff canvas cards on #fafafa daylight surface with #1c1c1c receipt console */
 
 :root {
   color-scheme: light;
 
-  /* 1) Pure Matte 5-Step Daylight Tonal Elevation (#EEF1F0 -> #F4F6F5 -> #F9FAFA -> #FFFFFF) */
-  --surface-sunken: #eef1f0;
-  --surface-canvas: #f4f6f5;
-  --surface-muted: #f9fafa;
+  /* 1) Supabase Daylight Surface Ladder (#ffffff / #fafafa / #f2f2f2) */
+  --surface-sunken: #f2f2f2;
+  --surface-canvas: #fafafa;
+  --surface-muted: #fafafa;
   --surface-card: #ffffff;
   --surface-raised: #ffffff;
-  --surface-topbar: color-mix(in srgb, var(--surface-card) 92%, var(--surface-canvas));
+  --surface-topbar: #ffffff;
 
-  /* Matte Console Surface Ladder (#141816 architectural dark forest-slate) */
-  --color-canvas-night: #141816;
-  --color-canvas-night-soft: #1b211e;
-  --color-canvas-night-raised: #232b27;
-  --color-canvas-night-active: #2a342f;
-  --color-on-dark: #f3f6f4;
-  --color-on-dark-muted: #a6b4ac;
-  --color-on-dark-faint: #8a9991;
-  --color-hairline-night: color-mix(in srgb, var(--color-on-dark) 11%, var(--color-canvas-night));
-  --color-hairline-night-strong: color-mix(in srgb, var(--color-on-dark) 20%, var(--color-canvas-night));
-  --color-night-hover: color-mix(in srgb, var(--color-on-dark) 7%, var(--color-canvas-night-soft));
+  /* Matte Console Surface Ladder (#1c1c1c Supabase Night) */
+  --color-canvas-night: #1c1c1c;
+  --color-canvas-night-soft: #242424;
+  --color-canvas-night-raised: #2c2c2c;
+  --color-canvas-night-active: #343434;
+  --color-on-dark: #ffffff;
+  --color-on-dark-muted: #b0b0b0;
+  --color-on-dark-faint: #8f8f8f;
+  --color-hairline-night: color-mix(in srgb, var(--color-on-dark) 12%, var(--color-canvas-night));
+  --color-hairline-night-strong: color-mix(in srgb, var(--color-on-dark) 22%, var(--color-canvas-night));
+  --color-night-hover: color-mix(in srgb, var(--color-on-dark) 8%, var(--color-canvas-night-soft));
 
   /* 2) Core Palette (Supabase Daylight Observability + Semantic Telemetry) */
   --color-primary: #3ecf8e;
@@ -32,18 +32,18 @@
   --color-primary-ink: #147a52;
   --color-primary-soft: #4ade80;
   --color-ink: #171717;
-  --color-ink-secondary: #262928;
-  --color-ink-mute: #5d6461;
-  --color-ink-mute-2: #7e8682;
-  --color-ink-faint: #aeb5b2;
+  --color-ink-secondary: #212121;
+  --color-ink-mute: #5e5e5e;
+  --color-ink-mute-2: #767676;
+  --color-ink-faint: #b2b2b2;
   --color-on-primary: #171717;
 
-  /* Daylight Hairlines (Subtle Sage-Neutral Ladder) */
-  --color-hairline: #dde2df;
-  --color-hairline-strong: #c5ccc8;
-  --color-hairline-cool: #e8ecea;
-  --color-hairline-cool-2: #edf0ee;
-  --color-hairline-cool-3: #cfd6d2;
+  /* Daylight Hairlines (#dfdfdf Supabase Neutral Ladder) */
+  --color-hairline: #dfdfdf;
+  --color-hairline-strong: #c7c7c7;
+  --color-hairline-cool: #ededed;
+  --color-hairline-cool-2: #efefef;
+  --color-hairline-cool-3: #d4d4d4;
 
   /* Semantic Telemetry Accents (Amber Drain · Crimson RST/Fault) */
   --color-amber: #d97706;
@@ -78,24 +78,7 @@
   --color-selection-bg: color-mix(in srgb, var(--color-primary) 28%, var(--surface-card));
   --color-disabled-surface: color-mix(in srgb, var(--surface-sunken) 75%, var(--surface-card));
 
-  /* 3) Soft External Drop Shadows ONLY (0 inset bevels · 0 hover box-shadow transitions) */
-  --shadow-subtle:
-    0 1px 2px color-mix(in srgb, var(--color-ink) 5%, transparent),
-    0 1px 3px color-mix(in srgb, var(--color-ink) 3%, transparent);
-  --shadow-card:
-    0 1px 2px color-mix(in srgb, var(--color-ink) 4%, transparent),
-    0 6px 16px -4px color-mix(in srgb, var(--color-ink) 6%, transparent);
-  --shadow-pill:
-    0 1px 3px color-mix(in srgb, var(--color-ink) 9%, transparent),
-    0 1px 1px color-mix(in srgb, var(--color-ink) 4%, transparent);
-  --shadow-pill-dark:
-    0 2px 6px color-mix(in srgb, var(--color-ink) 42%, transparent);
-  --shadow-cta:
-    0 2px 8px -2px color-mix(in srgb, var(--color-primary-deep) 34%, transparent),
-    0 1px 2px color-mix(in srgb, var(--color-ink) 8%, transparent);
-  --shadow-console:
-    0 10px 22px -6px color-mix(in srgb, var(--color-ink) 22%, transparent),
-    0 2px 6px color-mix(in srgb, var(--color-ink) 10%, transparent);
+  /* 3) Floating Popover Elevation ONLY (Cards & Controls Use Single-Elevation 1px Hairlines) */
   --shadow-popover:
     0 12px 22px -6px color-mix(in srgb, var(--color-ink) 14%, transparent),
     0 3px 8px color-mix(in srgb, var(--color-ink) 6%, transparent);
@@ -173,7 +156,6 @@
 /* M3 Expressive CSS linear() Spring Promotion (Baseline Widely Available) */
 @supports (animation-timing-function: linear(0, 1)) {
   :root {
-    /* Spatial Fast: k=800, ζ=0.80, peak=1.015 — tabs, sliding capsules, dropdowns, telemetry swaps */
     --spring-spatial-fast: linear(
       0, 0.118 7.1%, 0.347 14.3%, 0.573 21.4%, 0.752 28.6%, 0.875 35.7%,
       0.951 42.9%, 0.991 50%, 1.010 57.1%, 1.015 64.3%, 1.014 71.4%,
@@ -181,7 +163,6 @@
     );
     --dur-spatial-fast: 280ms;
 
-    /* Spatial Default: k=380, ζ=0.88, peak=1.003 — drain meters, CoW bars, accordions, views */
     --spring-spatial-default: linear(
       0, 0.103 7.1%, 0.303 14.3%, 0.506 21.4%, 0.674 28.6%, 0.798 35.7%,
       0.883 42.9%, 0.937 50%, 0.970 57.1%, 0.988 64.3%, 0.997 71.4%,
@@ -189,7 +170,6 @@
     );
     --dur-spatial-default: 380ms;
 
-    /* Spatial Expressive: k=460, ζ=0.68, peak=1.054 — low-frequency proof completion & receipt lock */
     --spring-spatial-expressive: linear(
       0, 0.141 7.1%, 0.414 14.3%, 0.678 21.4%, 0.872 28.6%, 0.988 35.7%,
       1.041 42.9%, 1.054 50%, 1.047 57.1%, 1.032 64.3%, 1.017 71.4%,
@@ -197,7 +177,6 @@
     );
     --dur-spatial-expressive: 400ms;
 
-    /* Effects Spring: ζ=1.00, peak=1.000 (Zero Overshoot) — opacity, color, stroke-dashoffset */
     --spring-effects: linear(
       0, 0.228 12.5%, 0.537 25%, 0.751 37.5%, 0.874 50%,
       0.939 62.5%, 0.971 75%, 0.987 87.5%, 1
@@ -215,13 +194,13 @@
 /* Mode 3: High Contrast — Crisper Hairlines & Stronger Matte Inks */
 @media (prefers-contrast: more) {
   :root {
-    --color-ink-mute: #3f4643;
-    --color-ink-mute-2: #525956;
-    --color-hairline: #9ba5a0;
-    --color-hairline-strong: #6d7772;
-    --color-hairline-cool: #aeb7b2;
+    --color-ink-mute: #3d3d3d;
+    --color-ink-mute-2: #525252;
+    --color-hairline: #9a9a9a;
+    --color-hairline-strong: #6e6e6e;
+    --color-hairline-cool: #ababab;
     --color-hairline-night: color-mix(in srgb, var(--color-on-dark) 32%, var(--color-canvas-night));
     --color-hairline-night-strong: color-mix(in srgb, var(--color-on-dark) 46%, var(--color-canvas-night));
-    --color-on-dark-muted: #c8d3cd;
+    --color-on-dark-muted: #d0d0d0;
   }
 }
