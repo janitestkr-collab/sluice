@@ -4,15 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Exhaustive BFS state-space model checker and 20-mutant fault-injection verifier for Sluice"
+description = "Exhaustive BFS state-space verifier, production refinement checker, and structural mutant suite for Sluice"
 
 [dependencies]
 clap.workspace = true
 hex.workspace = true
+http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sluice-ctrl.workspace = true
+sluice-proto.workspace = true
+sluice-proxy.workspace = true
+sluice-sys.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
