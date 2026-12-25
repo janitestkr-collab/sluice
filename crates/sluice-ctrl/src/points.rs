@@ -1,0 +1,963 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sluice_proto::pb::virtax::cluster::Placed;
+use sluice_proto::pb::virtax::machine::{Phase, Point};
+use sluice_proto::{ReceiptEventKind, ServiceSpec};
+
+use crate::backend::{
+    CreateMachineSpec, FS_WRITE_CHUNK_BYTES, FsWriteReport, LABEL_APP_PORT, LABEL_MANAGED,
+    LABEL_ORIGIN_POINT, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource, PoolUsage,
+    VirtaxControlBackend, extract_boot_disk_id,
+};
+use crate::error::CtrlError;
+use crate::events::{EventBus, now_unix_ms};
+use crate::store::{StateStore, StoredDiskBankEntry, StoredPoint};
+
+/// Default post-boot settle delay before capturing a golden Point.
+pub const DEFAULT_SETTLE_DELAY: Duration = Duration::from_secs(3);
+
+/// Default maximum pool utilization ratio above which new Point captures are blocked.
+pub const DEFAULT_POOL_BUDGET_LIMIT: f64 = 0.75;
+
+/// Hard upper bound on retained golden Points per service.
+pub const MAX_RETAINED_POINTS_CAP: usize = 3;
+
+pub type DrillProbeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Pluggable probe used during mandatory dry-boot restore drills before golden promotion.
+pub trait DrillReadinessProbe: Send + Sync + 'static {
+    fn verify_booted<'a>(
+        &'a self,
+        backend: &'a dyn VirtaxControlBackend,
+        drill_machine: &'a Placed,
+        spec: &'a ServiceSpec,
+    ) -> DrillProbeFuture<'a>;
+}
+
+/// Default drill verifier asserting that the throwaway restore VM transitions to `Phase::Running`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunningPhaseDrillProbe;
+
+impl DrillReadinessProbe for RunningPhaseDrillProbe {
+    fn verify_booted<'a>(
+        &'a self,
+        backend: &'a dyn VirtaxControlBackend,
+        drill_machine: &'a Placed,
+        _spec: &'a ServiceSpec,
+    ) -> DrillProbeFuture<'a> {
+        let machine_id = drill_machine.id.clone();
+        Box::pin(async move {
+            let current = backend
+                .get_machine(&machine_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let phase = Phase::try_from(current.phase).unwrap_or(Phase::Stopped);
+            if phase != Phase::Running {
+                return Err(format!(
+                    "drill machine {machine_id} did not reach Running phase (got {phase:?})"
+                ));
+            }
+            if let Some(called_off) = current.called_off {
+                return Err(format!(
+                    "drill machine {machine_id} start was called off: {}",
+                    called_off.why
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Summary returned by `PoolBudgetGuard::enforce_retention_and_gc`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionGcReport {
+    pub retained_points: Vec<String>,
+    pub removed_points: Vec<String>,
+    pub removed_orphan_disks: Vec<String>,
+}
+
+/// Enforces storage-pool capture budget (`<= 75%` usable headroom), retention cap (`<= 3` Points,
+/// strictly `Unpin -> Remove`), and orphan disk garbage collection.
+#[derive(Debug, Clone)]
+pub struct PoolBudgetGuard {
+    max_utilization: f64,
+}
+
+impl Default for PoolBudgetGuard {
+    fn default() -> Self {
+        Self::new(DEFAULT_POOL_BUDGET_LIMIT)
+    }
+}
+
+impl PoolBudgetGuard {
+    pub fn new(max_utilization: f64) -> Self {
+        let clamped = if max_utilization.is_finite() {
+            max_utilization.clamp(0.10, 0.95)
+        } else {
+            DEFAULT_POOL_BUDGET_LIMIT
+        };
+        Self {
+            max_utilization: clamped,
+        }
+    }
+
+    pub fn max_utilization(&self) -> f64 {
+        self.max_utilization
+    }
+
+    pub async fn check_capture_budget(
+        &self,
+        service: &str,
+        backend: &dyn VirtaxControlBackend,
+        events: &EventBus,
+    ) -> Result<PoolUsage, CtrlError> {
+        let usage = backend.cluster_pool().await?;
+        let utilization = usage.utilization();
+        if utilization > self.max_utilization {
+            let _ = events.emit(
+                service,
+                ReceiptEventKind::PoolBudgetBlocked,
+                None,
+                None,
+                json!({
+                    "used_bytes": usage.used_bytes,
+                    "usable_bytes": usage.usable_bytes(),
+                    "reserve_bytes": usage.reserve_bytes,
+                    "utilization": utilization,
+                    "limit": self.max_utilization,
+                }),
+            );
+            return Err(CtrlError::PoolBudgetBlocked {
+                used_bytes: usage.used_bytes,
+                usable_bytes: usage.usable_bytes(),
+                utilization,
+                limit: self.max_utilization,
+            });
+        }
+        Ok(usage)
+    }
+
+    pub async fn enforce_retention_and_gc(
+        &self,
+        service: &str,
+        max_retained_points: usize,
+        protected_points: &HashSet<String>,
+        protected_disks: &HashSet<String>,
+        backend: &dyn VirtaxControlBackend,
+        store: &StateStore,
+    ) -> Result<RetentionGcReport, CtrlError> {
+        let cap = max_retained_points.clamp(1, MAX_RETAINED_POINTS_CAP);
+
+        let mut stored_points = store.list_points(Some(service))?;
+        let filter = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), service.to_owned()),
+        ]);
+        let backend_points = backend.list_points(filter.clone()).await?;
+
+        // Merge any untracked backend points for this service so retention enforces the global cap.
+        let known_ids: HashSet<String> = stored_points.iter().map(|p| p.point_id.clone()).collect();
+        for bp in &backend_points {
+            if !known_ids.contains(&bp.id) {
+                let frozen_disk = bp
+                    .disks
+                    .first()
+                    .map(|d| d.disk.clone())
+                    .unwrap_or_default();
+                let revision = bp
+                    .labels
+                    .get(LABEL_REVISION)
+                    .cloned()
+                    .unwrap_or_else(|| "unknown".to_owned());
+                stored_points.push(StoredPoint {
+                    point_id: bp.id.clone(),
+                    service_name: service.to_owned(),
+                    revision_id: revision,
+                    frozen_disk_id: frozen_disk,
+                    pinned: bp.pinned.is_some(),
+                    drill_passed: false,
+                    is_golden: false,
+                    created_at_ms: 0,
+                });
+            }
+        }
+
+        // Order protected/golden points first, then newest by created_at_ms & point_id.
+        stored_points.sort_by(|a, b| {
+            let a_prot = a.is_golden || protected_points.contains(&a.point_id);
+            let b_prot = b.is_golden || protected_points.contains(&b.point_id);
+            b_prot
+                .cmp(&a_prot)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| b.point_id.cmp(&a.point_id))
+        });
+
+        let mut report = RetentionGcReport::default();
+        let mut retained_disks: HashSet<String> = protected_disks.clone();
+
+        for (idx, pt) in stored_points.into_iter().enumerate() {
+            if idx < cap {
+                report.retained_points.push(pt.point_id);
+                if !pt.frozen_disk_id.is_empty() {
+                    retained_disks.insert(pt.frozen_disk_id);
+                }
+            } else {
+                // Strictly Unpin before Remove so pinned points never fail deletion or leak layers.
+                if let Ok(existing) = backend.get_point(&pt.point_id).await {
+                    if existing.pinned.is_some() {
+                        let _ = backend.unpin_point(&pt.point_id).await;
+                    }
+                    let _ = backend.remove_point(&pt.point_id).await;
+                }
+                store.delete_point(&pt.point_id)?;
+                report.removed_points.push(pt.point_id);
+            }
+        }
+
+        // Protect disks attached to live machines and active DiskBank entries.
+        let machines = backend.list_machines(filter.clone()).await?;
+        for m in &machines {
+            if let Some(disk_id) = extract_boot_disk_id(m) {
+                retained_disks.insert(disk_id);
+            }
+        }
+        for pt in backend.list_points(filter.clone()).await? {
+            for pd in pt.disks {
+                retained_disks.insert(pd.disk);
+            }
+        }
+        for entry in store.list_disk_bank(Some(service))? {
+            if report.retained_points.contains(&entry.point_id) {
+                retained_disks.insert(entry.disk_id);
+            }
+        }
+
+        // Collect all unused disks labeled for this service that are no longer referenced.
+        let unused_disks = backend.list_disks(Some(true), filter).await?;
+        for disk in unused_disks {
+            if !retained_disks.contains(&disk.id) && backend.remove_disk(&disk.id).await.is_ok() {
+                let _ = store.delete_disk_bank_entry(&disk.id);
+                report.removed_orphan_disks.push(disk.id);
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+/// Outcome of creating a VM from a golden Point via `DiskBank` or inline fallback.
+#[derive(Debug, Clone)]
+pub struct ForkCreationResult {
+    pub placed: Placed,
+    pub disk_id: String,
+    pub disk_bank_hit: bool,
+    pub used_inline_fallback: bool,
+}
+
+/// Pre-copies frozen `Point.disks[0].disk` strictly after `Point.Ready` so burst forks avoid
+/// cold disk-copy stalls, automatically falling back to inline `Disk.Copy + Create(FromPoint)`.
+pub struct DiskBank {
+    store: Arc<StateStore>,
+    /// Keyed by `(service_name, point_id)` -> FIFO queue of pre-copied disk IDs.
+    slots: Mutex<HashMap<(String, String), VecDeque<String>>>,
+}
+
+impl std::fmt::Debug for DiskBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskBank").finish_non_exhaustive()
+    }
+}
+
+impl DiskBank {
+    pub fn new(store: Arc<StateStore>) -> Self {
+        Self {
+            store,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), VecDeque<String>>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reloads persisted pre-copied disk entries from SQLite WAL after restart.
+    pub fn load_from_store(&self) -> Result<usize, CtrlError> {
+        let entries = self.store.list_disk_bank(None)?;
+        let mut slots = self.lock_slots();
+        slots.clear();
+        let count = entries.len();
+        for entry in entries {
+            slots
+                .entry((entry.service_name, entry.point_id))
+                .or_default()
+                .push_back(entry.disk_id);
+        }
+        Ok(count)
+    }
+
+    pub fn available_for(&self, service: &str, point_id: &str) -> usize {
+        self.lock_slots()
+            .get(&(service.to_owned(), point_id.to_owned()))
+            .map_or(0, VecDeque::len)
+    }
+
+    pub fn all_tracked_disks(&self) -> HashSet<String> {
+        self.lock_slots()
+            .values()
+            .flat_map(|q| q.iter().cloned())
+            .collect()
+    }
+
+    /// Pre-copies scratch disks from `point.disks[0].disk`, strictly refusing unready Points.
+    pub async fn replenish_for_point(
+        &self,
+        service: &str,
+        point: &Point,
+        target_size: usize,
+        backend: &dyn VirtaxControlBackend,
+    ) -> Result<Vec<String>, CtrlError> {
+        if !point.ready || point.failed.is_some() {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: point
+                    .failed
+                    .clone()
+                    .unwrap_or_else(|| "Point.Ready has not completed".to_owned()),
+            });
+        }
+        let Some(frozen) = point.disks.first() else {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: "point has no frozen root disk".to_owned(),
+            });
+        };
+
+        let existing = self.available_for(service, &point.id);
+        let needed = target_size.saturating_sub(existing);
+        let mut created = Vec::with_capacity(needed);
+
+        for slot_idx in 0..needed {
+            let labels = BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_SERVICE.to_owned(), service.to_owned()),
+                (LABEL_ROLE.to_owned(), "disk-bank".to_owned()),
+                (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+            ]);
+            let copy_name = format!("{service}-bank-{}-{slot_idx}", point.id);
+            let copied = backend
+                .copy_disk(&frozen.disk, Some(copy_name), labels)
+                .await?;
+            let ready_disk = backend.wait_disk_ready(&copied.id).await?;
+
+            self.store.insert_disk_bank_entry(&StoredDiskBankEntry {
+                disk_id: ready_disk.id.clone(),
+                service_name: service.to_owned(),
+                point_id: point.id.clone(),
+                created_at_ms: now_unix_ms(),
+            })?;
+            self.lock_slots()
+                .entry((service.to_owned(), point.id.clone()))
+                .or_default()
+                .push_back(ready_disk.id.clone());
+            created.push(ready_disk.id);
+        }
+
+        Ok(created)
+    }
+
+    fn pop_disk(&self, service: &str, point_id: &str) -> Option<String> {
+        let key = (service.to_owned(), point_id.to_owned());
+        let mut slots = self.lock_slots();
+        let disk_id = slots.get_mut(&key).and_then(VecDeque::pop_front);
+        if slots.get(&key).is_some_and(VecDeque::is_empty) {
+            slots.remove(&key);
+        }
+        if let Some(ref id) = disk_id {
+            let _ = self.store.delete_disk_bank_entry(id);
+        }
+        disk_id
+    }
+
+    /// Removes pre-copied disks belonging to superseded Points for a service.
+    pub async fn purge_stale_for_service(
+        &self,
+        service: &str,
+        active_point_id: Option<&str>,
+        backend: &dyn VirtaxControlBackend,
+    ) -> Vec<String> {
+        let stale: Vec<String> = {
+            let mut slots = self.lock_slots();
+            let stale_keys: Vec<(String, String)> = slots
+                .keys()
+                .filter(|(svc, pt)| svc == service && active_point_id != Some(pt.as_str()))
+                .cloned()
+                .collect();
+            let mut disks = Vec::new();
+            for key in stale_keys {
+                if let Some(q) = slots.remove(&key) {
+                    disks.extend(q);
+                }
+            }
+            disks
+        };
+
+        let mut removed = Vec::new();
+        for disk_id in stale {
+            let _ = self.store.delete_disk_bank_entry(&disk_id);
+            if backend.remove_disk(&disk_id).await.is_ok() {
+                removed.push(disk_id);
+            }
+        }
+        removed
+    }
+
+    /// Creates a VM from `point` using a pre-copied `DiskBank` scratch disk when available,
+    /// falling back automatically to inline `Disk.Copy + Machine.Create(FromPoint)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_from_point_with_fallback(
+        &self,
+        spec: &ServiceSpec,
+        point: &Point,
+        revision_id: &str,
+        role: &str,
+        vm_name: String,
+        backend: &dyn VirtaxControlBackend,
+    ) -> Result<ForkCreationResult, CtrlError> {
+        if !point.ready || point.failed.is_some() {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: "point is not ready for FromPoint fork".to_owned(),
+            });
+        }
+        let Some(frozen) = point.disks.first() else {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: "point has no frozen disk".to_owned(),
+            });
+        };
+
+        let build_spec = |disk_id: String| {
+            let labels = BTreeMap::from([
+                (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                (LABEL_SERVICE.to_owned(), spec.name.clone()),
+                (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+                (LABEL_ROLE.to_owned(), role.to_owned()),
+                (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+                (LABEL_APP_PORT.to_owned(), spec.app_port.to_string()),
+            ]);
+            CreateMachineSpec {
+                name: vm_name.clone(),
+                source: MachineSource::FromPoint {
+                    point_id: point.id.clone(),
+                    disk_id,
+                },
+                network_id: spec.network_id.clone(),
+                egress: spec.egress_mode.clone(),
+                labels,
+                tags: vec!["sluice".to_owned(), role.to_owned()],
+                on_worker: None,
+            }
+        };
+
+        // Fast path: consume a pre-copied DiskBank disk.
+        if let Some(pre_copied) = self.pop_disk(&spec.name, &point.id) {
+            match backend.create_machine(build_spec(pre_copied.clone())).await {
+                Ok(placed) => {
+                    return Ok(ForkCreationResult {
+                        placed,
+                        disk_id: pre_copied,
+                        disk_bank_hit: true,
+                        used_inline_fallback: false,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service = %spec.name,
+                        point_id = %point.id,
+                        disk_id = %pre_copied,
+                        error = %err,
+                        "FromPoint rejected pre-copied DiskBank disk; falling back to inline Disk.Copy"
+                    );
+                    let _ = backend.remove_disk(&pre_copied).await;
+                }
+            }
+        }
+
+        // Fallback path: inline Disk.Copy(point.disks[0].disk) + Disk.Ready + Machine.Create(FromPoint).
+        let copy_labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), "inline-copy".to_owned()),
+            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+        ]);
+        let copied = backend
+            .copy_disk(
+                &frozen.disk,
+                Some(format!("{}-inline-{}", spec.name, point.id)),
+                copy_labels,
+            )
+            .await?;
+        let ready_disk = backend.wait_disk_ready(&copied.id).await?;
+        let placed = backend
+            .create_machine(build_spec(ready_disk.id.clone()))
+            .await?;
+
+        Ok(ForkCreationResult {
+            placed,
+            disk_id: ready_disk.id,
+            disk_bank_hit: false,
+            used_inline_fallback: true,
+        })
+    }
+}
+
+/// Result of running a dry-boot restore drill against a Point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreDrillReport {
+    pub service: String,
+    pub point_id: String,
+    pub passed: bool,
+    pub drill_machine_id: Option<String>,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Manages Point capture, configurable settle delay, pinning, mandatory dry-boot restore drills,
+/// pool-budget retention GC, live-shrink rejection, and chunked `Fs.Write`.
+pub struct PointManager {
+    backend: Arc<dyn VirtaxControlBackend>,
+    store: Arc<StateStore>,
+    events: EventBus,
+    disk_bank: Arc<DiskBank>,
+    budget_guard: PoolBudgetGuard,
+    drill_probe: Arc<dyn DrillReadinessProbe>,
+    settle_delay: Duration,
+}
+
+impl std::fmt::Debug for PointManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PointManager")
+            .field("settle_delay", &self.settle_delay)
+            .field("budget_guard", &self.budget_guard)
+            .finish()
+    }
+}
+
+impl PointManager {
+    pub fn new(
+        backend: Arc<dyn VirtaxControlBackend>,
+        store: Arc<StateStore>,
+        events: EventBus,
+        disk_bank: Arc<DiskBank>,
+        budget_guard: PoolBudgetGuard,
+        drill_probe: Arc<dyn DrillReadinessProbe>,
+        settle_delay: Duration,
+    ) -> Self {
+        Self {
+            backend,
+            store,
+            events,
+            disk_bank,
+            budget_guard,
+            drill_probe,
+            settle_delay,
+        }
+    }
+
+    pub fn settle_delay(&self) -> Duration {
+        self.settle_delay
+    }
+
+    pub fn budget_guard(&self) -> &PoolBudgetGuard {
+        &self.budget_guard
+    }
+
+    pub fn disk_bank(&self) -> &Arc<DiskBank> {
+        &self.disk_bank
+    }
+
+    /// Captures a Point from `source_machine_id`, waits for `Point.Ready`, pins it, executes a
+    /// mandatory dry-boot restore drill, and ONLY promotes it to golden if the drill passes.
+    pub async fn capture_and_promote_golden(
+        &self,
+        spec: &ServiceSpec,
+        source_machine_id: &str,
+        revision_id: &str,
+    ) -> Result<(Point, RestoreDrillReport, RetentionGcReport), CtrlError> {
+        // 1. Enforce storage pool budget before creating any new Point layers.
+        self.budget_guard
+            .check_capture_budget(&spec.name, self.backend.as_ref(), &self.events)
+            .await?;
+
+        // 2. Post-boot settle delay before capture so guest memory and disks stabilize.
+        if !self.settle_delay.is_zero() {
+            tokio::time::sleep(self.settle_delay).await;
+        }
+
+        // 3. Capture Point and await Point.Ready before touching frozen disks.
+        let labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), "golden-candidate".to_owned()),
+        ]);
+        let captured = self
+            .backend
+            .capture_point(
+                source_machine_id,
+                Some(format!("{}-{revision_id}-pt", spec.name)),
+                labels,
+            )
+            .await?;
+        let ready_point = self.backend.wait_point_ready(&captured.id).await?;
+        if !ready_point.ready || ready_point.failed.is_some() {
+            let reason = ready_point
+                .failed
+                .clone()
+                .unwrap_or_else(|| "point failed to reach Ready state".to_owned());
+            let _ = self.backend.remove_point(&ready_point.id).await;
+            return Err(CtrlError::PointNotReady {
+                point_id: ready_point.id,
+                reason,
+            });
+        }
+        let frozen_disk_id = ready_point
+            .disks
+            .first()
+            .map(|d| d.disk.clone())
+            .ok_or_else(|| CtrlError::PointNotReady {
+                point_id: ready_point.id.clone(),
+                reason: "point ready response contained no frozen disk".to_owned(),
+            })?;
+
+        // 4. Pin the Point so worker storage retains all layers locally.
+        let pinned_point = self
+            .backend
+            .pin_point(&ready_point.id, Vec::new())
+            .await?;
+
+        // Record candidate in SQLite WAL (is_golden = false until drill passes).
+        self.store.upsert_point(&StoredPoint {
+            point_id: pinned_point.id.clone(),
+            service_name: spec.name.clone(),
+            revision_id: revision_id.to_owned(),
+            frozen_disk_id: frozen_disk_id.clone(),
+            pinned: true,
+            drill_passed: false,
+            is_golden: false,
+            created_at_ms: now_unix_ms(),
+        })?;
+
+        // 5. Mandatory dry-boot restore drill BEFORE golden promotion.
+        let drill = self.run_restore_drill(spec, &pinned_point, revision_id).await;
+        if !drill.passed {
+            // Abort promotion, unpin and remove the broken candidate Point, preserving any prior golden Point.
+            let _ = self.backend.unpin_point(&pinned_point.id).await;
+            let _ = self.backend.remove_point(&pinned_point.id).await;
+            let _ = self.store.delete_point(&pinned_point.id);
+            let _ = self.backend.remove_disk(&frozen_disk_id).await;
+
+            return Err(CtrlError::RestoreDrillFailed {
+                point_id: pinned_point.id,
+                reason: drill
+                    .error
+                    .unwrap_or_else(|| "dry-boot restore drill failed".to_owned()),
+            });
+        }
+
+        // 6. Promote to golden atomically in SQLite WAL.
+        self.store.set_golden_point(
+            &spec.name,
+            &pinned_point.id,
+            &frozen_disk_id,
+            now_unix_ms(),
+        )?;
+
+        // 7. Purge superseded DiskBank entries, replenish DiskBank for the new golden Point,
+        // and enforce max_retained_points <= 3 + orphan disk GC.
+        let _ = self
+            .disk_bank
+            .purge_stale_for_service(&spec.name, Some(&pinned_point.id), self.backend.as_ref())
+            .await;
+        let _ = self
+            .disk_bank
+            .replenish_for_point(
+                &spec.name,
+                &pinned_point,
+                spec.scale.disk_bank_size,
+                self.backend.as_ref(),
+            )
+            .await?;
+
+        let protected_points = HashSet::from([pinned_point.id.clone()]);
+        let protected_disks = self.disk_bank.all_tracked_disks();
+        let gc = self
+            .budget_guard
+            .enforce_retention_and_gc(
+                &spec.name,
+                spec.max_retained_points,
+                &protected_points,
+                &protected_disks,
+                self.backend.as_ref(),
+                self.store.as_ref(),
+            )
+            .await?;
+
+        Ok((pinned_point, drill, gc))
+    }
+
+    /// Runs a standalone dry-boot restore drill on an existing Point and emits the receipt event.
+    pub async fn run_restore_drill(
+        &self,
+        spec: &ServiceSpec,
+        point: &Point,
+        revision_id: &str,
+    ) -> RestoreDrillReport {
+        let started = Instant::now();
+        let frozen_disk = match point.disks.first() {
+            Some(d) if point.ready && point.failed.is_none() => d.disk.clone(),
+            _ => {
+                let reason = "point is not ready or missing frozen disk".to_owned();
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let _ = self.events.emit(
+                    &spec.name,
+                    ReceiptEventKind::RestoreDrillFailed,
+                    None,
+                    Some(revision_id.to_owned()),
+                    json!({
+                        "point_id": point.id,
+                        "elapsed_ms": elapsed_ms,
+                        "reason": reason,
+                    }),
+                );
+                return RestoreDrillReport {
+                    service: spec.name.clone(),
+                    point_id: point.id.clone(),
+                    passed: false,
+                    drill_machine_id: None,
+                    elapsed_ms,
+                    error: Some(reason),
+                };
+            }
+        };
+
+        let copy_labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), "drill".to_owned()),
+            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+        ]);
+
+        let scratch_disk = match self
+            .backend
+            .copy_disk(
+                &frozen_disk,
+                Some(format!("{}-drill-{}", spec.name, point.id)),
+                copy_labels,
+            )
+            .await
+        {
+            Ok(copied) => match self.backend.wait_disk_ready(&copied.id).await {
+                Ok(ready) => ready.id,
+                Err(err) => {
+                    let _ = self.backend.remove_disk(&copied.id).await;
+                    return self.finish_drill_failure(
+                        spec,
+                        &point.id,
+                        revision_id,
+                        None,
+                        started,
+                        err.to_string(),
+                    );
+                }
+            },
+            Err(err) => {
+                return self.finish_drill_failure(
+                    spec,
+                    &point.id,
+                    revision_id,
+                    None,
+                    started,
+                    err.to_string(),
+                );
+            }
+        };
+
+        let vm_labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), "drill".to_owned()),
+            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+        ]);
+        let drill_vm = match self
+            .backend
+            .create_machine(CreateMachineSpec {
+                name: format!("{}-drill-{}", spec.name, point.id),
+                source: MachineSource::FromPoint {
+                    point_id: point.id.clone(),
+                    disk_id: scratch_disk.clone(),
+                },
+                network_id: spec.network_id.clone(),
+                egress: spec.egress_mode.clone(),
+                labels: vm_labels,
+                tags: vec!["sluice".to_owned(), "drill".to_owned()],
+                on_worker: None,
+            })
+            .await
+        {
+            Ok(vm) => vm,
+            Err(err) => {
+                let _ = self.backend.remove_disk(&scratch_disk).await;
+                return self.finish_drill_failure(
+                    spec,
+                    &point.id,
+                    revision_id,
+                    None,
+                    started,
+                    err.to_string(),
+                );
+            }
+        };
+
+        let drill_outcome: Result<(), String> = async {
+            self.backend
+                .start_machine(&drill_vm.id)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.drill_probe
+                .verify_booted(self.backend.as_ref(), &drill_vm, spec)
+                .await
+        }
+        .await;
+
+        // Always tear down the throwaway drill VM and delete its scratch disk.
+        let _ = self.backend.stop_machine(&drill_vm.id, true, Some(0)).await;
+        if let Ok(left_disks) = self.backend.remove_machine(&drill_vm.id).await {
+            for d in left_disks {
+                let _ = self.backend.remove_disk(&d).await;
+            }
+        }
+        let _ = self.backend.remove_disk(&scratch_disk).await;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match drill_outcome {
+            Ok(()) => {
+                let _ = self.events.emit(
+                    &spec.name,
+                    ReceiptEventKind::RestoreDrillPassed,
+                    Some(drill_vm.id.clone()),
+                    Some(revision_id.to_owned()),
+                    json!({
+                        "point_id": point.id,
+                        "elapsed_ms": elapsed_ms,
+                    }),
+                );
+                RestoreDrillReport {
+                    service: spec.name.clone(),
+                    point_id: point.id.clone(),
+                    passed: true,
+                    drill_machine_id: Some(drill_vm.id),
+                    elapsed_ms,
+                    error: None,
+                }
+            }
+            Err(reason) => self.finish_drill_failure(
+                spec,
+                &point.id,
+                revision_id,
+                Some(drill_vm.id),
+                started,
+                reason,
+            ),
+        }
+    }
+
+    fn finish_drill_failure(
+        &self,
+        spec: &ServiceSpec,
+        point_id: &str,
+        revision_id: &str,
+        drill_machine_id: Option<String>,
+        started: Instant,
+        reason: String,
+    ) -> RestoreDrillReport {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let _ = self.events.emit(
+            &spec.name,
+            ReceiptEventKind::RestoreDrillFailed,
+            drill_machine_id.clone(),
+            Some(revision_id.to_owned()),
+            json!({
+                "point_id": point_id,
+                "elapsed_ms": elapsed_ms,
+                "reason": reason,
+            }),
+        );
+        RestoreDrillReport {
+            service: spec.name.clone(),
+            point_id: point_id.to_owned(),
+            passed: false,
+            drill_machine_id,
+            elapsed_ms,
+            error: Some(reason),
+        }
+    }
+
+    /// Resizes a machine while strictly rejecting live memory shrink on `Running` or `Paused` VMs.
+    pub async fn resize_machine_guarded(
+        &self,
+        machine_id: &str,
+        requested_cpus: Option<u32>,
+        requested_memory_bytes: Option<u64>,
+    ) -> Result<Placed, CtrlError> {
+        let current = self.backend.get_machine(machine_id).await?;
+        let phase = Phase::try_from(current.phase).unwrap_or(Phase::Stopped);
+        let current_mem = current.shape.as_ref().map_or(0, |s| s.memory);
+
+        if let Some(req_mem) = requested_memory_bytes {
+            if req_mem == 0 {
+                return Err(CtrlError::InvalidArgument(
+                    "requested memory_bytes must be > 0".to_owned(),
+                ));
+            }
+            let is_live = matches!(phase, Phase::Running | Phase::Paused);
+            if is_live && req_mem < current_mem {
+                return Err(CtrlError::LiveMemoryShrinkForbidden {
+                    machine_id: machine_id.to_owned(),
+                    current_bytes: current_mem,
+                    requested_bytes: req_mem,
+                });
+            }
+        }
+
+        self.backend
+            .resize_machine(machine_id, requested_cpus, requested_memory_bytes)
+            .await
+    }
+
+    /// Writes a file into a guest VM using `Fs.Write` strictly chunked at `256 KiB`.
+    pub async fn write_guest_file(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<FsWriteReport, CtrlError> {
+        let report = self
+            .backend
+            .write_file_chunked(machine_id, path, data, mode)
+            .await?;
+        debug_assert!(report.max_chunk_bytes <= FS_WRITE_CHUNK_BYTES);
+        Ok(report)
+    }
+}

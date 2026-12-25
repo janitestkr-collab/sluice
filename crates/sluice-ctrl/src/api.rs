@@ -1,0 +1,472 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sluice_proto::ServiceSpec;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio::task::AbortHandle;
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::error::CtrlError;
+use crate::orchestrator::{
+    BurstRequest, CanaryRequest, CutoverRequest, DeployRequest, Orchestrator, RollbackRequest,
+    VerifyPointRequest,
+};
+
+pub const DEFAULT_API_LISTEN_ADDR: &str = "127.0.0.1:9480";
+
+#[derive(Clone)]
+pub struct ApiState {
+    pub orchestrator: Arc<Orchestrator>,
+    pub bearer_token: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub sluiced_version: String,
+    pub virtax_version: String,
+    pub services: Vec<String>,
+    pub uptime_ms: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EventsQuery {
+    pub after: Option<u64>,
+    pub limit: Option<usize>,
+    pub service: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    pub after: Option<u64>,
+    pub token: Option<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[allow(clippy::result_large_err)]
+fn verify_auth(
+    expected: Option<&str>,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
+    let Some(secret) = expected else {
+        return Ok(());
+    };
+
+    if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(token) = auth_header.strip_prefix("Bearer ")
+        && constant_time_eq(token.as_bytes(), secret.as_bytes())
+    {
+        return Ok(());
+    }
+
+    if let Some(tok) = query_token
+        && constant_time_eq(tok.as_bytes(), secret.as_bytes())
+    {
+        return Ok(());
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized", "detail": "valid Bearer token required" })),
+    )
+        .into_response())
+}
+
+fn ctrl_error_response(err: CtrlError) -> Response {
+    let status = match &err {
+        CtrlError::InvalidSpec(_)
+        | CtrlError::ServiceNameMismatch { .. }
+        | CtrlError::InvalidArgument(_)
+        | CtrlError::LiveMemoryShrinkForbidden { .. } => StatusCode::BAD_REQUEST,
+        CtrlError::ServiceNotFound(_)
+        | CtrlError::MachineNotFound(_)
+        | CtrlError::PointNotFound(_)
+        | CtrlError::DiskNotFound(_) => StatusCode::NOT_FOUND,
+        CtrlError::PoolBudgetBlocked { .. }
+        | CtrlError::NoGoldenPoint(_)
+        | CtrlError::PointNotReady { .. }
+        | CtrlError::MaxReplicasReached { .. } => StatusCode::CONFLICT,
+        CtrlError::RestoreDrillFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        CtrlError::DrainTimedOut { .. } | CtrlError::ReadinessTimeout { .. } => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
+        CtrlError::TelemetryUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CtrlError::BackendRpc { .. } | CtrlError::Proxy(_) => StatusCode::BAD_GATEWAY,
+        CtrlError::Sqlite(_) | CtrlError::Serde(_) | CtrlError::Io(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+
+    (
+        status,
+        Json(json!({
+            "error": err.to_string(),
+        })),
+    )
+        .into_response()
+}
+
+/// Constructs the `axum::Router` for `sluiced` with CORS and all `/v1/*` REST + SSE endpoints.
+pub fn build_router(orchestrator: Arc<Orchestrator>, bearer_token: Option<String>) -> Router {
+    let state = ApiState {
+        orchestrator,
+        bearer_token: bearer_token.filter(|t| !t.trim().is_empty()),
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            ACCEPT,
+            HeaderName::from_static("last-event-id"),
+        ]);
+
+    Router::new()
+        .route("/v1/health", get(get_health))
+        .route("/v1/services", get(list_services))
+        .route("/v1/services/{name}", get(get_service).put(put_service))
+        .route("/v1/services/{name}/deploy", post(post_deploy))
+        .route("/v1/services/{name}/cutover", post(post_cutover))
+        .route("/v1/services/{name}/canary", post(post_canary))
+        .route("/v1/services/{name}/rollback", post(post_rollback))
+        .route("/v1/services/{name}/hibernate", post(post_hibernate))
+        .route("/v1/services/{name}/burst", post(post_burst))
+        .route("/v1/services/{name}/verify-point", post(post_verify_point))
+        .route("/v1/telemetry/cow", get(get_telemetry_cow))
+        .route("/v1/telemetry/drops", get(get_telemetry_drops))
+        .route("/v1/events", get(get_events))
+        .route("/v1/stream", get(get_event_stream))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let virtax_version = state.orchestrator.cluster_version_string().await;
+    let payload = HealthResponse {
+        ok: true,
+        sluiced_version: env!("CARGO_PKG_VERSION").to_owned(),
+        virtax_version,
+        services: state.orchestrator.service_names(),
+        uptime_ms: state.orchestrator.uptime_ms(),
+    };
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+async fn list_services(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let services = state.orchestrator.list_services();
+    (StatusCode::OK, Json(json!({ "services": services }))).into_response()
+}
+
+async fn get_service(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.service_status(&name) {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn put_service(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(spec): Json<ServiceSpec>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    if spec.name != name {
+        return ctrl_error_response(CtrlError::ServiceNameMismatch {
+            path_name: name,
+            body_name: spec.name,
+        });
+    }
+    match state.orchestrator.upsert_service(spec) {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_deploy(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<DeployRequest>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.deploy_revision(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_cutover(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<CutoverRequest>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.cutover(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_canary(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<CanaryRequest>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.set_canary(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_rollback(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<RollbackRequest>>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    match state.orchestrator.rollback(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_hibernate(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.hibernate_service(&name).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_burst(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<BurstRequest>>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    match state.orchestrator.burst_scale_out(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn post_verify_point(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<VerifyPointRequest>>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    match state.orchestrator.verify_point(&name, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn get_telemetry_cow(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.read_cow_telemetry() {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn get_telemetry_drops(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    match state.orchestrator.read_drops_telemetry() {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn get_events(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, None) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(200);
+    match state
+        .orchestrator
+        .list_events(q.after, q.service.as_deref(), limit)
+    {
+        Ok(events) => (StatusCode::OK, Json(json!({ "events": events }))).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
+}
+
+async fn get_event_stream(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers, q.token.as_deref()) {
+        return resp;
+    }
+
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let after_seq = q.after.or(last_event_id);
+
+    // Subscribe BEFORE listing replay history so no event can be dropped across the handoff.
+    let rx = state.orchestrator.subscribe_events();
+    let replay = state
+        .orchestrator
+        .list_events(after_seq, None, 100)
+        .unwrap_or_default();
+    let last_replayed_seq = replay.last().map_or(after_seq.unwrap_or(0), |e| e.seq);
+
+    let replay_stream = stream::iter(replay.into_iter().filter_map(|ev| {
+        Event::default()
+            .id(ev.seq.to_string())
+            .json_data(&ev)
+            .ok()
+            .map(Ok::<Event, Infallible>)
+    }));
+
+    let live_stream = stream::unfold((rx, last_replayed_seq), |(mut rx, mut high_water)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.seq <= high_water {
+                        continue;
+                    }
+                    high_water = ev.seq;
+                    if let Ok(sse_ev) = Event::default().id(ev.seq.to_string()).json_data(&ev) {
+                        return Some((Ok::<Event, Infallible>(sse_ev), (rx, high_water)));
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let combined = futures_util::StreamExt::chain(replay_stream, live_stream);
+    Sse::new(combined)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response()
+}
+
+/// Handle to a running `sluiced` HTTP REST + SSE API server.
+pub struct RunningApiServer {
+    local_addr: SocketAddr,
+    task: AbortHandle,
+}
+
+impl Drop for RunningApiServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl RunningApiServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+pub async fn start_api_server(
+    listen_addr: SocketAddr,
+    orchestrator: Arc<Orchestrator>,
+    bearer_token: Option<String>,
+) -> Result<RunningApiServer, CtrlError> {
+    let listener = TcpListener::bind(listen_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let router = build_router(orchestrator, bearer_token);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    })
+    .abort_handle();
+    Ok(RunningApiServer { local_addr, task })
+}

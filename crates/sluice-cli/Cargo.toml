@@ -1,0 +1,33 @@
+[package]
+name = "sluice-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Operator CLI (sluice) for managing Virtax services, hitless cutovers, canaries, warm-Point verification, and benchmarks against sluiced"
+
+[[bin]]
+name = "sluice"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sluice-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+sluice-ctrl.workspace = true
+sluice-proxy.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

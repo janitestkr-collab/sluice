@@ -1,0 +1,2757 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sluice_proto::pb::virtax::cluster::Placed;
+use sluice_proto::pb::virtax::machine::Phase;
+use sluice_proto::{
+    BeaconEvent, CowSnapshot, DrainPolicy, DropsSnapshot, ReceiptEvent, ReceiptEventKind,
+    ReplicaPhase, ServiceSpec, TransportMode,
+};
+use sluice_proxy::{
+    BackendEndpoint, CompositeConnector, DirectOverlayConfig, DirectOverlayConnector, DrainOutcome,
+    HoldGate, ReplicaState, RevisionPool, RoutingSnapshot, RoutingTable, ServiceRoute, SluiceProxy,
+    SloTracker, SloTripEvent, StickyAffinity, StickyMode,
+};
+use sluice_sys::beacon::{
+    DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer, PeerUidPolicy,
+};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use tokio::task::AbortHandle;
+
+use crate::backend::{
+    CreateMachineSpec, DEFAULT_MACHINE_CPUS, DEFAULT_MACHINE_MEMORY_BYTES, FsWriteReport,
+    LABEL_APP_PORT, LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource,
+    VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip,
+};
+use crate::error::CtrlError;
+use crate::events::{EventBus, now_unix_ms};
+use crate::points::{
+    DEFAULT_POOL_BUDGET_LIMIT, DEFAULT_SETTLE_DELAY, DiskBank, DrillReadinessProbe, PointManager,
+    PoolBudgetGuard, RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe,
+};
+use crate::store::{StateStore, StoredReplica, StoredService};
+use crate::telemetry::{HostKernelTelemetryProvider, TelemetryProvider};
+
+/// Configuration for `Orchestrator`.
+#[derive(Clone)]
+pub struct OrchestratorConfig {
+    pub settle_delay: Duration,
+    pub pool_budget_limit: f64,
+    pub overlay_config: DirectOverlayConfig,
+    pub fallback_to_tunnel: bool,
+    pub auto_promote_on_running: bool,
+    pub readiness_timeout: Duration,
+    pub drill_probe: Arc<dyn DrillReadinessProbe>,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            settle_delay: DEFAULT_SETTLE_DELAY,
+            pool_budget_limit: DEFAULT_POOL_BUDGET_LIMIT,
+            overlay_config: DirectOverlayConfig::default(),
+            fallback_to_tunnel: true,
+            auto_promote_on_running: false,
+            readiness_timeout: Duration::from_secs(15),
+            drill_probe: Arc::new(RunningPhaseDrillProbe),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeployRequest {
+    pub revision: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub disk_id: Option<String>,
+    #[serde(default)]
+    pub point_id: Option<String>,
+    #[serde(default)]
+    pub replicas: Option<u32>,
+    #[serde(default)]
+    pub capture_point: bool,
+    #[serde(default = "default_true")]
+    pub cutover: bool,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployResponse {
+    pub service: String,
+    pub revision: String,
+    pub machines: Vec<String>,
+    pub cutover_performed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_point_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_drill: Option<RestoreDrillReport>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CutoverRequest {
+    pub to_revision: String,
+    #[serde(default)]
+    pub replicas: Option<u32>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub disk_id: Option<String>,
+    #[serde(default)]
+    pub point_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub stop_old: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainedReplicaSummary {
+    pub machine_id: String,
+    pub drained: bool,
+    pub elapsed_ms: u64,
+    pub remaining_in_flight: usize,
+    pub remaining_ws: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutoverResponse {
+    pub service: String,
+    pub new_revision: String,
+    pub swap_elapsed_ms: u64,
+    pub new_machines: Vec<String>,
+    pub drained_replicas: Vec<DrainedReplicaSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CanaryRequest {
+    pub revision: String,
+    pub weight: u32,
+    #[serde(default)]
+    pub sticky_header: Option<String>,
+    #[serde(default)]
+    pub sticky_mode: Option<String>,
+    #[serde(default)]
+    pub replicas: Option<u32>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub disk_id: Option<String>,
+    #[serde(default)]
+    pub point_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanaryResponse {
+    pub service: String,
+    pub primary_revision: String,
+    pub primary_weight: u32,
+    pub canary_revision: String,
+    pub canary_weight: u32,
+    pub canary_machines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RollbackRequest {
+    #[serde(default)]
+    pub to_revision: Option<String>,
+    #[serde(default)]
+    pub canary_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackResponse {
+    pub service: String,
+    pub active_revision: String,
+    pub rolled_back_revision: String,
+    pub drained_replicas: Vec<DrainedReplicaSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HibernateResponse {
+    pub service: String,
+    pub hibernated_machines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BurstRequest {
+    #[serde(default)]
+    pub count: Option<usize>,
+    #[serde(default)]
+    pub wait_ready_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurstForkResult {
+    pub machine_id: String,
+    pub overlay_ip: Ipv4Addr,
+    pub phase: ReplicaPhase,
+    pub fork_ms: u64,
+    pub disk_bank_hit: bool,
+    pub used_inline_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurstResponse {
+    pub service: String,
+    pub golden_point_id: String,
+    pub forks: Vec<BurstForkResult>,
+    pub disk_bank_remaining: usize,
+    pub peak_concurrent_forks: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerifyPointRequest {
+    #[serde(default)]
+    pub point_id: Option<String>,
+    #[serde(default)]
+    pub capture_from_machine: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplicaStatusView {
+    pub id: String,
+    pub revision_id: String,
+    pub role: String,
+    pub overlay_ip: Ipv4Addr,
+    pub app_port: u16,
+    pub phase: ReplicaPhase,
+    pub in_flight: usize,
+    pub active_ws: usize,
+    pub total_requests: u64,
+    pub transport: TransportMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_point_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldGateStatusView {
+    pub held_count: usize,
+    pub max_held_requests: usize,
+    pub wake_triggers: u64,
+    pub coalesced_requests: u64,
+    pub overflow_rejections: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatusSummary {
+    pub name: String,
+    pub spec: ServiceSpec,
+    pub active_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_revision: Option<String>,
+    pub canary_weight: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub golden_point_id: Option<String>,
+    pub disk_bank_available: usize,
+    pub hold_gate: HoldGateStatusView,
+    pub replicas: Vec<ReplicaStatusView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub restored_services: usize,
+    pub reattached_replicas: usize,
+    pub removed_stale_replica_rows: usize,
+    pub removed_orphan_machines: Vec<String>,
+    pub removed_orphan_points: Vec<String>,
+    pub removed_orphan_disks: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ServiceRuntime {
+    spec: ServiceSpec,
+    active_revision: String,
+    canary_revision: Option<String>,
+    canary_weight: u32,
+    sticky: Option<StickyAffinity>,
+    golden_point_id: Option<String>,
+    golden_source_disk_id: Option<String>,
+    base_image: String,
+    hold_gate: Arc<HoldGate>,
+    replicas: HashMap<String, Arc<ReplicaState>>,
+    replica_roles: HashMap<String, String>,
+    replica_origin_points: HashMap<String, Option<String>>,
+    replica_boot_disks: HashMap<String, Option<String>>,
+}
+
+/// Concurrency-bounded Point-fork autoscaler respecting `max_concurrent_forks` and `max_replicas`.
+pub struct BurstAutoscaler {
+    semaphores: Mutex<HashMap<String, (usize, Arc<Semaphore>)>>,
+    active_forks: AtomicUsize,
+    peak_concurrent_forks: AtomicUsize,
+}
+
+impl std::fmt::Debug for BurstAutoscaler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BurstAutoscaler")
+            .field("active_forks", &self.active_forks.load(Ordering::Acquire))
+            .field(
+                "peak_concurrent_forks",
+                &self.peak_concurrent_forks.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl Default for BurstAutoscaler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BurstAutoscaler {
+    pub fn new() -> Self {
+        Self {
+            semaphores: Mutex::new(HashMap::new()),
+            active_forks: AtomicUsize::new(0),
+            peak_concurrent_forks: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn semaphore_for(&self, service: &str, max_concurrent_forks: usize) -> Arc<Semaphore> {
+        let limit = max_concurrent_forks.max(1);
+        let mut map = self.semaphores.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((prev_limit, sem)) = map.get(service)
+            && *prev_limit == limit
+        {
+            return Arc::clone(sem);
+        }
+        let sem = Arc::new(Semaphore::new(limit));
+        map.insert(service.to_owned(), (limit, Arc::clone(&sem)));
+        sem
+    }
+
+    pub fn enter_fork(&self) {
+        let now = self.active_forks.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_concurrent_forks
+            .fetch_max(now, Ordering::AcqRel);
+    }
+
+    pub fn exit_fork(&self) {
+        self.active_forks.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub fn peak_concurrent_forks(&self) -> usize {
+        self.peak_concurrent_forks.load(Ordering::Acquire)
+    }
+
+    /// Computes how many additional replicas a service needs to satisfy `target_concurrency`.
+    pub fn desired_additional_replicas(
+        spec: &ServiceSpec,
+        healthy_replicas: usize,
+        total_active_streams: usize,
+        total_replicas: usize,
+    ) -> usize {
+        let max_add = (spec.scale.max_replicas as usize).saturating_sub(total_replicas);
+        if max_add == 0 {
+            return 0;
+        }
+        if healthy_replicas == 0 {
+            return 1.min(max_add);
+        }
+        let capacity = healthy_replicas.saturating_mul(spec.scale.target_concurrency.max(1) as usize);
+        if total_active_streams <= capacity {
+            return 0;
+        }
+        let target_replicas =
+            total_active_streams.div_ceil(spec.scale.target_concurrency.max(1) as usize);
+        target_replicas
+            .saturating_sub(healthy_replicas)
+            .min(max_add)
+    }
+}
+
+struct ForkActivityGuard<'a> {
+    autoscaler: &'a BurstAutoscaler,
+}
+
+impl Drop for ForkActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.autoscaler.exit_fork();
+    }
+}
+
+/// Core Sluice control-plane orchestrator coordinating Virtax VMs, Points, DiskBank,
+/// BurstAutoscaler, HoldGate wakes, verified beacons, SLO auto-rollback, and SQLite WAL state.
+pub struct Orchestrator {
+    backend: Arc<dyn VirtaxControlBackend>,
+    store: Arc<StateStore>,
+    events: EventBus,
+    telemetry: Arc<dyn TelemetryProvider>,
+    routing: Arc<RoutingTable>,
+    proxy: SluiceProxy,
+    disk_bank: Arc<DiskBank>,
+    points: Arc<PointManager>,
+    autoscaler: Arc<BurstAutoscaler>,
+    config: OrchestratorConfig,
+    services: Mutex<HashMap<String, ServiceRuntime>>,
+    in_flight_wakes: Mutex<HashSet<String>>,
+    wake_tx: mpsc::UnboundedSender<String>,
+    wake_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    readiness_notify: Notify,
+    started_at: Instant,
+    background_tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl std::fmt::Debug for Orchestrator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Orchestrator").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Orchestrator {
+    fn drop(&mut self) {
+        let tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for handle in tasks.iter() {
+            handle.abort();
+        }
+    }
+}
+
+impl Orchestrator {
+    pub fn new(
+        backend: Arc<dyn VirtaxControlBackend>,
+        store: Arc<StateStore>,
+        telemetry: Arc<dyn TelemetryProvider>,
+        config: OrchestratorConfig,
+    ) -> Arc<Self> {
+        let events = EventBus::new(Arc::clone(&store));
+        let routing = RoutingTable::new(RoutingSnapshot::default());
+        let direct = DirectOverlayConnector::new(config.overlay_config.clone());
+        let connector = Arc::new(CompositeConnector::new(
+            direct,
+            backend.inside_tunnel_dialer(),
+            config.fallback_to_tunnel,
+        ));
+        let proxy = SluiceProxy::new(
+            Arc::clone(&routing),
+            connector,
+            config.overlay_config.clone(),
+        );
+        let disk_bank = Arc::new(DiskBank::new(Arc::clone(&store)));
+        let budget_guard = PoolBudgetGuard::new(config.pool_budget_limit);
+        let points = Arc::new(PointManager::new(
+            Arc::clone(&backend),
+            Arc::clone(&store),
+            events.clone(),
+            Arc::clone(&disk_bank),
+            budget_guard,
+            Arc::clone(&config.drill_probe),
+            config.settle_delay,
+        ));
+        let (wake_tx, wake_rx) = mpsc::unbounded_channel();
+
+        let orch = Arc::new(Self {
+            backend,
+            store,
+            events,
+            telemetry,
+            routing,
+            proxy,
+            disk_bank,
+            points,
+            autoscaler: Arc::new(BurstAutoscaler::new()),
+            config,
+            services: Mutex::new(HashMap::new()),
+            in_flight_wakes: Mutex::new(HashSet::new()),
+            wake_tx,
+            wake_rx: Mutex::new(Some(wake_rx)),
+            readiness_notify: Notify::new(),
+            started_at: Instant::now(),
+            background_tasks: Mutex::new(Vec::new()),
+        });
+        orch.spawn_background_loops();
+        orch
+    }
+
+    pub fn with_host_telemetry(
+        backend: Arc<dyn VirtaxControlBackend>,
+        store: Arc<StateStore>,
+        config: OrchestratorConfig,
+    ) -> Arc<Self> {
+        Self::new(
+            backend,
+            store,
+            Arc::new(HostKernelTelemetryProvider),
+            config,
+        )
+    }
+
+    fn spawn_background_loops(self: &Arc<Self>) {
+        // 1) HoldGate single-flight wake / burst dispatch loop.
+        if let Some(mut rx) = self
+            .wake_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let orch = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                while let Some(service_name) = rx.recv().await {
+                    let orch = Arc::clone(&orch);
+                    tokio::spawn(async move {
+                        orch.handle_hold_gate_wake(&service_name).await;
+                    });
+                }
+            })
+            .abort_handle();
+            self.register_task(handle);
+        }
+
+        // 2) Proxy SLO auto-rollback subscriber enforcing mechanical drain fence before Machine.Stop.
+        let mut slo_rx = self.proxy.subscribe_slo_events();
+        let orch = Arc::clone(self);
+        let slo_handle = tokio::spawn(async move {
+            loop {
+                match slo_rx.recv().await {
+                    Ok(ev) => {
+                        orch.handle_slo_trip_event(ev).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(skipped = n, "SLO event receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .abort_handle();
+        self.register_task(slo_handle);
+    }
+
+    fn register_task(&self, handle: AbortHandle) {
+        self.background_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handle);
+    }
+
+    /// Starts watching `Cluster.Events` from the backend in the background.
+    pub async fn start_cluster_event_watcher(self: &Arc<Self>) -> Result<(), CtrlError> {
+        let mut rx = self.backend.subscribe_events(None).await?;
+        let orch = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                tracing::debug!(?ev, "observed Virtax cluster event");
+                if let crate::backend::ClusterEvent::MachinePhase { machine, to, .. } = ev
+                    && to == Phase::Running
+                {
+                    orch.readiness_notify.notify_waiters();
+                    if orch.config.auto_promote_on_running {
+                        orch.promote_machine_if_warming(&machine);
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        self.register_task(handle);
+        Ok(())
+    }
+
+    /// Attaches a `sluice_sys::beacon` loopback HMAC beacon listener to this orchestrator.
+    pub async fn start_loopback_beacon_listener(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        auth: HmacBeaconAuth,
+    ) -> Result<SocketAddr, CtrlError> {
+        let (server, mut rx) = LoopbackBeaconServer::bind(addr, auth, DEFAULT_MAX_CLOCK_SKEW_MS)
+            .await
+            .map_err(|e| CtrlError::Io(std::io::Error::other(e.to_string())))?;
+        let local_addr = server.local_addr();
+        let orch = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let _server = server;
+            while let Some(ev) = rx.recv().await {
+                if let Err(err) = orch.process_beacon(ev) {
+                    tracing::warn!(%err, "failed to process loopback beacon");
+                }
+            }
+        })
+        .abort_handle();
+        self.register_task(handle);
+        Ok(local_addr)
+    }
+
+    /// Attaches a Linux `SO_PEERCRED` UDS beacon listener to this orchestrator.
+    #[cfg(target_os = "linux")]
+    pub async fn start_uds_beacon_listener(
+        self: &Arc<Self>,
+        path: PathBuf,
+        policy: PeerUidPolicy,
+    ) -> Result<PathBuf, CtrlError> {
+        let (server, mut rx) = sluice_sys::beacon::uds::UdsBeaconServer::bind(path, policy)
+            .await
+            .map_err(|e| CtrlError::Io(std::io::Error::other(e.to_string())))?;
+        let bound_path = server.path().to_path_buf();
+        let orch = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let _server = server;
+            while let Some(ev) = rx.recv().await {
+                if let Err(err) = orch.process_beacon(ev) {
+                    tracing::warn!(%err, "failed to process UDS beacon");
+                }
+            }
+        })
+        .abort_handle();
+        self.register_task(handle);
+        Ok(bound_path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn start_uds_beacon_listener(
+        self: &Arc<Self>,
+        _path: PathBuf,
+        _policy: PeerUidPolicy,
+    ) -> Result<PathBuf, CtrlError> {
+        Err(CtrlError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "SO_PEERCRED UDS beacon listener requires Linux",
+        )))
+    }
+
+    pub fn backend(&self) -> &Arc<dyn VirtaxControlBackend> {
+        &self.backend
+    }
+
+    pub fn store(&self) -> &Arc<StateStore> {
+        &self.store
+    }
+
+    pub fn events(&self) -> &EventBus {
+        &self.events
+    }
+
+    pub fn routing(&self) -> &Arc<RoutingTable> {
+        &self.routing
+    }
+
+    pub fn proxy(&self) -> &SluiceProxy {
+        &self.proxy
+    }
+
+    pub fn point_manager(&self) -> &Arc<PointManager> {
+        &self.points
+    }
+
+    pub fn disk_bank(&self) -> &Arc<DiskBank> {
+        &self.disk_bank
+    }
+
+    pub fn autoscaler(&self) -> &Arc<BurstAutoscaler> {
+        &self.autoscaler
+    }
+
+    pub fn uptime_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub async fn cluster_version_string(&self) -> String {
+        match self.backend.cluster_version().await {
+            Ok(v) if !v.build.is_empty() => v.build,
+            _ => "0.1.20".to_owned(),
+        }
+    }
+
+    pub fn read_cow_telemetry(&self) -> Result<CowSnapshot, CtrlError> {
+        let snap = self.telemetry.read_cow()?;
+        let _ = self.events.emit(
+            "_cluster",
+            ReceiptEventKind::CowTelemetry,
+            None,
+            None,
+            json!({
+                "abi_version": snap.abi_version,
+                "in_memory_bytes": snap.in_memory_bytes,
+                "regions_total": snap.regions_total,
+            }),
+        );
+        Ok(snap)
+    }
+
+    pub fn read_drops_telemetry(&self) -> Result<DropsSnapshot, CtrlError> {
+        let snap = self.telemetry.read_drops()?;
+        let _ = self.events.emit(
+            "_cluster",
+            ReceiptEventKind::DropsTelemetry,
+            None,
+            None,
+            json!({
+                "egress": snap.egress_drops(),
+                "node": snap.node_drops(),
+                "spoofed": snap.spoofed_drops(),
+                "evicted": snap.evicted_count(),
+            }),
+        );
+        Ok(snap)
+    }
+
+    pub fn list_events(
+        &self,
+        after_seq: Option<u64>,
+        service: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.events.list_events(after_seq, service, limit)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ReceiptEvent> {
+        self.events.subscribe()
+    }
+
+    fn lock_services(&self) -> std::sync::MutexGuard<'_, HashMap<String, ServiceRuntime>> {
+        self.services.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn build_hold_gate(&self, spec: &ServiceSpec) -> Arc<HoldGate> {
+        let wake_tx = self.wake_tx.clone();
+        let svc_name = spec.name.clone();
+        HoldGate::new(
+            spec.scale.max_held_requests,
+            Duration::from_millis(spec.scale.hold_timeout_ms),
+            Some(Arc::new(move || {
+                let _ = wake_tx.send(svc_name.clone());
+            })),
+        )
+    }
+
+    fn rebuild_routing_snapshot(&self) {
+        let services = self.lock_services();
+        let mut routes = Vec::with_capacity(services.len());
+
+        for runtime in services.values() {
+            let mut by_rev: BTreeMap<String, Vec<Arc<ReplicaState>>> = BTreeMap::new();
+            for rep in runtime.replicas.values() {
+                if !matches!(
+                    rep.phase(),
+                    ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
+                ) {
+                    by_rev
+                        .entry(rep.revision_id.clone())
+                        .or_default()
+                        .push(Arc::clone(rep));
+                }
+            }
+
+            let mut pools = Vec::new();
+            let canary_weight = runtime
+                .canary_revision
+                .as_ref()
+                .map_or(0, |_| runtime.canary_weight.min(100));
+            let primary_weight = 100u32.saturating_sub(canary_weight);
+
+            let primary_replicas = by_rev
+                .remove(&runtime.active_revision)
+                .unwrap_or_default();
+            pools.push(RevisionPool {
+                revision_id: runtime.active_revision.clone(),
+                weight: primary_weight,
+                is_canary: false,
+                replicas: primary_replicas,
+                slo: SloTracker::new(runtime.spec.canary_slo),
+            });
+
+            if let Some(ref canary_rev) = runtime.canary_revision
+                && canary_weight > 0
+            {
+                let canary_replicas = by_rev.remove(canary_rev).unwrap_or_default();
+                pools.push(RevisionPool {
+                    revision_id: canary_rev.clone(),
+                    weight: canary_weight,
+                    is_canary: true,
+                    replicas: canary_replicas,
+                    slo: SloTracker::new(runtime.spec.canary_slo),
+                });
+            }
+
+            routes.push(ServiceRoute {
+                spec: runtime.spec.clone(),
+                pools,
+                sticky: runtime.sticky.clone(),
+                hold_gate: Arc::clone(&runtime.hold_gate),
+            });
+        }
+
+        self.routing.store(RoutingSnapshot {
+            generation: 0,
+            services: routes,
+        });
+    }
+
+    /// Reconciles persisted SQLite WAL state with live Virtax labeled resources after startup or crash.
+    pub async fn reconcile_after_restart(&self) -> Result<ReconcileReport, CtrlError> {
+        let mut report = ReconcileReport::default();
+
+        // 1. Load services & DiskBank entries from SQLite WAL.
+        let stored_services = self.store.list_services()?;
+        let stored_replicas = self.store.list_replicas(None)?;
+        let _ = self.disk_bank.load_from_store()?;
+
+        let managed_filter = BTreeMap::from([(LABEL_MANAGED.to_owned(), "true".to_owned())]);
+        let backend_machines = self.backend.list_machines(managed_filter.clone()).await?;
+        let backend_points = self.backend.list_points(managed_filter.clone()).await?;
+
+        let mut backend_machine_map: HashMap<String, Placed> = backend_machines
+            .into_iter()
+            .map(|m| (m.id.clone(), m))
+            .collect();
+
+        let service_names: HashSet<String> = stored_services
+            .iter()
+            .map(|s| s.spec.name.clone())
+            .collect();
+
+        // Build in-memory runtime entries for persisted services.
+        {
+            let mut map = self.lock_services();
+            map.clear();
+            for svc in &stored_services {
+                let hold_gate = self.build_hold_gate(&svc.spec);
+                map.insert(
+                    svc.spec.name.clone(),
+                    ServiceRuntime {
+                        spec: svc.spec.clone(),
+                        active_revision: svc.active_revision.clone(),
+                        canary_revision: svc.canary_revision.clone(),
+                        canary_weight: svc.canary_weight,
+                        sticky: None,
+                        golden_point_id: svc.golden_point_id.clone(),
+                        golden_source_disk_id: svc.golden_source_disk_id.clone(),
+                        base_image: svc.base_image.clone(),
+                        hold_gate,
+                        replicas: HashMap::new(),
+                        replica_roles: HashMap::new(),
+                        replica_origin_points: HashMap::new(),
+                        replica_boot_disks: HashMap::new(),
+                    },
+                );
+            }
+            report.restored_services = map.len();
+        }
+
+        // 2. Reconcile persisted replicas against live Virtax machines.
+        let mut orphan_machines_to_clean = Vec::new();
+
+        for rep in stored_replicas {
+            let Some(placed) = backend_machine_map.remove(&rep.machine_id) else {
+                // Machine disappeared from Virtax while sluiced was down.
+                self.store.delete_replica(&rep.machine_id)?;
+                report.removed_stale_replica_rows += 1;
+                continue;
+            };
+
+            let svc_exists = service_names.contains(&rep.service_name);
+            let is_orphan_phase = matches!(
+                rep.phase,
+                ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
+            );
+            if !svc_exists || rep.role == "drill" || is_orphan_phase {
+                orphan_machines_to_clean.push(rep.machine_id.clone());
+                self.store.delete_replica(&rep.machine_id)?;
+                continue;
+            }
+
+            let vm_phase = Phase::try_from(placed.phase).unwrap_or(Phase::Stopped);
+            let reconciled_phase = match vm_phase {
+                Phase::Running => {
+                    if rep.phase == ReplicaPhase::Warming && !self.config.auto_promote_on_running {
+                        ReplicaPhase::Warming
+                    } else {
+                        ReplicaPhase::Healthy
+                    }
+                }
+                Phase::Hibernated => ReplicaPhase::Hibernated,
+                Phase::Stopped | Phase::Paused => {
+                    orphan_machines_to_clean.push(rep.machine_id.clone());
+                    self.store.delete_replica(&rep.machine_id)?;
+                    continue;
+                }
+            };
+
+            let overlay_ip = extract_overlay_ip(&placed).unwrap_or(rep.overlay_ip);
+            let boot_disk = extract_boot_disk_id(&placed).or(rep.boot_disk_id.clone());
+
+            {
+                let mut services = self.lock_services();
+                if let Some(runtime) = services.get_mut(&rep.service_name) {
+                    let replica_state = ReplicaState::new(
+                        rep.machine_id.clone(),
+                        rep.revision_id.clone(),
+                        BackendEndpoint {
+                            addr: SocketAddr::new(IpAddr::V4(overlay_ip), rep.app_port),
+                            machine_id: rep.machine_id.clone(),
+                            transport: rep.transport,
+                            protocol: runtime.spec.protocol,
+                        },
+                        reconciled_phase,
+                    );
+                    runtime
+                        .replicas
+                        .insert(rep.machine_id.clone(), replica_state);
+                    runtime
+                        .replica_roles
+                        .insert(rep.machine_id.clone(), rep.role.clone());
+                    runtime
+                        .replica_origin_points
+                        .insert(rep.machine_id.clone(), rep.origin_point_id.clone());
+                    runtime
+                        .replica_boot_disks
+                        .insert(rep.machine_id.clone(), boot_disk.clone());
+                }
+            }
+            self.store
+                .update_replica_phase(&rep.machine_id, reconciled_phase)?;
+            report.reattached_replicas += 1;
+        }
+
+        // 3. Inspect any Virtax-labeled managed VMs NOT tracked in SQLite (for example crash mid-drill or mid-fork).
+        for (machine_id, placed) in backend_machine_map.drain() {
+            let role = placed
+                .labels
+                .get(LABEL_ROLE)
+                .map(String::as_str)
+                .unwrap_or("");
+            let svc_label = placed.labels.get(LABEL_SERVICE);
+
+            let should_remove = role == "drill"
+                || svc_label.is_none_or(|s| !service_names.contains(s))
+                || matches!(
+                    Phase::try_from(placed.phase).unwrap_or(Phase::Stopped),
+                    Phase::Stopped | Phase::Paused
+                );
+
+            if should_remove {
+                orphan_machines_to_clean.push(machine_id);
+            } else if let Some(svc_name) = svc_label {
+                // Live managed replica belonging to an existing service whose SQLite insert crashed before commit:
+                // re-adopt it so zero running production VMs become unaccounted.
+                let rev = placed
+                    .labels
+                    .get(LABEL_REVISION)
+                    .cloned()
+                    .unwrap_or_else(|| "v1".to_owned());
+                let overlay_ip = extract_overlay_ip(&placed).unwrap_or(Ipv4Addr::LOCALHOST);
+                let phase = match Phase::try_from(placed.phase).unwrap_or(Phase::Running) {
+                    Phase::Hibernated => ReplicaPhase::Hibernated,
+                    _ => ReplicaPhase::Healthy,
+                };
+                let boot_disk = extract_boot_disk_id(&placed);
+                let origin_point = placed.from.clone();
+
+                let app_port = {
+                    let mut services = self.lock_services();
+                    if let Some(runtime) = services.get_mut(svc_name) {
+                        let port = runtime.spec.app_port;
+                        let replica_state = ReplicaState::new(
+                            machine_id.clone(),
+                            rev.clone(),
+                            BackendEndpoint {
+                                addr: SocketAddr::new(IpAddr::V4(overlay_ip), port),
+                                machine_id: machine_id.clone(),
+                                transport: runtime.spec.transport,
+                                protocol: runtime.spec.protocol,
+                            },
+                            phase,
+                        );
+                        runtime.replicas.insert(machine_id.clone(), replica_state);
+                        runtime
+                            .replica_roles
+                            .insert(machine_id.clone(), role.to_owned());
+                        runtime
+                            .replica_origin_points
+                            .insert(machine_id.clone(), origin_point.clone());
+                        runtime
+                            .replica_boot_disks
+                            .insert(machine_id.clone(), boot_disk.clone());
+                        Some((port, runtime.spec.transport))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((port, transport)) = app_port {
+                    self.store.upsert_replica(&StoredReplica {
+                        machine_id: machine_id.clone(),
+                        service_name: svc_name.clone(),
+                        revision_id: rev,
+                        role: role.to_owned(),
+                        overlay_ip,
+                        app_port: port,
+                        phase,
+                        origin_point_id: origin_point,
+                        boot_disk_id: boot_disk,
+                        transport,
+                        created_at_ms: now_unix_ms(),
+                    })?;
+                    report.reattached_replicas += 1;
+                }
+            }
+        }
+
+        // 4. Clean up all identified orphan/drill/leftover machines and their disks.
+        for orphan_id in orphan_machines_to_clean {
+            let _ = self.backend.stop_machine(&orphan_id, true, Some(0)).await;
+            if let Ok(left_disks) = self.backend.remove_machine(&orphan_id).await {
+                for disk_id in left_disks {
+                    if self.backend.remove_disk(&disk_id).await.is_ok() {
+                        report.removed_orphan_disks.push(disk_id);
+                    }
+                }
+            }
+            report.removed_orphan_machines.push(orphan_id);
+        }
+
+        // 5. Reconcile Points & orphan disks across all persisted services and unknown services.
+        let mut protected_points = HashSet::new();
+        for svc in &stored_services {
+            if let Some(ref gid) = svc.golden_point_id {
+                protected_points.insert(gid.clone());
+            }
+            let _ = self
+                .disk_bank
+                .purge_stale_for_service(
+                    &svc.spec.name,
+                    svc.golden_point_id.as_deref(),
+                    self.backend.as_ref(),
+                )
+                .await;
+            let protected_disks = self.disk_bank.all_tracked_disks();
+            let gc = self
+                .points
+                .budget_guard()
+                .enforce_retention_and_gc(
+                    &svc.spec.name,
+                    svc.spec.max_retained_points,
+                    &protected_points,
+                    &protected_disks,
+                    self.backend.as_ref(),
+                    self.store.as_ref(),
+                )
+                .await?;
+            report.removed_orphan_points.extend(gc.removed_points);
+            report.removed_orphan_disks.extend(gc.removed_orphan_disks);
+        }
+
+        // Clean up any Points belonging to removed services or unfinished golden-candidate captures.
+        for pt in backend_points {
+            let svc_label = pt.labels.get(LABEL_SERVICE);
+            let belongs_to_unknown = svc_label.is_none_or(|s| !service_names.contains(s));
+            let stored_entry = self
+                .store
+                .list_points(svc_label.map(String::as_str))?
+                .into_iter()
+                .find(|sp| sp.point_id == pt.id);
+            let failed_candidate = stored_entry.as_ref().is_some_and(|sp| !sp.drill_passed);
+
+            if belongs_to_unknown || failed_candidate {
+                if pt.pinned.is_some() {
+                    let _ = self.backend.unpin_point(&pt.id).await;
+                }
+                if self.backend.remove_point(&pt.id).await.is_ok() {
+                    let _ = self.store.delete_point(&pt.id);
+                    report.removed_orphan_points.push(pt.id);
+                }
+            }
+        }
+
+        // Final sweep of unused Sluice-managed disks not referenced by any retained point, live VM, or DiskBank.
+        let mut valid_disks = self.disk_bank.all_tracked_disks();
+        for pt in self.backend.list_points(managed_filter.clone()).await? {
+            for pd in pt.disks {
+                valid_disks.insert(pd.disk);
+            }
+        }
+        for m in self.backend.list_machines(managed_filter.clone()).await? {
+            if let Some(d) = extract_boot_disk_id(&m) {
+                valid_disks.insert(d);
+            }
+        }
+        for disk in self.backend.list_disks(Some(true), managed_filter).await? {
+            if !valid_disks.contains(&disk.id) && self.backend.remove_disk(&disk.id).await.is_ok() {
+                let _ = self.store.delete_disk_bank_entry(&disk.id);
+                report.removed_orphan_disks.push(disk.id);
+            }
+        }
+
+        self.rebuild_routing_snapshot();
+
+        let _ = self.events.emit(
+            "_cluster",
+            ReceiptEventKind::ReconciledAfterRestart,
+            None,
+            None,
+            serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+        );
+
+        Ok(report)
+    }
+
+    /// Registers or updates a declarative `ServiceSpec`.
+    pub fn upsert_service(&self, spec: ServiceSpec) -> Result<ServiceStatusSummary, CtrlError> {
+        spec.validate()?;
+
+        let stored = {
+            let mut services = self.lock_services();
+            let entry = services.entry(spec.name.clone()).or_insert_with(|| {
+                let hold_gate = self.build_hold_gate(&spec);
+                ServiceRuntime {
+                    spec: spec.clone(),
+                    active_revision: "v1".to_owned(),
+                    canary_revision: None,
+                    canary_weight: 0,
+                    sticky: None,
+                    golden_point_id: None,
+                    golden_source_disk_id: None,
+                    base_image: String::new(),
+                    hold_gate,
+                    replicas: HashMap::new(),
+                    replica_roles: HashMap::new(),
+                    replica_origin_points: HashMap::new(),
+                    replica_boot_disks: HashMap::new(),
+                }
+            });
+            entry.spec = spec.clone();
+            StoredService {
+                spec: entry.spec.clone(),
+                active_revision: entry.active_revision.clone(),
+                canary_revision: entry.canary_revision.clone(),
+                canary_weight: entry.canary_weight,
+                golden_point_id: entry.golden_point_id.clone(),
+                golden_source_disk_id: entry.golden_source_disk_id.clone(),
+                base_image: entry.base_image.clone(),
+                updated_at_ms: now_unix_ms(),
+            }
+        };
+
+        self.store.upsert_service(&stored)?;
+        self.rebuild_routing_snapshot();
+        self.service_status(&spec.name)
+    }
+
+    pub fn list_services(&self) -> Vec<ServiceStatusSummary> {
+        let names: Vec<String> = {
+            let services = self.lock_services();
+            let mut keys: Vec<String> = services.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        names
+            .into_iter()
+            .filter_map(|name| self.service_status(&name).ok())
+            .collect()
+    }
+
+    pub fn service_names(&self) -> Vec<String> {
+        let services = self.lock_services();
+        let mut keys: Vec<String> = services.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn service_status(&self, service_name: &str) -> Result<ServiceStatusSummary, CtrlError> {
+        let services = self.lock_services();
+        let runtime = services
+            .get(service_name)
+            .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+
+        let mut replicas: Vec<ReplicaStatusView> = runtime
+            .replicas
+            .values()
+            .map(|r| {
+                let overlay_ip = match r.endpoint.addr.ip() {
+                    IpAddr::V4(v4) => v4,
+                    IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+                };
+                ReplicaStatusView {
+                    id: r.id.clone(),
+                    revision_id: r.revision_id.clone(),
+                    role: runtime
+                        .replica_roles
+                        .get(&r.id)
+                        .cloned()
+                        .unwrap_or_else(|| "primary".to_owned()),
+                    overlay_ip,
+                    app_port: r.endpoint.addr.port(),
+                    phase: r.phase(),
+                    in_flight: r.in_flight(),
+                    active_ws: r.active_ws(),
+                    total_requests: r.total_requests(),
+                    transport: r.endpoint.transport,
+                    origin_point_id: runtime
+                        .replica_origin_points
+                        .get(&r.id)
+                        .cloned()
+                        .flatten(),
+                }
+            })
+            .collect();
+        replicas.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let hg = runtime.hold_gate.stats();
+        let disk_bank_available = runtime
+            .golden_point_id
+            .as_deref()
+            .map_or(0, |pt| self.disk_bank.available_for(service_name, pt));
+
+        Ok(ServiceStatusSummary {
+            name: runtime.spec.name.clone(),
+            spec: runtime.spec.clone(),
+            active_revision: runtime.active_revision.clone(),
+            canary_revision: runtime.canary_revision.clone(),
+            canary_weight: runtime.canary_weight,
+            golden_point_id: runtime.golden_point_id.clone(),
+            disk_bank_available,
+            hold_gate: HoldGateStatusView {
+                held_count: hg.held_count,
+                max_held_requests: hg.max_held_requests,
+                wake_triggers: hg.wake_triggers,
+                coalesced_requests: hg.coalesced_requests,
+                overflow_rejections: hg.overflow_rejections,
+            },
+            replicas,
+        })
+    }
+
+    /// Returns the `Arc<ReplicaState>` for a machine if managed by this orchestrator.
+    pub fn get_replica_state(&self, service_name: &str, machine_id: &str) -> Option<Arc<ReplicaState>> {
+        self.lock_services()
+            .get(service_name)
+            .and_then(|r| r.replicas.get(machine_id).cloned())
+    }
+
+    /// Registers an already-running or warming replica directly (useful for explicit topology wiring and tests).
+    pub fn attach_replica(
+        &self,
+        service_name: &str,
+        revision_id: &str,
+        role: &str,
+        replica: Arc<ReplicaState>,
+        origin_point_id: Option<String>,
+        boot_disk_id: Option<String>,
+    ) -> Result<(), CtrlError> {
+        let overlay_ip = match replica.endpoint.addr.ip() {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+        };
+        let app_port = replica.endpoint.addr.port();
+        let phase = replica.phase();
+        let transport = replica.endpoint.transport;
+        let machine_id = replica.id.clone();
+
+        {
+            let mut services = self.lock_services();
+            let runtime = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            runtime.replicas.insert(machine_id.clone(), replica);
+            runtime
+                .replica_roles
+                .insert(machine_id.clone(), role.to_owned());
+            runtime
+                .replica_origin_points
+                .insert(machine_id.clone(), origin_point_id.clone());
+            runtime
+                .replica_boot_disks
+                .insert(machine_id.clone(), boot_disk_id.clone());
+        }
+
+        self.store.upsert_replica(&StoredReplica {
+            machine_id,
+            service_name: service_name.to_owned(),
+            revision_id: revision_id.to_owned(),
+            role: role.to_owned(),
+            overlay_ip,
+            app_port,
+            phase,
+            origin_point_id,
+            boot_disk_id,
+            transport,
+            created_at_ms: now_unix_ms(),
+        })?;
+        self.rebuild_routing_snapshot();
+        Ok(())
+    }
+
+    /// Processes a cryptographically verified `BeaconEvent` (received from `sluice-hostd` over
+    /// `SO_PEERCRED` UDS or HMAC loopback), promoting `Warming -> Healthy` and releasing `HoldGate`.
+    pub fn process_beacon(&self, event: BeaconEvent) -> Result<bool, CtrlError> {
+        let mut promoted = false;
+        let mut matched_service: Option<String> = None;
+        let mut matched_revision: Option<String> = None;
+        let mut matched_role: Option<String> = None;
+        let mut hold_gate_to_notify: Option<Arc<HoldGate>> = None;
+
+        {
+            let services = self.lock_services();
+            for (svc_name, runtime) in services.iter() {
+                if let Some(replica) = runtime.replicas.get(&event.machine_id) {
+                    matched_service = Some(svc_name.clone());
+                    matched_revision = Some(replica.revision_id.clone());
+                    matched_role = runtime.replica_roles.get(&event.machine_id).cloned();
+
+                    if event.app_ready && replica.phase() == ReplicaPhase::Warming {
+                        replica.set_phase(ReplicaPhase::Healthy);
+                        promoted = true;
+                        hold_gate_to_notify = Some(Arc::clone(&runtime.hold_gate));
+                    }
+                    break;
+                }
+            }
+        }
+
+        let service_for_event = matched_service
+            .clone()
+            .or_else(|| event.labels.get(LABEL_SERVICE).cloned())
+            .unwrap_or_else(|| "_unknown".to_owned());
+
+        let _ = self.events.emit(
+            &service_for_event,
+            ReceiptEventKind::BeaconVerified,
+            Some(event.machine_id.clone()),
+            matched_revision.clone(),
+            json!({
+                "overlay_ip": event.overlay_ip.to_string(),
+                "app_port": event.app_port,
+                "app_ready": event.app_ready,
+                "restored_seq": event.restored_seq,
+                "restored_why": event.restored_why,
+                "promoted": promoted,
+            }),
+        );
+
+        if promoted {
+            self.store
+                .update_replica_phase(&event.machine_id, ReplicaPhase::Healthy)?;
+            if matched_role.as_deref() == Some("burst") {
+                let _ = self.events.emit(
+                    &service_for_event,
+                    ReceiptEventKind::BurstForkReady,
+                    Some(event.machine_id.clone()),
+                    matched_revision,
+                    json!({
+                        "overlay_ip": event.overlay_ip.to_string(),
+                        "restored_seq": event.restored_seq,
+                        "promoted_via": "beacon",
+                    }),
+                );
+            }
+            if let Some(hg) = hold_gate_to_notify {
+                hg.notify_ready();
+            }
+            self.readiness_notify.notify_waiters();
+        }
+
+        Ok(promoted)
+    }
+
+    fn promote_machine_if_warming(&self, machine_id: &str) {
+        let mut promoted_svc: Option<(String, String, Arc<HoldGate>)> = None;
+        {
+            let services = self.lock_services();
+            for (svc_name, runtime) in services.iter() {
+                if let Some(replica) = runtime.replicas.get(machine_id)
+                    && replica.phase() == ReplicaPhase::Warming
+                {
+                    replica.set_phase(ReplicaPhase::Healthy);
+                    promoted_svc = Some((
+                        svc_name.clone(),
+                        replica.revision_id.clone(),
+                        Arc::clone(&runtime.hold_gate),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some((_svc, _rev, hg)) = promoted_svc {
+            let _ = self
+                .store
+                .update_replica_phase(machine_id, ReplicaPhase::Healthy);
+            hg.notify_ready();
+            self.readiness_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_for_replica_healthy(
+        &self,
+        replica: &Arc<ReplicaState>,
+        timeout: Duration,
+    ) -> Result<(), CtrlError> {
+        if replica.phase() == ReplicaPhase::Healthy {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.readiness_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if replica.phase() == ReplicaPhase::Healthy {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(CtrlError::ReadinessTimeout {
+                    machine_id: replica.id.clone(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
+    /// Mechanically fences `in_flight == 0 && active_ws == 0` before calling `Machine.Stop`.
+    pub async fn fence_and_stop_replica(
+        &self,
+        replica: &Arc<ReplicaState>,
+        drain_policy: DrainPolicy,
+        remove_after_stop: bool,
+    ) -> Result<DrainedReplicaSummary, CtrlError> {
+        let outcome = self.proxy.drain_replica(replica, drain_policy).await;
+        let summary = drain_outcome_to_summary(&replica.id, outcome);
+
+        // Mechanical drain fence: only stop the VM AFTER drain completes (or times out).
+        let force = !summary.drained;
+        let _ = self
+            .backend
+            .stop_machine(&replica.id, force, Some(drain_policy.drain_timeout_ms))
+            .await;
+
+        if remove_after_stop {
+            if let Ok(left_disks) = self.backend.remove_machine(&replica.id).await {
+                for disk_id in left_disks {
+                    let _ = self.backend.remove_disk(&disk_id).await;
+                }
+            }
+            let _ = self.store.delete_replica(&replica.id);
+        } else {
+            let _ = self
+                .store
+                .update_replica_phase(&replica.id, ReplicaPhase::Quiesced);
+        }
+
+        Ok(summary)
+    }
+
+    async fn provision_revision_replicas(
+        &self,
+        req: ProvisionRequest<'_>,
+    ) -> Result<Vec<Arc<ReplicaState>>, CtrlError> {
+        let ProvisionRequest {
+            service_name,
+            revision,
+            role,
+            count,
+            image,
+            disk_id,
+            point_id,
+            cpus,
+            memory_bytes,
+        } = req;
+        let (spec, fallback_image) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            (rt.spec.clone(), rt.base_image.clone())
+        };
+
+        let count = count.max(1);
+        let mut created = Vec::with_capacity(count as usize);
+
+        for idx in 0..count {
+            let vm_name = format!("{service_name}-{revision}-{role}-{idx}");
+            let (placed, boot_disk, origin_point) = if let Some(pt_id) = point_id {
+                let point = self.backend.get_point(pt_id).await?;
+                let fork = self
+                    .disk_bank
+                    .create_from_point_with_fallback(
+                        &spec,
+                        &point,
+                        revision,
+                        role,
+                        vm_name,
+                        self.backend.as_ref(),
+                    )
+                    .await?;
+                (fork.placed, Some(fork.disk_id), Some(pt_id.to_owned()))
+            } else {
+                let resolved_disk_id = if let Some(existing_disk) = disk_id {
+                    let copy_labels = BTreeMap::from([
+                        (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                        (LABEL_SERVICE.to_owned(), spec.name.clone()),
+                        (LABEL_REVISION.to_owned(), revision.to_owned()),
+                        (LABEL_ROLE.to_owned(), role.to_owned()),
+                    ]);
+                    let copied = self
+                        .backend
+                        .copy_disk(
+                            existing_disk,
+                            Some(format!("{vm_name}-disk")),
+                            copy_labels,
+                        )
+                        .await?;
+                    self.backend.wait_disk_ready(&copied.id).await?.id
+                } else {
+                    let img = image
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!fallback_image.is_empty()).then_some(fallback_image.as_str()))
+                        .unwrap_or("sluice-demo-app:latest");
+                    let disk_labels = BTreeMap::from([
+                        (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                        (LABEL_SERVICE.to_owned(), spec.name.clone()),
+                        (LABEL_REVISION.to_owned(), revision.to_owned()),
+                        (LABEL_ROLE.to_owned(), role.to_owned()),
+                    ]);
+                    let disk = self
+                        .backend
+                        .create_disk_from_image(
+                            img,
+                            Some(format!("{vm_name}-disk")),
+                            disk_labels,
+                        )
+                        .await?;
+                    self.backend.wait_disk_ready(&disk.id).await?.id
+                };
+
+                let labels = BTreeMap::from([
+                    (LABEL_MANAGED.to_owned(), "true".to_owned()),
+                    (LABEL_SERVICE.to_owned(), spec.name.clone()),
+                    (LABEL_REVISION.to_owned(), revision.to_owned()),
+                    (LABEL_ROLE.to_owned(), role.to_owned()),
+                    (LABEL_APP_PORT.to_owned(), spec.app_port.to_string()),
+                ]);
+                let placed = self
+                    .backend
+                    .create_machine(CreateMachineSpec {
+                        name: vm_name,
+                        source: MachineSource::OciDisk {
+                            disk_id: resolved_disk_id.clone(),
+                            cpus: cpus.unwrap_or(DEFAULT_MACHINE_CPUS),
+                            memory_bytes: memory_bytes.unwrap_or(DEFAULT_MACHINE_MEMORY_BYTES),
+                        },
+                        network_id: spec.network_id.clone(),
+                        egress: spec.egress_mode.clone(),
+                        labels,
+                        tags: vec!["sluice".to_owned(), role.to_owned()],
+                        on_worker: None,
+                    })
+                    .await?;
+                (placed, Some(resolved_disk_id), None)
+            };
+
+            self.backend.start_machine(&placed.id).await?;
+            let overlay_ip = extract_overlay_ip(&placed).unwrap_or(Ipv4Addr::LOCALHOST);
+            let initial_phase = if self.config.auto_promote_on_running {
+                ReplicaPhase::Healthy
+            } else {
+                ReplicaPhase::Warming
+            };
+
+            let replica = ReplicaState::new(
+                placed.id.clone(),
+                revision.to_owned(),
+                BackendEndpoint {
+                    addr: SocketAddr::new(IpAddr::V4(overlay_ip), spec.app_port),
+                    machine_id: placed.id.clone(),
+                    transport: spec.transport,
+                    protocol: spec.protocol,
+                },
+                initial_phase,
+            );
+
+            self.store.upsert_replica(&StoredReplica {
+                machine_id: placed.id.clone(),
+                service_name: service_name.to_owned(),
+                revision_id: revision.to_owned(),
+                role: role.to_owned(),
+                overlay_ip,
+                app_port: spec.app_port,
+                phase: initial_phase,
+                origin_point_id: origin_point.clone(),
+                boot_disk_id: boot_disk.clone(),
+                transport: spec.transport,
+                created_at_ms: now_unix_ms(),
+            })?;
+
+            {
+                let mut services = self.lock_services();
+                if let Some(rt) = services.get_mut(service_name) {
+                    if let Some(img) = image
+                        && !img.is_empty()
+                    {
+                        rt.base_image = img.to_owned();
+                    }
+                    rt.replicas.insert(placed.id.clone(), Arc::clone(&replica));
+                    rt.replica_roles.insert(placed.id.clone(), role.to_owned());
+                    rt.replica_origin_points
+                        .insert(placed.id.clone(), origin_point);
+                    rt.replica_boot_disks.insert(placed.id.clone(), boot_disk);
+                }
+            }
+
+            created.push(replica);
+        }
+
+        Ok(created)
+    }
+
+    /// Deploys a revision, optionally capturing & dry-boot-drilling a golden Point and cutting over.
+    pub async fn deploy_revision(
+        &self,
+        service_name: &str,
+        req: DeployRequest,
+    ) -> Result<DeployResponse, CtrlError> {
+        if req.revision.trim().is_empty() {
+            return Err(CtrlError::InvalidArgument(
+                "revision must not be empty".to_owned(),
+            ));
+        }
+        let spec = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.spec.clone()
+        };
+
+        let replica_count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+        let created = self
+            .provision_revision_replicas(ProvisionRequest {
+                service_name,
+                revision: &req.revision,
+                role: "primary",
+                count: replica_count,
+                image: req.image.as_deref(),
+                disk_id: req.disk_id.as_deref(),
+                point_id: req.point_id.as_deref(),
+                cpus: req.cpus,
+                memory_bytes: req.memory_bytes,
+            })
+            .await?;
+
+        let machine_ids: Vec<String> = created.iter().map(|r| r.id.clone()).collect();
+
+        let mut golden_point_id = None;
+        let mut restore_drill = None;
+
+        if req.capture_point
+            && let Some(first) = created.first()
+        {
+            let (pt, drill, _gc) = self
+                .points
+                .capture_and_promote_golden(&spec, &first.id, &req.revision)
+                .await?;
+            let frozen_disk = pt.disks.first().map(|d| d.disk.clone());
+            {
+                let mut services = self.lock_services();
+                if let Some(rt) = services.get_mut(service_name) {
+                    rt.golden_point_id = Some(pt.id.clone());
+                    rt.golden_source_disk_id = frozen_disk;
+                }
+            }
+            golden_point_id = Some(pt.id);
+            restore_drill = Some(drill);
+        }
+
+        if req.cutover {
+            self.execute_cutover_to_replicas(service_name, &req.revision, created, true)
+                .await?;
+        } else {
+            self.rebuild_routing_snapshot();
+        }
+
+        Ok(DeployResponse {
+            service: service_name.to_owned(),
+            revision: req.revision,
+            machines: machine_ids,
+            cutover_performed: req.cutover,
+            golden_point_id,
+            restore_drill,
+        })
+    }
+
+    /// Performs an atomic hitless cutover to `req.to_revision`, draining replaced replicas before stopping.
+    pub async fn cutover(
+        &self,
+        service_name: &str,
+        req: CutoverRequest,
+    ) -> Result<CutoverResponse, CtrlError> {
+        if req.to_revision.trim().is_empty() {
+            return Err(CtrlError::InvalidArgument(
+                "to_revision must not be empty".to_owned(),
+            ));
+        }
+
+        let (spec, existing_target) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let existing: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| {
+                    r.revision_id == req.to_revision
+                        && matches!(r.phase(), ReplicaPhase::Healthy | ReplicaPhase::Warming)
+                })
+                .cloned()
+                .collect();
+            (rt.spec.clone(), existing)
+        };
+
+        let target_replicas = if !existing_target.is_empty() && req.replicas.is_none() {
+            existing_target
+        } else {
+            let count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+            self.provision_revision_replicas(ProvisionRequest {
+                service_name,
+                revision: &req.to_revision,
+                role: "primary",
+                count,
+                image: req.image.as_deref(),
+                disk_id: req.disk_id.as_deref(),
+                point_id: req.point_id.as_deref(),
+                cpus: None,
+                memory_bytes: None,
+            })
+            .await?
+        };
+
+        self.execute_cutover_to_replicas(
+            service_name,
+            &req.to_revision,
+            target_replicas,
+            req.stop_old,
+        )
+        .await
+    }
+
+    async fn execute_cutover_to_replicas(
+        &self,
+        service_name: &str,
+        new_revision: &str,
+        new_replicas: Vec<Arc<ReplicaState>>,
+        stop_old: bool,
+    ) -> Result<CutoverResponse, CtrlError> {
+        let drain_policy = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.spec.drain
+        };
+
+        let new_machine_ids: Vec<String> = new_replicas.iter().map(|r| r.id.clone()).collect();
+        let _ = self.events.emit(
+            service_name,
+            ReceiptEventKind::CutoverStarted,
+            new_machine_ids.first().cloned(),
+            Some(new_revision.to_owned()),
+            json!({
+                "target_revision": new_revision,
+                "new_machines": new_machine_ids,
+            }),
+        );
+
+        let old_replicas_to_stop: Vec<Arc<ReplicaState>> = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let retained_ids: HashSet<&str> = new_replicas.iter().map(|r| r.id.as_str()).collect();
+            rt.replicas
+                .values()
+                .filter(|r| !retained_ids.contains(r.id.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        // Atomic ArcSwap cutover + graceful drain fence across all replaced replicas.
+        let report = self
+            .proxy
+            .cutover_service(
+                service_name,
+                new_revision.to_owned(),
+                new_replicas.clone(),
+                drain_policy,
+            )
+            .await?;
+
+        let drained_summaries: Vec<DrainedReplicaSummary> = report
+            .drained_replicas
+            .iter()
+            .map(|(id, outcome)| drain_outcome_to_summary(id, *outcome))
+            .collect();
+
+        // Mechanically fenced: old replicas have ALREADY completed drain (in_flight == 0 && active_ws == 0).
+        if stop_old {
+            for old in &old_replicas_to_stop {
+                let force = !old.is_drained();
+                let _ = self
+                    .backend
+                    .stop_machine(&old.id, force, Some(drain_policy.drain_timeout_ms))
+                    .await;
+                let _ = self
+                    .store
+                    .update_replica_phase(&old.id, ReplicaPhase::Quiesced);
+            }
+        }
+
+        // Persist updated active revision & prune stopped old replicas from active map.
+        let stored_svc = {
+            let mut services = self.lock_services();
+            let rt = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.active_revision = new_revision.to_owned();
+            rt.canary_revision = None;
+            rt.canary_weight = 0;
+            if stop_old {
+                for old in &old_replicas_to_stop {
+                    rt.replicas.remove(&old.id);
+                    rt.replica_roles.remove(&old.id);
+                    rt.replica_origin_points.remove(&old.id);
+                    rt.replica_boot_disks.remove(&old.id);
+                }
+            }
+            for rep in &new_replicas {
+                rt.replicas.insert(rep.id.clone(), Arc::clone(rep));
+            }
+            StoredService {
+                spec: rt.spec.clone(),
+                active_revision: rt.active_revision.clone(),
+                canary_revision: rt.canary_revision.clone(),
+                canary_weight: rt.canary_weight,
+                golden_point_id: rt.golden_point_id.clone(),
+                golden_source_disk_id: rt.golden_source_disk_id.clone(),
+                base_image: rt.base_image.clone(),
+                updated_at_ms: now_unix_ms(),
+            }
+        };
+        self.store.upsert_service(&stored_svc)?;
+
+        let swap_elapsed_ms = report.swap_elapsed.as_millis() as u64;
+        let _ = self.events.emit(
+            service_name,
+            ReceiptEventKind::CutoverDrained,
+            new_machine_ids.first().cloned(),
+            Some(new_revision.to_owned()),
+            json!({
+                "new_revision": new_revision,
+                "swap_elapsed_ms": swap_elapsed_ms,
+                "drained_replicas": drained_summaries,
+            }),
+        );
+
+        Ok(CutoverResponse {
+            service: service_name.to_owned(),
+            new_revision: new_revision.to_owned(),
+            swap_elapsed_ms,
+            new_machines: new_machine_ids,
+            drained_replicas: drained_summaries,
+        })
+    }
+
+    /// Configures a weighted canary split with optional sticky header affinity and SLO circuit breaker.
+    pub async fn set_canary(
+        &self,
+        service_name: &str,
+        req: CanaryRequest,
+    ) -> Result<CanaryResponse, CtrlError> {
+        if req.revision.trim().is_empty() {
+            return Err(CtrlError::InvalidArgument(
+                "canary revision must not be empty".to_owned(),
+            ));
+        }
+        if req.weight > 100 {
+            return Err(CtrlError::InvalidArgument(format!(
+                "canary weight must be in 0..=100 (got {})",
+                req.weight
+            )));
+        }
+
+        let existing_canary: Vec<Arc<ReplicaState>> = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.replicas
+                .values()
+                .filter(|r| {
+                    r.revision_id == req.revision
+                        && matches!(r.phase(), ReplicaPhase::Healthy | ReplicaPhase::Warming)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let canary_replicas = if !existing_canary.is_empty() && req.replicas.is_none() {
+            existing_canary
+        } else {
+            self.provision_revision_replicas(ProvisionRequest {
+                service_name,
+                revision: &req.revision,
+                role: "canary",
+                count: req.replicas.unwrap_or(1),
+                image: req.image.as_deref(),
+                disk_id: req.disk_id.as_deref(),
+                point_id: req.point_id.as_deref(),
+                cpus: None,
+                memory_bytes: None,
+            })
+            .await?
+        };
+
+        let sticky = req.sticky_header.map(|header_name| {
+            let mode = match req.sticky_mode.as_deref() {
+                Some("hash") | Some("consistent_hash") => StickyMode::ConsistentHash,
+                _ => StickyMode::ExactRevision,
+            };
+            StickyAffinity { header_name, mode }
+        });
+
+        let (primary_revision, stored_svc) = {
+            let mut services = self.lock_services();
+            let rt = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.canary_revision = if req.weight > 0 {
+                Some(req.revision.clone())
+            } else {
+                None
+            };
+            rt.canary_weight = req.weight;
+            rt.sticky = sticky;
+            let primary = rt.active_revision.clone();
+            let stored = StoredService {
+                spec: rt.spec.clone(),
+                active_revision: rt.active_revision.clone(),
+                canary_revision: rt.canary_revision.clone(),
+                canary_weight: rt.canary_weight,
+                golden_point_id: rt.golden_point_id.clone(),
+                golden_source_disk_id: rt.golden_source_disk_id.clone(),
+                base_image: rt.base_image.clone(),
+                updated_at_ms: now_unix_ms(),
+            };
+            (primary, stored)
+        };
+
+        self.store.upsert_service(&stored_svc)?;
+        self.rebuild_routing_snapshot();
+
+        Ok(CanaryResponse {
+            service: service_name.to_owned(),
+            primary_revision,
+            primary_weight: 100u32.saturating_sub(req.weight),
+            canary_revision: req.revision,
+            canary_weight: req.weight,
+            canary_machines: canary_replicas.into_iter().map(|r| r.id.clone()).collect(),
+        })
+    }
+
+    /// Rolls back an active canary (or reverts to `to_revision`) with full drain fence before stop.
+    pub async fn rollback(
+        &self,
+        service_name: &str,
+        req: RollbackRequest,
+    ) -> Result<RollbackResponse, CtrlError> {
+        let (drain_policy, active_rev, canary_rev, canary_replicas) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let target_canary = req
+                .canary_revision
+                .clone()
+                .or_else(|| rt.canary_revision.clone())
+                .unwrap_or_else(|| rt.active_revision.clone());
+            let reps: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| r.revision_id == target_canary)
+                .cloned()
+                .collect();
+            (rt.spec.drain, rt.active_revision.clone(), target_canary, reps)
+        };
+
+        let fallback_revision = if let Some(rb) = self
+            .routing
+            .rollback_canary(service_name, &canary_rev)
+        {
+            for r in &rb.drained_replicas {
+                self.proxy.retire_replica(&r.id);
+            }
+            rb.fallback_revision
+        } else {
+            req.to_revision.unwrap_or(active_rev)
+        };
+
+        let mut drained = Vec::new();
+        for rep in &canary_replicas {
+            if rep.revision_id != fallback_revision {
+                let summary = self
+                    .fence_and_stop_replica(rep, drain_policy, false)
+                    .await?;
+                drained.push(summary);
+            }
+        }
+
+        let stored_svc = {
+            let mut services = self.lock_services();
+            let rt = services
+                .get_mut(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.active_revision = fallback_revision.clone();
+            rt.canary_revision = None;
+            rt.canary_weight = 0;
+            for rep in &canary_replicas {
+                if rep.revision_id != fallback_revision {
+                    rt.replicas.remove(&rep.id);
+                }
+            }
+            StoredService {
+                spec: rt.spec.clone(),
+                active_revision: rt.active_revision.clone(),
+                canary_revision: None,
+                canary_weight: 0,
+                golden_point_id: rt.golden_point_id.clone(),
+                golden_source_disk_id: rt.golden_source_disk_id.clone(),
+                base_image: rt.base_image.clone(),
+                updated_at_ms: now_unix_ms(),
+            }
+        };
+        self.store.upsert_service(&stored_svc)?;
+        self.rebuild_routing_snapshot();
+
+        let _ = self.events.emit(
+            service_name,
+            ReceiptEventKind::AutoRollbackComplete,
+            None,
+            Some(fallback_revision.clone()),
+            json!({
+                "rolled_back_revision": canary_rev,
+                "fallback_revision": fallback_revision,
+                "drained_replicas": drained,
+                "trigger": "operator",
+            }),
+        );
+
+        Ok(RollbackResponse {
+            service: service_name.to_owned(),
+            active_revision: fallback_revision,
+            rolled_back_revision: canary_rev,
+            drained_replicas: drained,
+        })
+    }
+
+    async fn handle_slo_trip_event(&self, event: SloTripEvent) {
+        let _ = self.events.emit(
+            &event.service,
+            ReceiptEventKind::CanarySloTripped,
+            None,
+            Some(event.canary_revision.clone()),
+            json!({
+                "canary_revision": event.canary_revision,
+                "fallback_revision": event.fallback_revision,
+                "reason": format!("{:?}", event.reason),
+                "error_ratio": event.snapshot.error_ratio,
+                "total_samples": event.snapshot.total_samples,
+                "p99_latency_us": event.snapshot.p99_latency_us,
+            }),
+        );
+
+        let (drain_policy, canary_replicas) = {
+            let services = self.lock_services();
+            let Some(rt) = services.get(&event.service) else {
+                return;
+            };
+            let reps: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| r.revision_id == event.canary_revision)
+                .cloned()
+                .collect();
+            (rt.spec.drain, reps)
+        };
+
+        let mut drained = Vec::new();
+        for replica in &canary_replicas {
+            // Mechanically fence in_flight == 0 && active_ws == 0 BEFORE calling Machine.Stop.
+            if let Ok(summary) = self
+                .fence_and_stop_replica(replica, drain_policy, false)
+                .await
+            {
+                drained.push(summary);
+            }
+        }
+
+        let stored_svc = {
+            let mut services = self.lock_services();
+            if let Some(rt) = services.get_mut(&event.service) {
+                rt.canary_revision = None;
+                rt.canary_weight = 0;
+                for rep in &canary_replicas {
+                    rt.replicas.remove(&rep.id);
+                }
+                Some(StoredService {
+                    spec: rt.spec.clone(),
+                    active_revision: rt.active_revision.clone(),
+                    canary_revision: None,
+                    canary_weight: 0,
+                    golden_point_id: rt.golden_point_id.clone(),
+                    golden_source_disk_id: rt.golden_source_disk_id.clone(),
+                    base_image: rt.base_image.clone(),
+                    updated_at_ms: now_unix_ms(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(svc) = stored_svc {
+            let _ = self.store.upsert_service(&svc);
+        }
+        self.rebuild_routing_snapshot();
+
+        let _ = self.events.emit(
+            &event.service,
+            ReceiptEventKind::AutoRollbackComplete,
+            None,
+            Some(event.fallback_revision.clone()),
+            json!({
+                "canary_revision": event.canary_revision,
+                "fallback_revision": event.fallback_revision,
+                "drained_replicas": drained,
+                "trigger": "slo_circuit_breaker",
+            }),
+        );
+    }
+
+    /// Gracefully drains all active replicas (`in_flight == 0 && active_ws == 0`) and hibernates
+    /// them so subsequent requests coalesce in `HoldGate` and trigger a single `Machine.Wake`.
+    pub async fn hibernate_service(
+        &self,
+        service_name: &str,
+    ) -> Result<HibernateResponse, CtrlError> {
+        let (drain_policy, active_replicas) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let reps: Vec<Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| matches!(r.phase(), ReplicaPhase::Healthy | ReplicaPhase::Warming))
+                .cloned()
+                .collect();
+            (rt.spec.drain, reps)
+        };
+
+        // Stop admitting new requests first so incoming traffic enters HoldGate.
+        for rep in &active_replicas {
+            rep.begin_drain();
+            self.proxy.retire_replica(&rep.id);
+        }
+
+        // Mechanical drain fence: never call Machine.Hibernate until in_flight == 0 && active_ws == 0.
+        let mut hibernated = Vec::with_capacity(active_replicas.len());
+        for rep in &active_replicas {
+            match rep.drain(drain_policy).await {
+                DrainOutcome::Drained { .. } => {
+                    rep.set_phase(ReplicaPhase::Hibernated);
+                    self.backend.hibernate_machine(&rep.id).await?;
+                    self.store
+                        .update_replica_phase(&rep.id, ReplicaPhase::Hibernated)?;
+                    hibernated.push(rep.id.clone());
+                }
+                DrainOutcome::TimedOut {
+                    remaining_in_flight,
+                    remaining_ws,
+                } => {
+                    return Err(CtrlError::DrainTimedOut {
+                        replica_id: rep.id.clone(),
+                        remaining_in_flight,
+                        remaining_ws,
+                    });
+                }
+            }
+        }
+
+        self.rebuild_routing_snapshot();
+        Ok(HibernateResponse {
+            service: service_name.to_owned(),
+            hibernated_machines: hibernated,
+        })
+    }
+
+    async fn handle_hold_gate_wake(&self, service_name: &str) {
+        {
+            let mut in_flight = self
+                .in_flight_wakes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !in_flight.insert(service_name.to_owned()) {
+                return;
+            }
+        }
+
+        let wake_result = self.perform_single_flight_wake(service_name).await;
+        if let Err(err) = wake_result {
+            tracing::warn!(service = %service_name, %err, "HoldGate wake/burst failed");
+            let hg = {
+                let services = self.lock_services();
+                services.get(service_name).map(|rt| Arc::clone(&rt.hold_gate))
+            };
+            if let Some(hg) = hg {
+                hg.notify_wake_failed();
+            }
+        }
+
+        self.in_flight_wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(service_name);
+    }
+
+    async fn perform_single_flight_wake(&self, service_name: &str) -> Result<(), CtrlError> {
+        let (
+            hold_gate,
+            has_healthy,
+            warming_replica,
+            hibernated_replica,
+            active_rev,
+            golden_point_id,
+        ) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let healthy = rt
+                .replicas
+                .values()
+                .any(|r| r.phase() == ReplicaPhase::Healthy);
+            let warming = rt
+                .replicas
+                .values()
+                .find(|r| r.phase() == ReplicaPhase::Warming)
+                .cloned();
+            let hib = rt
+                .replicas
+                .values()
+                .find(|r| r.phase() == ReplicaPhase::Hibernated)
+                .cloned();
+            (
+                Arc::clone(&rt.hold_gate),
+                healthy,
+                warming,
+                hib,
+                rt.active_revision.clone(),
+                rt.golden_point_id.clone(),
+            )
+        };
+
+        if has_healthy {
+            hold_gate.notify_ready();
+            return Ok(());
+        }
+
+        let stats = hold_gate.stats();
+        let _ = self.events.emit(
+            service_name,
+            ReceiptEventKind::HoldGateCoalesced,
+            warming_replica
+                .as_ref()
+                .or(hibernated_replica.as_ref())
+                .map(|r| r.id.clone()),
+            Some(active_rev),
+            json!({
+                "held_count": stats.held_count,
+                "wake_triggers": stats.wake_triggers,
+                "coalesced_requests": stats.coalesced_requests,
+            }),
+        );
+
+        // If a replica is already booting/warming and awaiting its verified readiness beacon,
+        // keep HoldGate waiting rather than failing held callers or launching a duplicate wake.
+        if warming_replica.is_some() {
+            return Ok(());
+        }
+
+        if let Some(rep) = hibernated_replica {
+            self.backend.wake_machine(&rep.id).await?;
+            let next_phase = if self.config.auto_promote_on_running {
+                ReplicaPhase::Healthy
+            } else {
+                ReplicaPhase::Warming
+            };
+            rep.set_phase(next_phase);
+            self.store.update_replica_phase(&rep.id, next_phase)?;
+            self.rebuild_routing_snapshot();
+            if next_phase == ReplicaPhase::Healthy {
+                hold_gate.notify_ready();
+            }
+            return Ok(());
+        }
+
+        if golden_point_id.is_some() {
+            let _ = self
+                .burst_scale_out(
+                    service_name,
+                    BurstRequest {
+                        count: Some(1),
+                        wait_ready_ms: None,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+
+        Err(CtrlError::NoGoldenPoint(service_name.to_owned()))
+    }
+
+    /// Forks `count` warm-Point burst replicas using `DiskBank` (with inline `Disk.Copy` fallback),
+    /// bounded by `max_replicas` and `max_concurrent_forks`.
+    pub async fn burst_scale_out(
+        &self,
+        service_name: &str,
+        req: BurstRequest,
+    ) -> Result<BurstResponse, CtrlError> {
+        let (spec, active_revision, golden_point_id, current_count, hold_gate) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let Some(pt_id) = rt.golden_point_id.clone() else {
+                return Err(CtrlError::NoGoldenPoint(service_name.to_owned()));
+            };
+            let live_count = rt
+                .replicas
+                .values()
+                .filter(|r| {
+                    !matches!(
+                        r.phase(),
+                        ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
+                    )
+                })
+                .count();
+            (
+                rt.spec.clone(),
+                rt.active_revision.clone(),
+                pt_id,
+                live_count,
+                Arc::clone(&rt.hold_gate),
+            )
+        };
+
+        let headroom = (spec.scale.max_replicas as usize).saturating_sub(current_count);
+        if headroom == 0 {
+            return Err(CtrlError::MaxReplicasReached {
+                service: service_name.to_owned(),
+                max_replicas: spec.scale.max_replicas,
+            });
+        }
+        let requested = req.count.unwrap_or(1).max(1).min(headroom);
+        let point = self.backend.get_point(&golden_point_id).await?;
+        let sem = self
+            .autoscaler
+            .semaphore_for(service_name, spec.scale.max_concurrent_forks);
+
+        let mut handles = Vec::with_capacity(requested);
+        for idx in 0..requested {
+            let sem = Arc::clone(&sem);
+            let spec = spec.clone();
+            let point = point.clone();
+            let active_revision = active_revision.clone();
+            let backend = Arc::clone(&self.backend);
+            let disk_bank = Arc::clone(&self.disk_bank);
+            let events = self.events.clone();
+            let autoscaler = Arc::clone(&self.autoscaler);
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| CtrlError::InvalidArgument("fork semaphore closed".to_owned()))?;
+                autoscaler.enter_fork();
+                let _activity = ForkActivityGuard {
+                    autoscaler: autoscaler.as_ref(),
+                };
+
+                let started = Instant::now();
+                let _ = events.emit(
+                    &spec.name,
+                    ReceiptEventKind::BurstForkTriggered,
+                    None,
+                    Some(active_revision.clone()),
+                    json!({
+                        "point_id": point.id,
+                        "slot": idx,
+                    }),
+                );
+
+                let vm_name = format!("{}-burst-{}-{idx}", spec.name, now_unix_ms() % 100_000);
+                let fork = disk_bank
+                    .create_from_point_with_fallback(
+                        &spec,
+                        &point,
+                        &active_revision,
+                        "burst",
+                        vm_name,
+                        backend.as_ref(),
+                    )
+                    .await?;
+                backend.start_machine(&fork.placed.id).await?;
+                let fork_ms = started.elapsed().as_millis() as u64;
+                Ok::<_, CtrlError>((fork, fork_ms))
+            }));
+        }
+
+        let mut results = Vec::with_capacity(requested);
+        let mut created_replicas = Vec::with_capacity(requested);
+        let mut first_err: Option<CtrlError> = None;
+
+        for handle in handles {
+            match handle.await {
+                Ok(Ok((fork, fork_ms))) => {
+                    let overlay_ip = extract_overlay_ip(&fork.placed).unwrap_or(Ipv4Addr::LOCALHOST);
+                    let initial_phase = if self.config.auto_promote_on_running {
+                        ReplicaPhase::Healthy
+                    } else {
+                        ReplicaPhase::Warming
+                    };
+
+                    let replica = ReplicaState::new(
+                        fork.placed.id.clone(),
+                        active_revision.clone(),
+                        BackendEndpoint {
+                            addr: SocketAddr::new(IpAddr::V4(overlay_ip), spec.app_port),
+                            machine_id: fork.placed.id.clone(),
+                            transport: spec.transport,
+                            protocol: spec.protocol,
+                        },
+                        initial_phase,
+                    );
+
+                    self.store.upsert_replica(&StoredReplica {
+                        machine_id: fork.placed.id.clone(),
+                        service_name: service_name.to_owned(),
+                        revision_id: active_revision.clone(),
+                        role: "burst".to_owned(),
+                        overlay_ip,
+                        app_port: spec.app_port,
+                        phase: initial_phase,
+                        origin_point_id: Some(golden_point_id.clone()),
+                        boot_disk_id: Some(fork.disk_id.clone()),
+                        transport: spec.transport,
+                        created_at_ms: now_unix_ms(),
+                    })?;
+
+                    {
+                        let mut services = self.lock_services();
+                        if let Some(rt) = services.get_mut(service_name) {
+                            rt.replicas
+                                .insert(fork.placed.id.clone(), Arc::clone(&replica));
+                            rt.replica_roles
+                                .insert(fork.placed.id.clone(), "burst".to_owned());
+                            rt.replica_origin_points
+                                .insert(fork.placed.id.clone(), Some(golden_point_id.clone()));
+                            rt.replica_boot_disks
+                                .insert(fork.placed.id.clone(), Some(fork.disk_id.clone()));
+                        }
+                    }
+
+                    if initial_phase == ReplicaPhase::Healthy {
+                        let _ = self.events.emit(
+                            service_name,
+                            ReceiptEventKind::BurstForkReady,
+                            Some(fork.placed.id.clone()),
+                            Some(active_revision.clone()),
+                            json!({
+                                "point_id": golden_point_id,
+                                "fork_ms": fork_ms,
+                                "disk_bank_hit": fork.disk_bank_hit,
+                                "used_inline_fallback": fork.used_inline_fallback,
+                            }),
+                        );
+                    }
+
+                    created_replicas.push(replica);
+                    results.push(BurstForkResult {
+                        machine_id: fork.placed.id,
+                        overlay_ip,
+                        phase: initial_phase,
+                        fork_ms,
+                        disk_bank_hit: fork.disk_bank_hit,
+                        used_inline_fallback: fork.used_inline_fallback,
+                    });
+                }
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(CtrlError::InvalidArgument(format!(
+                            "burst task panicked: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if results.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+
+        self.rebuild_routing_snapshot();
+        if self.config.auto_promote_on_running {
+            hold_gate.notify_ready();
+        } else if let Some(wait_ms) = req.wait_ready_ms
+            && wait_ms > 0
+        {
+            let timeout = Duration::from_millis(wait_ms);
+            for (idx, rep) in created_replicas.iter().enumerate() {
+                if self.wait_for_replica_healthy(rep, timeout).await.is_ok()
+                    && let Some(r) = results.get_mut(idx)
+                {
+                    r.phase = ReplicaPhase::Healthy;
+                }
+            }
+        }
+
+        // Eagerly top up DiskBank after burst consumption so the next burst hits warm disks.
+        let _ = self
+            .disk_bank
+            .replenish_for_point(
+                service_name,
+                &point,
+                spec.scale.disk_bank_size,
+                self.backend.as_ref(),
+            )
+            .await;
+
+        let disk_bank_remaining = self
+            .disk_bank
+            .available_for(service_name, &golden_point_id);
+
+        Ok(BurstResponse {
+            service: service_name.to_owned(),
+            golden_point_id,
+            forks: results,
+            disk_bank_remaining,
+            peak_concurrent_forks: self.autoscaler.peak_concurrent_forks(),
+        })
+    }
+
+    /// Evaluates current in-flight concurrency and triggers burst forks if above `target_concurrency`.
+    pub async fn evaluate_autoscale(&self, service_name: &str) -> Result<Option<BurstResponse>, CtrlError> {
+        let needed = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            let healthy: Vec<&Arc<ReplicaState>> = rt
+                .replicas
+                .values()
+                .filter(|r| r.phase() == ReplicaPhase::Healthy)
+                .collect();
+            let total_active: usize = healthy.iter().map(|r| r.total_active()).sum();
+            let total_live = rt
+                .replicas
+                .values()
+                .filter(|r| {
+                    !matches!(
+                        r.phase(),
+                        ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
+                    )
+                })
+                .count();
+            BurstAutoscaler::desired_additional_replicas(
+                &rt.spec,
+                healthy.len(),
+                total_active,
+                total_live,
+            )
+        };
+
+        if needed == 0 {
+            return Ok(None);
+        }
+        self.burst_scale_out(
+            service_name,
+            BurstRequest {
+                count: Some(needed),
+                wait_ready_ms: None,
+            },
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Runs a dry-boot restore drill on an existing Point or captures+drills a new golden candidate.
+    pub async fn verify_point(
+        &self,
+        service_name: &str,
+        req: VerifyPointRequest,
+    ) -> Result<RestoreDrillReport, CtrlError> {
+        let (spec, active_rev, golden_pt) = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            (
+                rt.spec.clone(),
+                rt.active_revision.clone(),
+                rt.golden_point_id.clone(),
+            )
+        };
+
+        let revision = req.revision.unwrap_or(active_rev);
+
+        if let Some(source_machine) = req.capture_from_machine {
+            match self
+                .points
+                .capture_and_promote_golden(&spec, &source_machine, &revision)
+                .await
+            {
+                Ok((pt, drill, _gc)) => {
+                    let frozen_disk = pt.disks.first().map(|d| d.disk.clone());
+                    let mut services = self.lock_services();
+                    if let Some(rt) = services.get_mut(service_name) {
+                        rt.golden_point_id = Some(pt.id);
+                        rt.golden_source_disk_id = frozen_disk;
+                    }
+                    return Ok(drill);
+                }
+                Err(CtrlError::RestoreDrillFailed { point_id, reason }) => {
+                    return Ok(RestoreDrillReport {
+                        service: service_name.to_owned(),
+                        point_id,
+                        passed: false,
+                        drill_machine_id: None,
+                        elapsed_ms: 0,
+                        error: Some(reason),
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let target_point_id = req
+            .point_id
+            .or(golden_pt)
+            .ok_or_else(|| CtrlError::NoGoldenPoint(service_name.to_owned()))?;
+        let point = self.backend.get_point(&target_point_id).await?;
+        let report = self
+            .points
+            .run_restore_drill(&spec, &point, &revision)
+            .await;
+        Ok(report)
+    }
+
+    /// Captures, drills, pins, promotes, and runs retention GC for a service's golden Point.
+    pub async fn capture_golden_point(
+        &self,
+        service_name: &str,
+        source_machine_id: &str,
+        revision_id: &str,
+    ) -> Result<(String, RestoreDrillReport, RetentionGcReport), CtrlError> {
+        let spec = {
+            let services = self.lock_services();
+            let rt = services
+                .get(service_name)
+                .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
+            rt.spec.clone()
+        };
+
+        let (pt, drill, gc) = self
+            .points
+            .capture_and_promote_golden(&spec, source_machine_id, revision_id)
+            .await?;
+
+        let frozen_disk = pt.disks.first().map(|d| d.disk.clone());
+        {
+            let mut services = self.lock_services();
+            if let Some(rt) = services.get_mut(service_name) {
+                rt.golden_point_id = Some(pt.id.clone());
+                rt.golden_source_disk_id = frozen_disk;
+            }
+        }
+
+        Ok((pt.id, drill, gc))
+    }
+
+    /// Resizes a machine through `PointManager`'s live-shrink guard.
+    pub async fn resize_machine(
+        &self,
+        machine_id: &str,
+        cpus: Option<u32>,
+        memory_bytes: Option<u64>,
+    ) -> Result<Placed, CtrlError> {
+        self.points
+            .resize_machine_guarded(machine_id, cpus, memory_bytes)
+            .await
+    }
+
+    /// Writes a file into a guest VM strictly chunked at `256 KiB`.
+    pub async fn write_guest_file(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<FsWriteReport, CtrlError> {
+        self.points
+            .write_guest_file(machine_id, path, data, mode)
+            .await
+    }
+}
+
+struct ProvisionRequest<'a> {
+    service_name: &'a str,
+    revision: &'a str,
+    role: &'a str,
+    count: u32,
+    image: Option<&'a str>,
+    disk_id: Option<&'a str>,
+    point_id: Option<&'a str>,
+    cpus: Option<u32>,
+    memory_bytes: Option<u64>,
+}
+
+fn drain_outcome_to_summary(machine_id: &str, outcome: DrainOutcome) -> DrainedReplicaSummary {
+    match outcome {
+        DrainOutcome::Drained { elapsed } => DrainedReplicaSummary {
+            machine_id: machine_id.to_owned(),
+            drained: true,
+            elapsed_ms: elapsed.as_millis() as u64,
+            remaining_in_flight: 0,
+            remaining_ws: 0,
+        },
+        DrainOutcome::TimedOut {
+            remaining_in_flight,
+            remaining_ws,
+        } => DrainedReplicaSummary {
+            machine_id: machine_id.to_owned(),
+            drained: false,
+            elapsed_ms: 0,
+            remaining_in_flight,
+            remaining_ws,
+        },
+    }
+}
