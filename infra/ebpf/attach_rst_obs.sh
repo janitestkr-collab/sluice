@@ -18,6 +18,16 @@ CUTOVER_ROUNDS="${CUTOVER_ROUNDS:-10}"
 SLUICED_BIN="${SLUICED_BIN:-${REPO_ROOT}/target/release/sluiced}"
 SLUICE_CLI_BIN="${SLUICE_CLI_BIN:-${REPO_ROOT}/target/release/sluice}"
 
+# Global proof state so EXIT traps still see all IDs after cmd_proof returns.
+tmp_dir=""
+sluiced_pid=""
+sluice_load_pid=""
+created_port=""
+created_machines=()
+created_disks=()
+created_net=""
+sluice_svc_name="ebpf-hitless"
+
 log() {
   printf '[ebpf-rst] %s\n' "$*" >&2
 }
@@ -496,46 +506,64 @@ cmd_proof() {
   cmd_build
   mkdir -p "${RESULTS_DIR}"
 
-  local tmp_dir
   tmp_dir="$(mktemp -d)"
-  local sluiced_pid=""
-  local created_port=""
-  local created_machines=()
-  local created_disks=()
-  local created_net=""
-  local sluice_svc_name="ebpf-hitless"
+  sluiced_pid=""
+  sluice_load_pid=""
+  created_port=""
+  created_machines=()
+  created_disks=()
+  created_net=""
+  sluice_svc_name="ebpf-hitless"
 
   cleanup_proof() {
     set +e
-    if [[ -n "${sluiced_pid}" ]]; then
+    if [[ -n "${sluice_load_pid:-}" ]]; then
+      kill -TERM "${sluice_load_pid}" >/dev/null 2>&1 || true
+      wait "${sluice_load_pid}" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "${sluiced_pid:-}" ]]; then
       kill "${sluiced_pid}" >/dev/null 2>&1 || true
       wait "${sluiced_pid}" >/dev/null 2>&1 || true
     fi
     cmd_detach >/dev/null 2>&1 || true
-    if [[ -n "${created_port}" ]] && [[ -x "${tmp_dir}/port-rpc" ]]; then
+    if [[ -n "${created_port:-}" ]] && [[ -n "${tmp_dir:-}" ]] && [[ -x "${tmp_dir}/port-rpc" ]]; then
       "${tmp_dir}/port-rpc" release "${created_port}" >/dev/null 2>&1 || true
     fi
-    for m in "${created_machines[@]}"; do
+    local m
+    for m in "${created_machines[@]:-}"; do
       [[ -n "${m}" ]] || continue
       vx machine stop --force "${m}" >/dev/null 2>&1 || true
       vx machine wait "${m}" stopped >/dev/null 2>&1 || true
       vx machine remove "${m}" >/dev/null 2>&1 || true
     done
-    for d in "${created_disks[@]}"; do
-      [[ -n "${d}" ]] || continue
-      vx disk unpin "${d}" >/dev/null 2>&1 || true
-      vx disk remove "${d}" >/dev/null 2>&1 || true
-    done
-    # Sweep any unused disks created internally by sluiced for this service.
+    # Sweep any machines created internally by sluiced for this service (e.g. on partial deploy failure).
+    local leftover_mch
+    while IFS= read -r leftover_mch; do
+      [[ -n "${leftover_mch}" ]] || continue
+      vx machine stop --force "${leftover_mch}" >/dev/null 2>&1 || true
+      vx machine wait "${leftover_mch}" stopped >/dev/null 2>&1 || true
+      vx machine remove "${leftover_mch}" >/dev/null 2>&1 || true
+    done < <(vx machine list --json 2>/dev/null | jq -r --arg svc "${sluice_svc_name}" '.machines[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
+    # Sweep any unused disks created internally by sluiced for this service before removing base disks.
+    local leftover_disk
     while IFS= read -r leftover_disk; do
       [[ -n "${leftover_disk}" ]] || continue
       vx disk unpin "${leftover_disk}" >/dev/null 2>&1 || true
       vx disk remove "${leftover_disk}" >/dev/null 2>&1 || true
     done < <(vx disk list --json 2>/dev/null | jq -r --arg svc "${sluice_svc_name}" '.disks[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
-    if [[ -n "${created_net}" ]]; then
+    local idx d
+    for (( idx = ${#created_disks[@]} - 1; idx >= 0; idx-- )); do
+      d="${created_disks[${idx}]:-}"
+      [[ -n "${d}" ]] || continue
+      vx disk unpin "${d}" >/dev/null 2>&1 || true
+      vx disk remove "${d}" >/dev/null 2>&1 || true
+    done
+    if [[ -n "${created_net:-}" ]]; then
       vx network remove "${created_net}" >/dev/null 2>&1 || true
     fi
-    rm -rf "${tmp_dir}"
+    if [[ -n "${tmp_dir:-}" ]]; then
+      rm -rf "${tmp_dir}"
+    fi
   }
   trap cleanup_proof EXIT
 
@@ -1280,7 +1308,7 @@ EOF
   snap_sluice_before="$(cmd_read --port "${proxy_port}" --port 8080)"
 
   "${tmp_dir}/loadgen" -url "http://127.0.0.1:${proxy_port}/slow" -duration "${phase_b_max_dur}" -workers 8 > "${tmp_dir}/sluice-load.json" &
-  local sluice_load_pid=$!
+  sluice_load_pid=$!
   sleep 0.5
 
   for (( i = 0; i < CUTOVER_ROUNDS; i++ )); do
@@ -1295,6 +1323,7 @@ EOF
 
   kill -TERM "${sluice_load_pid}" >/dev/null 2>&1 || true
   wait "${sluice_load_pid}" || true
+  sluice_load_pid=""
 
   snap_sluice_after="$(cmd_read --port "${proxy_port}" --port 8080)"
   local sluice_load_json sluice_ebpf_proxy sluice_ebpf_app
@@ -1330,6 +1359,7 @@ EOF
     --arg virtax_version "${VIRTAX_VERSION}" \
     --arg kernel "$(uname -r)" \
     --arg commit_sha "$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)" \
+    --arg gha_run_id "${GITHUB_RUN_ID:-}" \
     --arg helper_vm_id "${vm3_id}" \
     --arg helper_vm_ip "${vm3_ip}" \
     --argjson cutover_rounds "${CUTOVER_ROUNDS}" \
@@ -1351,11 +1381,13 @@ EOF
       provenance: "kvm_receipt",
       passed: $passed,
       generated_at_rfc3339: $generated_at,
-      environment: {
-        virtax_version: $virtax_version,
-        kernel_release: $kernel,
-        commit_sha: $commit_sha
-      },
+      environment: (
+        {
+          virtax_version: $virtax_version,
+          kernel_release: $kernel,
+          commit_sha: $commit_sha
+        } + (if ($gha_run_id | length) > 0 then { gha_run_id: $gha_run_id } else {} end)
+      ),
       observer: ($attach + {
         datapath_notes: {
           "vx-ing": "Observes plain IPv4/TCP return frames for external callers after back_out (helper-VM 10.64.x.z traffic crosses vx-ing wrapped in Geneve UDP/6082).",

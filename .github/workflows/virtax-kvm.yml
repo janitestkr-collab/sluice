@@ -1,4 +1,4 @@
-name: Virtax KVM 5-Proof Benchmark Suite
+name: Virtax KVM Full Proof Suite
 
 on:
   workflow_dispatch:
@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   kvm-proofs:
-    name: Real-KVM 5-Proof Harness (Stock Virtax v0.1.20)
+    name: Real-KVM Full Proof Harness (Stock Virtax v0.1.20)
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 55
 
     steps:
       - name: Checkout repository
@@ -40,6 +40,26 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Install Go 1.24 toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install eBPF, clang, llvm, and gcc toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev \
+            linux-libc-dev iproute2 jq
+          if ! command -v bpftool >/dev/null 2>&1; then
+            sudo apt-get install -y -qq bpftool 2>/dev/null \
+              || sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common 2>/dev/null \
+              || true
+          fi
+          clang --version | head -n 1
+          gcc --version | head -n 1
+          go version
 
       - name: Run workspace unit tests and clippy lints
         run: |
@@ -52,21 +72,26 @@ jobs:
             -p sluice-bench --bin sluice-bench \
             -p sluice-ctrl --bin sluiced \
             -p sluice-cli --bin sluice \
+            -p sluice-sys --bin sluice-sys-probe \
             -p sluice-model --bin sluice-model
           tmp_selftest="$(mktemp -d)"
           ./target/release/sluice-bench --mode local-selftest --cutovers 10 --out "${tmp_selftest}"
           (cd "${tmp_selftest}" && sha256sum -c SHA256SUMS)
           rm -rf "${tmp_selftest}"
 
-      - name: Validate runner scripts, source mutants, and formal verifier
+      - name: Validate runner scripts, eBPF syntax, source mutants, and formal model checker
         run: |
-          chmod +x infra/*.sh
-          bash -n infra/*.sh
+          mkdir -p "${GITHUB_WORKSPACE}/results"
+          chmod +x infra/*.sh infra/ebpf/attach_rst_obs.sh
+          bash -n infra/*.sh infra/ebpf/attach_rst_obs.sh
+          make -C infra/ebpf check
           python3 -m py_compile infra/run-source-mutants.py
-          python3 infra/run-source-mutants.py --dry-run
-          ./target/release/sluice-model --no-write
+          python3 infra/run-source-mutants.py --dry-run --out "${GITHUB_WORKSPACE}/results/source-mutants-dryrun.json"
+          ./target/release/sluice-model --out "${GITHUB_WORKSPACE}/results/model-check.json"
+          jq -e '.all_valid == true' "${GITHUB_WORKSPACE}/results/source-mutants-dryrun.json" >/dev/null
+          jq -e '.passed == true' "${GITHUB_WORKSPACE}/results/model-check.json" >/dev/null
 
-      - name: Bootstrap Virtax v0.1.20, build musl OCI images, and run P1-P5 KVM proofs
+      - name: Bootstrap Virtax v0.1.20, build static musl OCI images, and run P1-P5 KVM proofs
         env:
           VIRTAX_VERSION: ${{ inputs.virtax_version || '0.1.20' }}
           POOL_SIZE: '64GiB'
@@ -77,8 +102,122 @@ jobs:
         run: |
           ./infra/run-kvm-proofs.sh
 
-      - name: Final secret hygiene and SHA256SUMS audit
+      - name: Run kernel eBPF TCX TCP RST proof (stock vx port route vs Sluice)
+        env:
+          VIRTAX_VERSION: ${{ inputs.virtax_version || '0.1.20' }}
+          RESULTS_DIR: ${{ github.workspace }}/results
+          SLUICE_STATE_DIR: ${{ github.workspace }}/.virtax-state-work
         run: |
+          source "${SLUICE_STATE_DIR}/.sluice-env"
+          [[ -n "${VIRTAX_API_KEY:-}" ]] && echo "::add-mask::${VIRTAX_API_KEY}"
+          # Sweep any residual machines/points/disks from P1-P5 before starting the eBPF TCX proof.
+          for m in $(vx machine list --json 2>/dev/null | jq -r '.machines[]?.id' || true); do
+            vx machine stop --force "${m}" >/dev/null 2>&1 || true
+            vx machine wait "${m}" stopped >/dev/null 2>&1 || true
+            vx machine remove "${m}" >/dev/null 2>&1 || true
+          done
+          for p in $(vx point list --json 2>/dev/null | jq -r '.points[]?.id' || true); do
+            vx point unpin "${p}" >/dev/null 2>&1 || true
+            vx point remove "${p}" >/dev/null 2>&1 || true
+          done
+          for d in $(vx disk list --json 2>/dev/null | jq -r '.disks[]?.id' || true); do
+            vx disk unpin "${d}" >/dev/null 2>&1 || true
+            vx disk remove "${d}" >/dev/null 2>&1 || true
+          done
+          ./infra/ebpf/attach_rst_obs.sh proof
+          jq -e '.schema_version == "sluice.ebpf-rst.v1" and .passed == true' "${RESULTS_DIR}/ebpf-rst-proof.json" >/dev/null
+
+      - name: Run Proof P6 unmodified nginx:alpine KVM benchmark
+        env:
+          VIRTAX_VERSION: ${{ inputs.virtax_version || '0.1.20' }}
+          POOL_SIZE: '64GiB'
+          SKIP_VIRTAX_UP: '1'
+          RESULTS_DIR: ${{ github.workspace }}/results
+          SLUICE_STATE_DIR: ${{ github.workspace }}/.virtax-state-work
+        run: |
+          source "${SLUICE_STATE_DIR}/.sluice-env"
+          [[ -n "${VIRTAX_API_KEY:-}" ]] && echo "::add-mask::${VIRTAX_API_KEY}"
+          # Sweep any residual machines/points/disks before starting P6 so the node and pool start clean.
+          for m in $(vx machine list --json 2>/dev/null | jq -r '.machines[]?.id' || true); do
+            vx machine stop --force "${m}" >/dev/null 2>&1 || true
+            vx machine wait "${m}" stopped >/dev/null 2>&1 || true
+            vx machine remove "${m}" >/dev/null 2>&1 || true
+          done
+          for p in $(vx point list --json 2>/dev/null | jq -r '.points[]?.id' || true); do
+            vx point unpin "${p}" >/dev/null 2>&1 || true
+            vx point remove "${p}" >/dev/null 2>&1 || true
+          done
+          for d in $(vx disk list --json 2>/dev/null | jq -r '.disks[]?.id' || true); do
+            vx disk unpin "${d}" >/dev/null 2>&1 || true
+            vx disk remove "${d}" >/dev/null 2>&1 || true
+          done
+          ./infra/run-p6-nginx-proof.sh
+          jq -e '.schema_version == "sluice.proof.v1" and .passed == true' "${RESULTS_DIR}/proof-p6.json" >/dev/null
+
+      - name: Run standalone upstream Virtax keeper bug reproducer
+        env:
+          VIRTAX_VERSION: ${{ inputs.virtax_version || '0.1.20' }}
+          POOL_SIZE: '64GiB'
+          SKIP_VIRTAX_UP: '0'
+          RESULTS_DIR: ${{ github.workspace }}/results
+          SLUICE_STATE_DIR: ${{ github.workspace }}/.virtax-state-work
+        run: |
+          source "${SLUICE_STATE_DIR}/.sluice-env"
+          [[ -n "${VIRTAX_API_KEY:-}" ]] && echo "::add-mask::${VIRTAX_API_KEY}"
+          # Guarantee 0 active machines/points/disks so virtax-install cleanly converges repro services on the single node.
+          for m in $(vx machine list --json 2>/dev/null | jq -r '.machines[]?.id' || true); do
+            vx machine stop --force "${m}" >/dev/null 2>&1 || true
+            vx machine wait "${m}" stopped >/dev/null 2>&1 || true
+            vx machine remove "${m}" >/dev/null 2>&1 || true
+          done
+          for p in $(vx point list --json 2>/dev/null | jq -r '.points[]?.id' || true); do
+            vx point unpin "${p}" >/dev/null 2>&1 || true
+            vx point remove "${p}" >/dev/null 2>&1 || true
+          done
+          for d in $(vx disk list --json 2>/dev/null | jq -r '.disks[]?.id' || true); do
+            vx disk unpin "${d}" >/dev/null 2>&1 || true
+            vx disk remove "${d}" >/dev/null 2>&1 || true
+          done
+          for n in $(vx network list --json 2>/dev/null | jq -r '.networks[]? | select((.name // "") | test("^(sluice-|repro-)")) | .id' || true); do
+            vx network remove "${n}" >/dev/null 2>&1 || true
+          done
+          ./infra/repro-upstream-fork-keeper.sh
+          jq -e '.schema_version == "sluice.upstream-bug-repro.v1" and .bug_reproduced == true' "${RESULTS_DIR}/upstream-bug-repro.json" >/dev/null
+
+      - name: Recompute unified SHA256SUMS and run final secret hygiene audit
+        env:
+          BENCH_SUITES: ${{ inputs.suites || 'all' }}
+        run: |
+          required_json=(
+            model-check.json
+            source-mutants-dryrun.json
+            receipt-bundle.json
+            ebpf-rst-proof.json
+            proof-p6.json
+            upstream-bug-repro.json
+          )
+          if [[ "${BENCH_SUITES}" == "all" ]]; then
+            required_json+=(proof-p1.json proof-p2.json proof-p3.json proof-p4.json proof-p5.json)
+          fi
+          for f in "${required_json[@]}"; do
+            if [[ ! -f "results/${f}" ]]; then
+              echo "ERROR: missing required receipt results/${f}" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd results
+            rm -f SHA256SUMS
+            mapfile -t json_files < <(LC_ALL=C find . -maxdepth 1 -type f -name '*.json' -printf '%f\n' | LC_ALL=C sort)
+            if (( ${#json_files[@]} == 0 )); then
+              echo "ERROR: no JSON receipts found in results/" >&2
+              exit 1
+            fi
+            sha256sum "${json_files[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
           key_file="${GITHUB_WORKSPACE}/.virtax-state-work/.virtax-state/api-key"
           if [[ -f "${key_file}" ]]; then
             api_key="$(tr -d '\r\n' < "${key_file}")"
@@ -107,8 +246,8 @@ jobs:
               fi
             fi
           fi
-          (cd results && sha256sum -c SHA256SUMS)
           ls -la results/
+          cat results/SHA256SUMS
 
       - name: Upload verified KVM receipts (results/ only)
         if: always()
@@ -131,10 +270,23 @@ jobs:
             beacon_secret="$(sed -n "s/^export SLUICE_BEACON_SECRET='\\(.*\\)'$/\\1/p" "${bench_env}" | head -n 1)"
             [[ -n "${beacon_secret}" ]] && echo "::add-mask::${beacon_secret}"
           fi
+          sluice_env="${GITHUB_WORKSPACE}/.virtax-state-work/.sluice-env"
+          if [[ -f "${sluice_env}" ]]; then
+            source "${sluice_env}"
+            [[ -n "${VIRTAX_API_KEY:-}" ]] && echo "::add-mask::${VIRTAX_API_KEY}"
+            echo "=== cluster resource counts ==="
+            printf 'machines=%s points=%s disks=%s\n' \
+              "$( (vx machine list --json 2>/dev/null | jq -re '.machines | length') || echo '?' )" \
+              "$( (vx point list --json 2>/dev/null | jq -re '.points | length') || echo '?' )" \
+              "$( (vx disk list --json 2>/dev/null | jq -re '.disks | length') || echo '?' )"
+            vx cluster pool --json 2>/dev/null || true
+          fi
           echo "=== journalctl virtax-* ==="
           sudo journalctl --no-pager -n 300 -u 'virtax-*' || true
           echo "=== sluice-hostd log ==="
           sudo tail -n 100 /var/lib/virtax/services/host/sluice-hostd/log 2>/dev/null || true
+          echo "=== repro-host-svc log ==="
+          sudo tail -n 100 /var/lib/virtax/services/host/repro-host-svc/log 2>/dev/null || true
           echo "=== dmesg tail ==="
           sudo dmesg | tail -n 40 || true
           echo "=== dkms make.log ==="

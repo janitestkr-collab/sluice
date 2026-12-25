@@ -26,6 +26,7 @@ PROBE_BIN="${PROBE_BIN:-${REPO_ROOT}/target/release/sluice-sys-probe}"
 
 TMP_DIR="$(mktemp -d)"
 SLUICED_PID=""
+DRIVER_PID=""
 CREATED_NET=""
 CREATED_MACHINES=()
 CREATED_POINTS=()
@@ -46,33 +47,50 @@ now_ms() {
 
 cleanup() {
   set +e
-  if [[ -n "${SLUICED_PID}" ]]; then
+  if [[ -n "${DRIVER_PID:-}" ]]; then
+    kill -TERM "${DRIVER_PID}" >/dev/null 2>&1 || true
+    wait "${DRIVER_PID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${SLUICED_PID:-}" ]]; then
     kill "${SLUICED_PID}" >/dev/null 2>&1 || true
     wait "${SLUICED_PID}" >/dev/null 2>&1 || true
   fi
-  for m in "${CREATED_MACHINES[@]}"; do
+  local m leftover_mch p leftover_pt leftover_disk idx d
+  for m in "${CREATED_MACHINES[@]:-}"; do
     [[ -n "${m}" ]] || continue
     vx machine stop --force "${m}" >/dev/null 2>&1 || true
     vx machine wait "${m}" stopped >/dev/null 2>&1 || true
     vx machine remove "${m}" >/dev/null 2>&1 || true
   done
-  for p in "${CREATED_POINTS[@]}"; do
+  while IFS= read -r leftover_mch; do
+    [[ -n "${leftover_mch}" ]] || continue
+    vx machine stop --force "${leftover_mch}" >/dev/null 2>&1 || true
+    vx machine wait "${leftover_mch}" stopped >/dev/null 2>&1 || true
+    vx machine remove "${leftover_mch}" >/dev/null 2>&1 || true
+  done < <(vx machine list --json 2>/dev/null | jq -r --arg svc "${P6_SERVICE}" '.machines[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
+  for p in "${CREATED_POINTS[@]:-}"; do
     [[ -n "${p}" ]] || continue
     vx point unpin "${p}" >/dev/null 2>&1 || true
     vx point remove "${p}" >/dev/null 2>&1 || true
   done
-  for d in "${CREATED_DISKS[@]}"; do
-    [[ -n "${d}" ]] || continue
-    vx disk unpin "${d}" >/dev/null 2>&1 || true
-    vx disk remove "${d}" >/dev/null 2>&1 || true
-  done
-  # Sweep any unused disks created internally by sluiced for this service.
+  while IFS= read -r leftover_pt; do
+    [[ -n "${leftover_pt}" ]] || continue
+    vx point unpin "${leftover_pt}" >/dev/null 2>&1 || true
+    vx point remove "${leftover_pt}" >/dev/null 2>&1 || true
+  done < <(vx point list --json 2>/dev/null | jq -r --arg svc "${P6_SERVICE}" '.points[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
+  # Sweep any unused disks created internally by sluiced for this service before removing base disks.
   while IFS= read -r leftover_disk; do
     [[ -n "${leftover_disk}" ]] || continue
     vx disk unpin "${leftover_disk}" >/dev/null 2>&1 || true
     vx disk remove "${leftover_disk}" >/dev/null 2>&1 || true
   done < <(vx disk list --json 2>/dev/null | jq -r --arg svc "${P6_SERVICE}" '.disks[]? | select(.labels["sluice.service"] == $svc) | .id' || true)
-  if [[ -n "${CREATED_NET}" ]]; then
+  for (( idx = ${#CREATED_DISKS[@]} - 1; idx >= 0; idx-- )); do
+    d="${CREATED_DISKS[${idx}]:-}"
+    [[ -n "${d}" ]] || continue
+    vx disk unpin "${d}" >/dev/null 2>&1 || true
+    vx disk remove "${d}" >/dev/null 2>&1 || true
+  done
+  if [[ -n "${CREATED_NET:-}" ]]; then
     vx network remove "${CREATED_NET}" >/dev/null 2>&1 || true
   fi
   rm -rf "${TMP_DIR}"
@@ -497,7 +515,7 @@ main() {
     -expect-bytes "${PAYLOAD_BYTES}" \
     -expect-sha256 "${PAYLOAD_SHA256}" \
     > "${TMP_DIR}/p6-load.json" &
-  local driver_pid=$!
+  DRIVER_PID=$!
   sleep 0.6
 
   local final_cutover_json=""
@@ -521,8 +539,9 @@ main() {
   done
 
   sleep 0.3
-  kill -TERM "${driver_pid}" >/dev/null 2>&1 || true
-  wait "${driver_pid}" || true
+  kill -TERM "${DRIVER_PID}" >/dev/null 2>&1 || true
+  wait "${DRIVER_PID}" || true
+  DRIVER_PID=""
   local load_json
   load_json="$(cat "${TMP_DIR}/p6-load.json")"
   log "Cutover traffic results: ${load_json}"

@@ -47,23 +47,25 @@ die() {
 
 cleanup() {
   set +e
-  for m in "${CREATED_MACHINES[@]}"; do
+  local m p idx d
+  for m in "${CREATED_MACHINES[@]:-}"; do
     [[ -n "${m}" ]] || continue
     vx machine stop --force "${m}" >/dev/null 2>&1 || true
     vx machine wait "${m}" stopped >/dev/null 2>&1 || true
     vx machine remove "${m}" >/dev/null 2>&1 || true
   done
-  for p in "${CREATED_POINTS[@]}"; do
+  for p in "${CREATED_POINTS[@]:-}"; do
     [[ -n "${p}" ]] || continue
     vx point unpin "${p}" >/dev/null 2>&1 || true
     vx point remove "${p}" >/dev/null 2>&1 || true
   done
-  for d in "${CREATED_DISKS[@]}"; do
+  for (( idx = ${#CREATED_DISKS[@]} - 1; idx >= 0; idx-- )); do
+    d="${CREATED_DISKS[${idx}]:-}"
     [[ -n "${d}" ]] || continue
     vx disk unpin "${d}" >/dev/null 2>&1 || true
     vx disk remove "${d}" >/dev/null 2>&1 || true
   done
-  if [[ -n "${CREATED_NET}" ]]; then
+  if [[ -n "${CREATED_NET:-}" ]]; then
     vx network remove "${CREATED_NET}" >/dev/null 2>&1 || true
   fi
   rm -rf "${TMP_DIR}"
@@ -1248,8 +1250,9 @@ ensure_cluster_with_repro_services() {
   chmod 700 "${SLUICE_STATE_DIR}"
 
   local extra_toml="${SLUICE_STATE_DIR}/extra-repro-services.toml"
-  umask 077
-  cat > "${extra_toml}" <<EOF
+  (
+    umask 077
+    cat > "${extra_toml}" <<EOF
 [[cluster.host_services]]
 name = "${REPRO_HOST_SVC_NAME}"
 at = "${REPRO_HOST_ADDR}"
@@ -1263,6 +1266,7 @@ image = "${REPRO_GUEST_SVC_IMAGE}"
 command = ["/repro-guest-svc"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
 EOF
+  )
   chmod 600 "${extra_toml}"
 
   log "Bootstrapping stock Virtax v${VIRTAX_VERSION} with standalone ${REPRO_GUEST_SVC_NAME} + ${REPRO_HOST_SVC_NAME}"
@@ -1278,7 +1282,12 @@ EOF
   local tries=0
   until curl -fsS --max-time 1 "${REPRO_HOST_URL}/healthz" >/dev/null 2>&1; do
     tries=$((tries + 1))
-    (( tries <= 60 )) || die "${REPRO_HOST_SVC_NAME} did not become reachable at ${REPRO_HOST_URL}/healthz"
+    if (( tries >= 90 )); then
+      log "${REPRO_HOST_SVC_NAME} unhealthy after 45s; dumping host service log"
+      sudo tail -n 120 "/var/lib/virtax/services/host/${REPRO_HOST_SVC_NAME}/log" >&2 2>/dev/null || true
+      sudo journalctl --no-pager -n 60 -u virtax-worker >&2 2>/dev/null || true
+      die "${REPRO_HOST_SVC_NAME} did not become reachable at ${REPRO_HOST_URL}/healthz within 45s"
+    fi
     sleep 0.5
   done
   log "${REPRO_HOST_SVC_NAME} reachable at ${REPRO_HOST_URL}/healthz"
@@ -1437,6 +1446,7 @@ main() {
     --arg virtax_version "${cluster_ver}" \
     --arg kernel_release "$(uname -r)" \
     --arg commit_sha "$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)" \
+    --arg gha_run_id "${GITHUB_RUN_ID:-}" \
     --arg guest_service "${REPRO_GUEST_SVC_NAME}" \
     --arg host_service "${REPRO_HOST_SVC_NAME}" \
     --arg parent_id "${parent_id}" \
@@ -1474,11 +1484,13 @@ main() {
       upstream_location: "guest/init/src/services.rs:177-188 (and Keeper::watch :493)",
       bug_reproduced: $bug_reproduced,
       generated_at_rfc3339: $generated_at,
-      environment: {
-        virtax_version: $virtax_version,
-        kernel_release: $kernel_release,
-        commit_sha: $commit_sha
-      },
+      environment: (
+        {
+          virtax_version: $virtax_version,
+          kernel_release: $kernel_release,
+          commit_sha: $commit_sha
+        } + (if ($gha_run_id | length) > 0 then { gha_run_id: $gha_run_id } else {} end)
+      ),
       parent_vm: {
         machine_id: $parent_id,
         overlay_ip: $parent_ip,
