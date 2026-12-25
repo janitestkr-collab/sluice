@@ -2,10 +2,10 @@
 
 //! Sluice multi-protocol demo workload (`sluice-demo-app`).
 //!
-//! Serves HTTP/1.1 (`/health`, `/work`, `/slow`, `/admin/fault`, `/admin/escape`),
-//! `h2c` gRPC (`sluice.probe.Probe/{Status,Quiesce}` + bidirectional streaming
-//! `sluice.echo.Echo/BidiEcho`), and RFC 6455 WebSocket echo (`/ws`) on a single port,
-//! backed by a deterministic read-only CoW memory fixture (`--cow-mib`, default `64`).
+//! Serves HTTP/1.1 (`/health`, `/work`, `/slow`, `/admin/fault`, `/admin/health`, `/admin/escape`),
+//! `h2c` gRPC (`grpc.health.v1.Health/{Check,Watch}`, `sluice.probe.Probe/{Status,Quiesce}`, and
+//! bidirectional streaming `sluice.echo.Echo/BidiEcho`), and RFC 6455 WebSocket echo (`/ws`) on a
+//! single port, backed by a deterministic read-only CoW memory fixture (`--cow-mib`, default `64`).
 
 pub mod ws;
 
@@ -47,10 +47,18 @@ pub mod pb {
     pub mod echo {
         tonic::include_proto!("sluice.echo");
     }
+
+    #[allow(clippy::all, dead_code, unused_imports, unused_qualifications)]
+    pub mod health {
+        tonic::include_proto!("grpc.health.v1");
+    }
 }
 
 use crate::pb::echo::EchoMessage;
 use crate::pb::echo::echo_server::{Echo, EchoServer};
+use crate::pb::health::health_check_response::ServingStatus;
+use crate::pb::health::health_server::{Health, HealthServer};
+use crate::pb::health::{HealthCheckRequest, HealthCheckResponse};
 
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_COW_MIB: usize = 64;
@@ -422,7 +430,66 @@ struct AppState {
     restored_path: PathBuf,
     cow: Arc<CowFixture>,
     faults: FaultController,
+    grpc_serving: AtomicBool,
     request_seq: AtomicU64,
+}
+
+fn is_known_grpc_health_service(service: &str) -> bool {
+    matches!(
+        service,
+        "" | "sluice.echo.Echo"
+            | "sluice.probe.Probe"
+            | "grpc.health.v1.Health"
+            | "sluice-demo-app"
+    )
+}
+
+#[derive(Clone)]
+struct DemoHealthService {
+    state: Arc<AppState>,
+}
+
+#[tonic::async_trait]
+impl Health for DemoHealthService {
+    async fn check(
+        &self,
+        request: Request<HealthCheckRequest>,
+    ) -> Result<Response<HealthCheckResponse>, Status> {
+        let requested = request.into_inner().service;
+        let trimmed = requested.trim();
+        if !is_known_grpc_health_service(trimmed) {
+            return Err(Status::not_found(format!(
+                "unknown gRPC health service: {trimmed}"
+            )));
+        }
+        let status = if self.state.grpc_serving.load(Ordering::Acquire) {
+            ServingStatus::Serving
+        } else {
+            ServingStatus::NotServing
+        };
+        Ok(Response::new(HealthCheckResponse {
+            status: status as i32,
+        }))
+    }
+
+    async fn watch(
+        &self,
+        request: Request<HealthCheckRequest>,
+    ) -> Result<Response<BoxStream<HealthCheckResponse>>, Status> {
+        let requested = request.into_inner().service;
+        let trimmed = requested.trim();
+        let status = if !is_known_grpc_health_service(trimmed) {
+            ServingStatus::ServiceUnknown
+        } else if self.state.grpc_serving.load(Ordering::Acquire) {
+            ServingStatus::Serving
+        } else {
+            ServingStatus::NotServing
+        };
+        let initial = tokio_stream::iter(vec![Ok(HealthCheckResponse {
+            status: status as i32,
+        })]);
+        Ok(Response::new(Box::pin(initial)))
+    }
 }
 
 #[derive(Clone)]
@@ -623,6 +690,73 @@ async fn handle_admin_fault(
     json_response(StatusCode::OK, &state.revision, state.faults.snapshot_json())
 }
 
+#[derive(Deserialize)]
+struct HealthPatch {
+    serving: Option<bool>,
+}
+
+async fn handle_admin_health(
+    req: HttpRequest<Incoming>,
+    state: &AppState,
+) -> HttpResponse<TonicBody> {
+    if req.method() == Method::GET {
+        let serving = state.grpc_serving.load(Ordering::Acquire);
+        return json_response(
+            StatusCode::OK,
+            &state.revision,
+            json!({
+                "serving": serving,
+                "grpc_status": if serving { "SERVING" } else { "NOT_SERVING" },
+            }),
+        );
+    }
+
+    let query_serving =
+        query_param(req.uri().query(), "serving").and_then(|v| v.parse::<bool>().ok());
+    let limited = Limited::new(req.into_body(), MAX_ADMIN_BODY_BYTES);
+    let body = match limited.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &state.revision,
+                json!({ "error": "payload_too_large" }),
+            );
+        }
+    };
+
+    let next_serving = if !body.is_empty() {
+        let patch: HealthPatch = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(err) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &state.revision,
+                    json!({ "error": "malformed_json", "detail": err.to_string() }),
+                );
+            }
+        };
+        patch
+            .serving
+            .or(query_serving)
+            .unwrap_or_else(|| !state.grpc_serving.load(Ordering::Acquire))
+    } else if let Some(val) = query_serving {
+        val
+    } else {
+        !state.grpc_serving.load(Ordering::Acquire)
+    };
+
+    state.grpc_serving.store(next_serving, Ordering::Release);
+    json_response(
+        StatusCode::OK,
+        &state.revision,
+        json!({
+            "serving": next_serving,
+            "grpc_status": if next_serving { "SERVING" } else { "NOT_SERVING" },
+        }),
+    )
+}
+
 async fn handle_admin_escape(
     req: HttpRequest<Incoming>,
     state: &AppState,
@@ -817,6 +951,9 @@ async fn handle_http_or_grpc(
         (&Method::GET, "/admin/fault") | (&Method::POST, "/admin/fault") => {
             handle_admin_fault(req, &state).await
         }
+        (&Method::GET, "/admin/health") | (&Method::POST, "/admin/health") => {
+            handle_admin_health(req, &state).await
+        }
         (&Method::GET, "/admin/escape") | (&Method::POST, "/admin/escape") => {
             handle_admin_escape(req, &state).await
         }
@@ -830,6 +967,7 @@ async fn handle_http_or_grpc(
 
 pub struct RunningDemoApp {
     local_addr: SocketAddr,
+    state: Arc<AppState>,
     task: AbortHandle,
 }
 
@@ -842,6 +980,14 @@ impl Drop for RunningDemoApp {
 impl RunningDemoApp {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn set_serving(&self, serving: bool) {
+        self.state.grpc_serving.store(serving, Ordering::Release);
+    }
+
+    pub fn is_serving(&self) -> bool {
+        self.state.grpc_serving.load(Ordering::Acquire)
     }
 
     pub fn shutdown(self) {
@@ -857,10 +1003,14 @@ fn build_state_and_routes(config: DemoAppConfig) -> (Arc<AppState>, Routes) {
         restored_path: config.restored_path,
         cow,
         faults: FaultController::default(),
+        grpc_serving: AtomicBool::new(true),
         request_seq: AtomicU64::new(0),
     });
 
     let mut routes_builder = Routes::builder();
+    routes_builder.add_service(HealthServer::new(DemoHealthService {
+        state: Arc::clone(&state),
+    }));
     routes_builder.add_service(ProbeServer::new(DemoProbeService {
         state: Arc::clone(&state),
     }));
@@ -907,12 +1057,17 @@ pub async fn start_demo_app(config: DemoAppConfig) -> Result<RunningDemoApp, Dem
         .local_addr()
         .map_err(|e| DemoAppError::Io(e.to_string()))?;
 
+    let state_handle = Arc::clone(&state);
     let task = tokio::spawn(async move {
         serve_listener(listener, state, grpc_routes).await;
     })
     .abort_handle();
 
-    Ok(RunningDemoApp { local_addr, task })
+    Ok(RunningDemoApp {
+        local_addr,
+        state: state_handle,
+        task,
+    })
 }
 
 pub async fn run_forever(config: DemoAppConfig) -> Result<(), DemoAppError> {

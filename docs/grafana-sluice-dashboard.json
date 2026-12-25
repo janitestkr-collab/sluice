@@ -1,0 +1,390 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Sluice v0.8 zero-downtime L7/gRPC ingress, warm-Point CoW burst elasticity, HoldGate wake coalescing, SLO auto-rollback, and Virtax kernel telemetry dashboard.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "sluice_cutovers_total",
+          "legendFormat": "Cutovers",
+          "refId": "A"
+        }
+      ],
+      "title": "Rolling Cutovers",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "sluice_cutover_dropped_streams_total",
+          "legendFormat": "Dropped Streams",
+          "refId": "A"
+        }
+      ],
+      "title": "Cutover Dropped Streams",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "sum(sluice_slo_rollbacks_total{service=~\"$service\"})",
+          "legendFormat": "SLO Rollbacks",
+          "refId": "A"
+        }
+      ],
+      "title": "SLO Auto-Rollbacks",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null }
+            ]
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "sluice_cow_in_memory_bytes",
+          "legendFormat": "CoW Resident RAM",
+          "refId": "A"
+        }
+      ],
+      "title": "Virtax CoW In-Memory Bytes",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "sluice_in_flight_requests{service=~\"$service\"}",
+          "legendFormat": "{{service}} {{replica}} ({{revision}}) HTTP/gRPC",
+          "refId": "A"
+        },
+        {
+          "expr": "sluice_active_ws{service=~\"$service\"}",
+          "legendFormat": "{{service}} {{replica}} WS",
+          "refId": "B"
+        }
+      ],
+      "title": "In-Flight Requests & Active WebSockets",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "sluice_hold_gate_queued{service=~\"$service\"}",
+          "legendFormat": "{{service}} queued",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(sluice_hold_gate_rejected_503_total{service=~\"$service\"}[5m])",
+          "legendFormat": "{{service}} 503/s",
+          "refId": "B"
+        }
+      ],
+      "title": "HoldGate Queue Depth & 503 Overflow Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit" },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*p99.*" },
+            "properties": [{ "id": "unit", "value": "ms" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sluice_slo_error_ratio{service=~\"$service\"}",
+          "legendFormat": "{{service}} ({{revision}}) error ratio",
+          "refId": "A"
+        },
+        {
+          "expr": "sluice_slo_p99_latency_ms{service=~\"$service\"}",
+          "legendFormat": "{{service}} ({{revision}}) p99 ms",
+          "refId": "B"
+        }
+      ],
+      "title": "Canary SLO Error Ratio & Rolling p99 Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "increase(sluice_burst_forks_total{service=~\"$service\"}[5m])",
+          "legendFormat": "{{service}} burst forks (5m)",
+          "refId": "A"
+        },
+        {
+          "expr": "sluice_points_retained{service=~\"$service\"}",
+          "legendFormat": "{{service}} retained Points",
+          "refId": "B"
+        },
+        {
+          "expr": "sluice_disk_bank_available{service=~\"$service\"}",
+          "legendFormat": "{{service}} DiskBank ready",
+          "refId": "C"
+        }
+      ],
+      "title": "Warm-Point Burst Forks, Retained Points & DiskBank",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "s" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(sluice_cutover_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "Cutover p99",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(sluice_restore_drill_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "Restore Drill p95",
+          "refId": "B"
+        }
+      ],
+      "title": "Cutover & Dry-Boot Restore Drill Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 10,
+      "targets": [
+        {
+          "expr": "sluice_virtax_drops_total",
+          "legendFormat": "drop:{{reason}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sluice_otlp_exported_spans_total",
+          "legendFormat": "OTLP exported spans",
+          "refId": "B"
+        },
+        {
+          "expr": "sluice_otlp_dropped_spans_total",
+          "legendFormat": "OTLP dropped spans",
+          "refId": "C"
+        }
+      ],
+      "title": "Virtax eBPF Packet Drops & OTLP Span Export",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["sluice", "virtax", "prometheus", "otlp", "ingress"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "Prometheus", "value": "Prometheus" },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "definition": "label_values(sluice_points_retained, service)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Service",
+        "multi": true,
+        "name": "service",
+        "query": {
+          "query": "label_values(sluice_points_retained, service)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "Sluice on Virtax — Hitless Ingress & Warm-Point Elasticity",
+  "uid": "sluice-virtax-overview",
+  "version": 1
+}

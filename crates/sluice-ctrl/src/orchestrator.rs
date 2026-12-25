@@ -32,6 +32,11 @@ use crate::backend::{
 };
 use crate::error::CtrlError;
 use crate::events::{EventBus, now_unix_ms};
+use crate::metrics::{
+    DEFAULT_OTLP_FLUSH_INTERVAL, MetricsRegistry, MetricsRenderInput, OtlpAttrValue, OtlpConfig,
+    OtlpExporter, OtlpSpan, OtlpSpanStatus, ReplicaMetricsInput, ServiceMetricsInput,
+    SloPoolMetricsInput, now_unix_nanos,
+};
 use crate::points::{
     DEFAULT_POOL_BUDGET_LIMIT, DEFAULT_SETTLE_DELAY, DiskBank, DrillReadinessProbe, PointManager,
     PoolBudgetGuard, RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe,
@@ -53,6 +58,8 @@ pub struct OrchestratorConfig {
     pub default_guest_service: Option<String>,
     pub hostd_url: Option<String>,
     pub maintenance_interval: Duration,
+    pub otlp_endpoint: Option<String>,
+    pub otlp_flush_interval: Duration,
 }
 
 impl Default for OrchestratorConfig {
@@ -69,6 +76,8 @@ impl Default for OrchestratorConfig {
             default_guest_service: None,
             hostd_url: None,
             maintenance_interval: Duration::from_secs(1),
+            otlp_endpoint: None,
+            otlp_flush_interval: DEFAULT_OTLP_FLUSH_INTERVAL,
         }
     }
 }
@@ -157,6 +166,57 @@ pub struct CutoverResponse {
     pub swap_elapsed_ms: u64,
     pub new_machines: Vec<String>,
     pub drained_replicas: Vec<DrainedReplicaSummary>,
+}
+
+pub const DEFAULT_BATCH_CUTOVER_CONCURRENCY: usize = 4;
+pub const MAX_BATCH_CUTOVER_CONCURRENCY: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutoverBatchItem {
+    pub service: String,
+    #[serde(flatten)]
+    pub request: CutoverRequest,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CutoverBatchRequest {
+    pub items: Vec<CutoverBatchItem>,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutoverBatchItemResult {
+    pub service: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutover: Option<CutoverResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutoverBatchResponse {
+    pub total_services: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub max_concurrency: usize,
+    pub peak_concurrency: usize,
+    pub total_dropped_streams: usize,
+    pub elapsed_ms: u64,
+    pub results: Vec<CutoverBatchItemResult>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SloStatusView {
+    pub total_samples: u64,
+    pub ok: u64,
+    pub err_5xx: u64,
+    pub grpc_err: u64,
+    pub error_ratio: f64,
+    pub p99_latency_ms: f64,
+    pub tripped: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -291,6 +351,8 @@ pub struct ServiceStatusSummary {
     pub golden_point_id: Option<String>,
     pub disk_bank_available: usize,
     pub hold_gate: HoldGateStatusView,
+    #[serde(default)]
+    pub slo: SloStatusView,
     pub replicas: Vec<ReplicaStatusView>,
 }
 
@@ -489,6 +551,8 @@ pub struct Orchestrator {
     disk_bank: Arc<DiskBank>,
     points: Arc<PointManager>,
     autoscaler: Arc<BurstAutoscaler>,
+    metrics: Arc<MetricsRegistry>,
+    otlp: Option<Arc<OtlpExporter>>,
     config: OrchestratorConfig,
     services: Mutex<HashMap<String, ServiceRuntime>>,
     pending_ready_beacons: Mutex<HashMap<String, Instant>>,
@@ -541,15 +605,29 @@ impl Orchestrator {
         );
         let disk_bank = Arc::new(DiskBank::new(Arc::clone(&store)));
         let budget_guard = PoolBudgetGuard::new(config.pool_budget_limit);
-        let points = Arc::new(PointManager::new(
-            Arc::clone(&backend),
-            Arc::clone(&store),
-            events.clone(),
-            Arc::clone(&disk_bank),
-            budget_guard,
-            Arc::clone(&config.drill_probe),
-            config.settle_delay,
-        ));
+        let metrics = Arc::new(MetricsRegistry::new());
+        let otlp = config
+            .otlp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+            .map(|ep| {
+                let mut cfg = OtlpConfig::new(ep);
+                cfg.flush_interval = config.otlp_flush_interval;
+                OtlpExporter::start(cfg, Arc::clone(&metrics))
+            });
+        let points = Arc::new(
+            PointManager::new(
+                Arc::clone(&backend),
+                Arc::clone(&store),
+                events.clone(),
+                Arc::clone(&disk_bank),
+                budget_guard,
+                Arc::clone(&config.drill_probe),
+                config.settle_delay,
+            )
+            .with_observability(Arc::clone(&metrics), otlp.clone()),
+        );
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
 
         let orch = Arc::new(Self {
@@ -562,6 +640,8 @@ impl Orchestrator {
             disk_bank,
             points,
             autoscaler: Arc::new(BurstAutoscaler::new()),
+            metrics,
+            otlp,
             config,
             services: Mutex::new(HashMap::new()),
             pending_ready_beacons: Mutex::new(HashMap::new()),
@@ -787,6 +867,96 @@ impl Orchestrator {
         &self.autoscaler
     }
 
+    pub fn metrics(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
+    }
+
+    pub fn otlp_exporter(&self) -> Option<&Arc<OtlpExporter>> {
+        self.otlp.as_ref()
+    }
+
+    pub async fn flush_otlp(&self) {
+        if let Some(ref otlp) = self.otlp {
+            otlp.flush().await;
+        }
+    }
+
+    pub fn collect_metrics_input(&self) -> MetricsRenderInput {
+        let mut replicas = Vec::new();
+        let mut services_input = Vec::new();
+
+        {
+            let services = self.lock_services();
+            let mut names: Vec<&String> = services.keys().collect();
+            names.sort();
+            for name in names {
+                let Some(rt) = services.get(name) else {
+                    continue;
+                };
+                let hg = rt.hold_gate.stats();
+                let points_retained = self
+                    .store
+                    .list_points(Some(name))
+                    .map_or(0, |pts| pts.len());
+                let disk_bank_available = rt
+                    .golden_point_id
+                    .as_deref()
+                    .map_or(0, |pt| self.disk_bank.available_for(name, pt));
+                services_input.push(ServiceMetricsInput {
+                    service: name.clone(),
+                    hold_gate_queued: hg.held_count,
+                    hold_gate_rejected_503: hg.overflow_rejections,
+                    points_retained,
+                    disk_bank_available,
+                });
+
+                let mut reps: Vec<&Arc<ReplicaState>> = rt.replicas.values().collect();
+                reps.sort_by(|a, b| a.id.cmp(&b.id));
+                for rep in reps {
+                    replicas.push(ReplicaMetricsInput {
+                        service: name.clone(),
+                        replica: rep.id.clone(),
+                        revision: rep.revision_id.clone(),
+                        in_flight: rep.in_flight(),
+                        active_ws: rep.active_ws(),
+                    });
+                }
+            }
+        }
+
+        let mut slo_pools = Vec::new();
+        let snap = self.routing.load_full();
+        for route in &snap.services {
+            for pool in &route.pools {
+                let s = pool.slo.snapshot();
+                slo_pools.push(SloPoolMetricsInput {
+                    service: route.spec.name.clone(),
+                    revision: pool.revision_id.clone(),
+                    error_ratio: s.error_ratio,
+                    p99_latency_ms: (s.p99_latency_us as f64) / 1_000.0,
+                });
+            }
+        }
+        slo_pools.sort_by(|a, b| a.service.cmp(&b.service).then(a.revision.cmp(&b.revision)));
+
+        // Query host telemetry directly without emitting receipt events on every scrape.
+        let cow = self.telemetry.read_cow().ok();
+        let drops = self.telemetry.read_drops().ok();
+
+        MetricsRenderInput {
+            replicas,
+            services: services_input,
+            slo_pools,
+            cow,
+            drops,
+        }
+    }
+
+    pub fn render_prometheus_metrics(&self, openmetrics_eof: bool) -> String {
+        let input = self.collect_metrics_input();
+        self.metrics.render_prometheus(&input, openmetrics_eof)
+    }
+
     pub fn uptime_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
     }
@@ -838,6 +1008,14 @@ impl Orchestrator {
         limit: usize,
     ) -> Result<Vec<ReceiptEvent>, CtrlError> {
         self.events.list_events(after_seq, service, limit)
+    }
+
+    pub fn list_recent_events(
+        &self,
+        service: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.events.list_recent_events(service, limit)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ReceiptEvent> {
@@ -899,73 +1077,139 @@ impl Orchestrator {
         )
     }
 
+    fn build_service_route(runtime: &mut ServiceRuntime) -> ServiceRoute {
+        let mut by_rev: BTreeMap<String, Vec<Arc<ReplicaState>>> = BTreeMap::new();
+        for rep in runtime.replicas.values() {
+            if !matches!(
+                rep.phase(),
+                ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
+            ) {
+                by_rev
+                    .entry(rep.revision_id.clone())
+                    .or_default()
+                    .push(Arc::clone(rep));
+            }
+        }
+
+        let mut pools = Vec::new();
+        let canary_weight = runtime
+            .canary_revision
+            .as_ref()
+            .map_or(0, |_| runtime.canary_weight.min(100));
+        let primary_weight = 100u32.saturating_sub(canary_weight);
+
+        let active_rev = runtime.active_revision.clone();
+        let canary_rev_opt = runtime.canary_revision.clone();
+        runtime.slo_trackers.retain(|rev, _| {
+            rev == &active_rev || canary_rev_opt.as_deref() == Some(rev.as_str())
+        });
+
+        let primary_replicas = by_rev.remove(&active_rev).unwrap_or_default();
+        let primary_slo = runtime.slo_for_revision(&active_rev);
+        pools.push(RevisionPool {
+            revision_id: active_rev,
+            weight: primary_weight,
+            is_canary: false,
+            replicas: primary_replicas,
+            slo: primary_slo,
+        });
+
+        if let Some(canary_rev) = canary_rev_opt
+            && canary_weight > 0
+        {
+            let canary_replicas = by_rev.remove(&canary_rev).unwrap_or_default();
+            let canary_slo = runtime.slo_for_revision(&canary_rev);
+            pools.push(RevisionPool {
+                revision_id: canary_rev,
+                weight: canary_weight,
+                is_canary: true,
+                replicas: canary_replicas,
+                slo: canary_slo,
+            });
+        }
+
+        ServiceRoute {
+            spec: runtime.spec.clone(),
+            pools,
+            sticky: runtime.sticky.clone(),
+            hold_gate: Arc::clone(&runtime.hold_gate),
+        }
+    }
+
     fn rebuild_routing_snapshot(&self) {
         let mut services = self.lock_services();
         let mut routes = Vec::with_capacity(services.len());
-
         for runtime in services.values_mut() {
-            let mut by_rev: BTreeMap<String, Vec<Arc<ReplicaState>>> = BTreeMap::new();
-            for rep in runtime.replicas.values() {
-                if !matches!(
-                    rep.phase(),
-                    ReplicaPhase::Draining | ReplicaPhase::Quiesced | ReplicaPhase::Faulted
-                ) {
-                    by_rev
-                        .entry(rep.revision_id.clone())
-                        .or_default()
-                        .push(Arc::clone(rep));
-                }
-            }
-
-            let mut pools = Vec::new();
-            let canary_weight = runtime
-                .canary_revision
-                .as_ref()
-                .map_or(0, |_| runtime.canary_weight.min(100));
-            let primary_weight = 100u32.saturating_sub(canary_weight);
-
-            let active_rev = runtime.active_revision.clone();
-            let canary_rev_opt = runtime.canary_revision.clone();
-            runtime.slo_trackers.retain(|rev, _| {
-                rev == &active_rev || canary_rev_opt.as_deref() == Some(rev.as_str())
-            });
-
-            let primary_replicas = by_rev.remove(&active_rev).unwrap_or_default();
-            let primary_slo = runtime.slo_for_revision(&active_rev);
-            pools.push(RevisionPool {
-                revision_id: active_rev,
-                weight: primary_weight,
-                is_canary: false,
-                replicas: primary_replicas,
-                slo: primary_slo,
-            });
-
-            if let Some(canary_rev) = canary_rev_opt
-                && canary_weight > 0
-            {
-                let canary_replicas = by_rev.remove(&canary_rev).unwrap_or_default();
-                let canary_slo = runtime.slo_for_revision(&canary_rev);
-                pools.push(RevisionPool {
-                    revision_id: canary_rev,
-                    weight: canary_weight,
-                    is_canary: true,
-                    replicas: canary_replicas,
-                    slo: canary_slo,
-                });
-            }
-
-            routes.push(ServiceRoute {
-                spec: runtime.spec.clone(),
-                pools,
-                sticky: runtime.sticky.clone(),
-                hold_gate: Arc::clone(&runtime.hold_gate),
-            });
+            routes.push(Self::build_service_route(runtime));
         }
 
         self.routing.store(RoutingSnapshot {
             generation: 0,
             services: routes,
         });
+    }
+
+    fn rebuild_service_routing_snapshot(&self, service_name: &str) {
+        let route = {
+            let mut services = self.lock_services();
+            services
+                .get_mut(service_name)
+                .map(Self::build_service_route)
+        };
+        let Some(route) = route else {
+            return;
+        };
+        self.routing.update(|cur| {
+            let mut next = cur.clone();
+            if let Some(existing) = next
+                .services
+                .iter_mut()
+                .find(|s| s.spec.name == service_name)
+            {
+                *existing = route;
+            } else {
+                next.services.push(route);
+            }
+            next
+        });
+    }
+
+    fn service_slo_status(&self, service_name: &str) -> SloStatusView {
+        let snap = self.routing.load_full();
+        let Some(route) = snap.services.iter().find(|s| s.spec.name == service_name) else {
+            return SloStatusView::default();
+        };
+        let mut total_samples = 0u64;
+        let mut ok = 0u64;
+        let mut err_5xx = 0u64;
+        let mut grpc_err = 0u64;
+        let mut max_p99_us = 0u64;
+        let mut tripped = false;
+
+        for pool in &route.pools {
+            let s = pool.slo.snapshot();
+            total_samples = total_samples.saturating_add(s.total_samples);
+            ok = ok.saturating_add(s.ok);
+            err_5xx = err_5xx.saturating_add(s.err_5xx);
+            grpc_err = grpc_err.saturating_add(s.grpc_err);
+            max_p99_us = max_p99_us.max(s.p99_latency_us);
+            tripped |= pool.slo.is_tripped();
+        }
+        let bad = err_5xx.saturating_add(grpc_err);
+        let error_ratio = if total_samples == 0 {
+            0.0
+        } else {
+            bad as f64 / total_samples as f64
+        };
+        SloStatusView {
+            total_samples,
+            ok,
+            err_5xx,
+            grpc_err,
+            error_ratio,
+            p99_latency_ms: (max_p99_us as f64) / 1_000.0,
+            tripped,
+        }
     }
 
     /// Reconciles persisted SQLite WAL state with live Virtax labeled resources after startup or crash.
@@ -996,6 +1240,7 @@ impl Orchestrator {
             let mut map = self.lock_services();
             map.clear();
             for svc in &stored_services {
+                self.metrics.ensure_service(&svc.spec.name);
                 let hold_gate = self.build_hold_gate(&svc.spec);
                 map.insert(
                     svc.spec.name.clone(),
@@ -1346,7 +1591,8 @@ impl Orchestrator {
         };
 
         self.store.upsert_service(&stored)?;
-        self.rebuild_routing_snapshot();
+        self.metrics.ensure_service(&spec.name);
+        self.rebuild_service_routing_snapshot(&spec.name);
         self.service_status(&spec.name)
     }
 
@@ -1414,14 +1660,23 @@ impl Orchestrator {
             .golden_point_id
             .as_deref()
             .map_or(0, |pt| self.disk_bank.available_for(service_name, pt));
+        let summary_name = runtime.spec.name.clone();
+        let summary_spec = runtime.spec.clone();
+        let active_revision = runtime.active_revision.clone();
+        let canary_revision = runtime.canary_revision.clone();
+        let canary_weight = runtime.canary_weight;
+        let golden_point_id = runtime.golden_point_id.clone();
+        drop(services);
+
+        let slo = self.service_slo_status(service_name);
 
         Ok(ServiceStatusSummary {
-            name: runtime.spec.name.clone(),
-            spec: runtime.spec.clone(),
-            active_revision: runtime.active_revision.clone(),
-            canary_revision: runtime.canary_revision.clone(),
-            canary_weight: runtime.canary_weight,
-            golden_point_id: runtime.golden_point_id.clone(),
+            name: summary_name,
+            spec: summary_spec,
+            active_revision,
+            canary_revision,
+            canary_weight,
+            golden_point_id,
             disk_bank_available,
             hold_gate: HoldGateStatusView {
                 held_count: hg.held_count,
@@ -1430,6 +1685,7 @@ impl Orchestrator {
                 coalesced_requests: hg.coalesced_requests,
                 overflow_rejections: hg.overflow_rejections,
             },
+            slo,
             replicas,
         })
     }
@@ -1490,7 +1746,7 @@ impl Orchestrator {
             transport,
             created_at_ms: now_unix_ms(),
         })?;
-        self.rebuild_routing_snapshot();
+        self.rebuild_service_routing_snapshot(service_name);
         Ok(())
     }
 
@@ -2021,7 +2277,7 @@ impl Orchestrator {
             self.execute_cutover_to_replicas(service_name, &req.revision, created, true)
                 .await?;
         } else {
-            self.rebuild_routing_snapshot();
+            self.rebuild_service_routing_snapshot(service_name);
         }
 
         Ok(DeployResponse {
@@ -2141,6 +2397,174 @@ impl Orchestrator {
         .await
     }
 
+    /// Executes bounded concurrent rolling cutovers across multiple services with per-service
+    /// isolation and an aggregate receipt.
+    pub async fn cutover_batch(
+        self: &Arc<Self>,
+        req: CutoverBatchRequest,
+    ) -> Result<CutoverBatchResponse, CtrlError> {
+        if req.items.is_empty() {
+            return Err(CtrlError::InvalidArgument(
+                "cutover-batch items must not be empty".to_owned(),
+            ));
+        }
+        let max_concurrency = match req.max_concurrency {
+            Some(0) => {
+                return Err(CtrlError::InvalidArgument(
+                    "cutover-batch max_concurrency must be >= 1".to_owned(),
+                ));
+            }
+            Some(n) => n.min(MAX_BATCH_CUTOVER_CONCURRENCY),
+            None => DEFAULT_BATCH_CUTOVER_CONCURRENCY,
+        };
+
+        let mut seen = HashSet::with_capacity(req.items.len());
+        for item in &req.items {
+            if item.service.trim().is_empty() {
+                return Err(CtrlError::InvalidArgument(
+                    "cutover-batch item service must not be empty".to_owned(),
+                ));
+            }
+            if !seen.insert(item.service.clone()) {
+                return Err(CtrlError::InvalidArgument(format!(
+                    "duplicate service {:?} in cutover-batch request",
+                    item.service
+                )));
+            }
+        }
+
+        let batch_started = Instant::now();
+        let batch_start_ns = now_unix_nanos();
+        let sem = Arc::new(Semaphore::new(max_concurrency));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let total_services = req.items.len();
+
+        let mut handles = Vec::with_capacity(total_services);
+        for item in req.items {
+            let orch = Arc::clone(self);
+            let sem = Arc::clone(&sem);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let now_active = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now_active, Ordering::AcqRel);
+                let item_started = Instant::now();
+                let outcome = orch.cutover(&item.service, item.request).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+                let elapsed_ms = item_started.elapsed().as_millis() as u64;
+                match outcome {
+                    Ok(resp) => CutoverBatchItemResult {
+                        service: item.service,
+                        ok: true,
+                        elapsed_ms,
+                        cutover: Some(resp),
+                        error: None,
+                    },
+                    Err(err) => CutoverBatchItemResult {
+                        service: item.service,
+                        ok: false,
+                        elapsed_ms,
+                        cutover: None,
+                        error: Some(err.to_string()),
+                    },
+                }
+            }));
+        }
+
+        let mut results = Vec::with_capacity(total_services);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut total_dropped_streams = 0usize;
+
+        for handle in handles {
+            match handle.await {
+                Ok(item_res) => {
+                    if item_res.ok {
+                        succeeded += 1;
+                        if let Some(ref c) = item_res.cutover {
+                            for dr in &c.drained_replicas {
+                                total_dropped_streams = total_dropped_streams
+                                    .saturating_add(dr.remaining_in_flight)
+                                    .saturating_add(dr.remaining_ws);
+                            }
+                        }
+                    } else {
+                        failed += 1;
+                    }
+                    results.push(item_res);
+                }
+                Err(join_err) => {
+                    failed += 1;
+                    results.push(CutoverBatchItemResult {
+                        service: "_unknown".to_owned(),
+                        ok: false,
+                        elapsed_ms: 0,
+                        cutover: None,
+                        error: Some(format!("cutover-batch worker panicked: {join_err}")),
+                    });
+                }
+            }
+        }
+
+        let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+        let peak_concurrency = peak.load(Ordering::Acquire);
+
+        if let Some(ref otlp) = self.otlp {
+            let status = if failed == 0 && total_dropped_streams == 0 {
+                OtlpSpanStatus::Ok
+            } else {
+                OtlpSpanStatus::Error(format!(
+                    "batch cutover completed with failed={failed}, dropped_streams={total_dropped_streams}"
+                ))
+            };
+            otlp.emit_span(OtlpSpan::finished(
+                "cutover_batch",
+                batch_start_ns,
+                now_unix_nanos(),
+                vec![
+                    (
+                        "sluice.total_services".to_owned(),
+                        OtlpAttrValue::Int(total_services as i64),
+                    ),
+                    (
+                        "sluice.succeeded".to_owned(),
+                        OtlpAttrValue::Int(succeeded as i64),
+                    ),
+                    (
+                        "sluice.failed".to_owned(),
+                        OtlpAttrValue::Int(failed as i64),
+                    ),
+                    (
+                        "sluice.peak_concurrency".to_owned(),
+                        OtlpAttrValue::Int(peak_concurrency as i64),
+                    ),
+                    (
+                        "sluice.dropped_streams".to_owned(),
+                        OtlpAttrValue::Int(total_dropped_streams as i64),
+                    ),
+                    (
+                        "sluice.elapsed_ms".to_owned(),
+                        OtlpAttrValue::Int(elapsed_ms as i64),
+                    ),
+                ],
+                status,
+            ));
+        }
+
+        Ok(CutoverBatchResponse {
+            total_services,
+            succeeded,
+            failed,
+            max_concurrency,
+            peak_concurrency,
+            total_dropped_streams,
+            elapsed_ms,
+            results,
+        })
+    }
+
     async fn execute_cutover_to_replicas(
         &self,
         service_name: &str,
@@ -2148,6 +2572,8 @@ impl Orchestrator {
         new_replicas: Vec<Arc<ReplicaState>>,
         stop_old: bool,
     ) -> Result<CutoverResponse, CtrlError> {
+        let cutover_started = Instant::now();
+        let cutover_start_ns = now_unix_nanos();
         let (drain_policy, old_replicas_to_stop, old_boot_disks) = {
             let services = self.lock_services();
             let rt = services
@@ -2212,6 +2638,21 @@ impl Orchestrator {
             .iter()
             .map(|(id, outcome)| drain_outcome_to_summary(id, *outcome))
             .collect();
+        let dropped_streams: u64 = drained_summaries
+            .iter()
+            .map(|d| (d.remaining_in_flight + d.remaining_ws) as u64)
+            .sum();
+
+        // Sync active SLO tracker installed by proxy.cutover_service into ServiceRuntime so
+        // subsequent single-service route rebuilds preserve live SLO samples.
+        let installed_slo = self
+            .routing
+            .load_full()
+            .services
+            .iter()
+            .find(|s| s.spec.name == service_name)
+            .and_then(|s| s.pools.iter().find(|p| p.revision_id == new_revision))
+            .map(|p| Arc::clone(&p.slo));
 
         // Mechanically fenced: old replicas have ALREADY completed drain (in_flight == 0 && active_ws == 0).
         let stop_timeout = Duration::from_millis(drain_policy.drain_timeout_ms)
@@ -2253,6 +2694,9 @@ impl Orchestrator {
             rt.canary_revision = None;
             rt.canary_weight = 0;
             rt.last_activity_at = Instant::now();
+            if let Some(slo) = installed_slo {
+                rt.slo_trackers.insert(new_revision.to_owned(), slo);
+            }
             if stop_old {
                 for old in &old_replicas_to_stop {
                     rt.replicas.remove(&old.id);
@@ -2269,6 +2713,50 @@ impl Orchestrator {
         self.store.upsert_service(&stored_svc)?;
 
         let swap_elapsed_ms = report.swap_elapsed.as_millis() as u64;
+        let cutover_elapsed = cutover_started.elapsed();
+        self.metrics.record_cutover(cutover_elapsed, dropped_streams);
+        if let Some(ref otlp) = self.otlp {
+            let status = if dropped_streams == 0 {
+                OtlpSpanStatus::Ok
+            } else {
+                OtlpSpanStatus::Error(format!(
+                    "cutover drain timed out with {dropped_streams} remaining active streams"
+                ))
+            };
+            otlp.emit_span(OtlpSpan::finished(
+                "cutover",
+                cutover_start_ns,
+                now_unix_nanos(),
+                vec![
+                    (
+                        "sluice.service".to_owned(),
+                        OtlpAttrValue::String(service_name.to_owned()),
+                    ),
+                    (
+                        "sluice.revision".to_owned(),
+                        OtlpAttrValue::String(new_revision.to_owned()),
+                    ),
+                    (
+                        "sluice.swap_elapsed_ms".to_owned(),
+                        OtlpAttrValue::Int(swap_elapsed_ms as i64),
+                    ),
+                    (
+                        "sluice.total_elapsed_ms".to_owned(),
+                        OtlpAttrValue::Int(cutover_elapsed.as_millis() as i64),
+                    ),
+                    (
+                        "sluice.drained_replicas".to_owned(),
+                        OtlpAttrValue::Int(drained_summaries.len() as i64),
+                    ),
+                    (
+                        "sluice.dropped_streams".to_owned(),
+                        OtlpAttrValue::Int(dropped_streams as i64),
+                    ),
+                    ("sluice.stop_old".to_owned(), OtlpAttrValue::Bool(stop_old)),
+                ],
+                status,
+            ));
+        }
         let _ = self.events.emit(
             service_name,
             ReceiptEventKind::CutoverDrained,
@@ -2372,7 +2860,7 @@ impl Orchestrator {
         };
 
         self.store.upsert_service(&stored_svc)?;
-        self.rebuild_routing_snapshot();
+        self.rebuild_service_routing_snapshot(service_name);
 
         Ok(CanaryResponse {
             service: service_name.to_owned(),
@@ -2453,7 +2941,7 @@ impl Orchestrator {
             rt.to_stored_service()
         };
         self.store.upsert_service(&stored_svc)?;
-        self.rebuild_routing_snapshot();
+        self.rebuild_service_routing_snapshot(service_name);
 
         let _ = self.events.emit(
             service_name,
@@ -2477,8 +2965,11 @@ impl Orchestrator {
     }
 
     async fn handle_slo_trip_event(&self, event: SloTripEvent) {
+        let rollback_start_ns = now_unix_nanos();
         let svc_lock = self.service_lock(&event.service);
         let _svc_guard = svc_lock.lock().await;
+
+        self.metrics.record_slo_rollback(&event.service);
 
         let _ = self.events.emit(
             &event.service,
@@ -2542,7 +3033,54 @@ impl Orchestrator {
         if let Some(svc) = stored_svc {
             let _ = self.store.upsert_service(&svc);
         }
-        self.rebuild_routing_snapshot();
+        self.rebuild_service_routing_snapshot(&event.service);
+
+        if let Some(ref otlp) = self.otlp {
+            otlp.emit_span(OtlpSpan::finished(
+                "slo_rollback",
+                rollback_start_ns,
+                now_unix_nanos(),
+                vec![
+                    (
+                        "sluice.service".to_owned(),
+                        OtlpAttrValue::String(event.service.clone()),
+                    ),
+                    (
+                        "sluice.canary_revision".to_owned(),
+                        OtlpAttrValue::String(event.canary_revision.clone()),
+                    ),
+                    (
+                        "sluice.fallback_revision".to_owned(),
+                        OtlpAttrValue::String(event.fallback_revision.clone()),
+                    ),
+                    (
+                        "sluice.reason".to_owned(),
+                        OtlpAttrValue::String(format!("{:?}", event.reason)),
+                    ),
+                    (
+                        "sluice.error_ratio".to_owned(),
+                        OtlpAttrValue::Double(event.snapshot.error_ratio),
+                    ),
+                    (
+                        "sluice.total_samples".to_owned(),
+                        OtlpAttrValue::Int(event.snapshot.total_samples as i64),
+                    ),
+                    (
+                        "sluice.p99_latency_us".to_owned(),
+                        OtlpAttrValue::Int(event.snapshot.p99_latency_us as i64),
+                    ),
+                    (
+                        "sluice.drained_replicas".to_owned(),
+                        OtlpAttrValue::Int(drained.len() as i64),
+                    ),
+                    (
+                        "sluice.trigger".to_owned(),
+                        OtlpAttrValue::String("slo_circuit_breaker".to_owned()),
+                    ),
+                ],
+                OtlpSpanStatus::Ok,
+            ));
+        }
 
         let _ = self.events.emit(
             &event.service,
@@ -2602,7 +3140,7 @@ impl Orchestrator {
                     .await?;
                     if let Err(err) = self.backend.hibernate_machine(&rep.id).await {
                         rep.set_phase(ReplicaPhase::Healthy);
-                        self.rebuild_routing_snapshot();
+                        self.rebuild_service_routing_snapshot(service_name);
                         return Err(err);
                     }
                     wait_for_machine_phase(
@@ -2630,7 +3168,7 @@ impl Orchestrator {
             }
         }
 
-        self.rebuild_routing_snapshot();
+        self.rebuild_service_routing_snapshot(service_name);
         Ok(HibernateResponse {
             service: service_name.to_owned(),
             hibernated_machines: hibernated,
@@ -2793,7 +3331,7 @@ impl Orchestrator {
                     rt.last_activity_at = Instant::now();
                 }
             }
-            self.rebuild_routing_snapshot();
+            self.rebuild_service_routing_snapshot(service_name);
             if promoted_healthy || rep.phase() == ReplicaPhase::Healthy {
                 hold_gate.notify_ready();
                 self.readiness_notify.notify_waiters();
@@ -2867,6 +3405,7 @@ impl Orchestrator {
             .autoscaler
             .semaphore_for(service_name, spec.scale.max_concurrent_forks);
 
+        let burst_start_ns = now_unix_nanos();
         let mut handles = Vec::with_capacity(requested);
         for idx in 0..requested {
             let sem = Arc::clone(&sem);
@@ -3061,7 +3600,51 @@ impl Orchestrator {
             return Err(err);
         }
 
-        self.rebuild_routing_snapshot();
+        self.metrics
+            .record_burst_forks(service_name, results.len() as u64);
+        if let Some(ref otlp) = self.otlp {
+            let burst_end_ns = now_unix_nanos();
+            for fork_res in &results {
+                otlp.emit_span(OtlpSpan::finished(
+                    "burst_fork",
+                    burst_start_ns,
+                    burst_end_ns,
+                    vec![
+                        (
+                            "sluice.service".to_owned(),
+                            OtlpAttrValue::String(service_name.to_owned()),
+                        ),
+                        (
+                            "sluice.point_id".to_owned(),
+                            OtlpAttrValue::String(golden_point_id.clone()),
+                        ),
+                        (
+                            "sluice.machine_id".to_owned(),
+                            OtlpAttrValue::String(fork_res.machine_id.clone()),
+                        ),
+                        (
+                            "sluice.revision".to_owned(),
+                            OtlpAttrValue::String(active_revision.clone()),
+                        ),
+                        (
+                            "sluice.fork_ms".to_owned(),
+                            OtlpAttrValue::Int(fork_res.fork_ms as i64),
+                        ),
+                        (
+                            "sluice.disk_bank_hit".to_owned(),
+                            OtlpAttrValue::Bool(fork_res.disk_bank_hit),
+                        ),
+                        (
+                            "sluice.used_inline_fallback".to_owned(),
+                            OtlpAttrValue::Bool(fork_res.used_inline_fallback),
+                        ),
+                    ],
+                    OtlpSpanStatus::Ok,
+                ));
+            }
+        }
+
+        self.rebuild_service_routing_snapshot(service_name);
         if self.config.auto_promote_on_running || any_promoted_healthy {
             hold_gate.notify_ready();
             self.readiness_notify.notify_waiters();

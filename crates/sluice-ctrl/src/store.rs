@@ -743,6 +743,72 @@ impl StateStore {
         }
         Ok(out)
     }
+
+    /// Returns the most recent `limit` receipt events in ascending `seq` order.
+    pub fn list_recent_events(
+        &self,
+        service_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        let conn = self.lock();
+        let limit = limit.clamp(1, 2_000) as i64;
+
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        };
+
+        let raw = if let Some(svc) = service_filter {
+            let mut stmt = conn.prepare(
+                "
+                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                FROM (
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events WHERE service = ?1
+                    ORDER BY seq DESC LIMIT ?2
+                ) ORDER BY seq ASC
+                ",
+            )?;
+            let iter = stmt.query_map(params![svc, limit], map_row)?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "
+                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                FROM (
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events
+                    ORDER BY seq DESC LIMIT ?1
+                ) ORDER BY seq ASC
+                ",
+            )?;
+            let iter = stmt.query_map(params![limit], map_row)?;
+            iter.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut out = Vec::with_capacity(raw.len());
+        for (seq, timestamp_ms, service, kind_str, machine_id, revision_id, detail_json) in raw {
+            let kind: ReceiptEventKind = serde_json::from_str(&format!("\"{kind_str}\""))?;
+            let detail: serde_json::Value = serde_json::from_str(&detail_json)?;
+            out.push(ReceiptEvent {
+                seq: seq.max(0) as u64,
+                timestamp_ms: timestamp_ms.max(0) as u64,
+                service,
+                kind,
+                machine_id,
+                revision_id,
+                detail,
+            });
+        }
+        Ok(out)
+    }
 }
 
 fn transport_to_str(t: TransportMode) -> &'static str {

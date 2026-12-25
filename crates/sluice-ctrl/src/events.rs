@@ -65,4 +65,12 @@ impl EventBus {
     ) -> Result<Vec<ReceiptEvent>, CtrlError> {
         self.store.list_events(after_seq, service_filter, limit)
     }
+
+    pub fn list_recent_events(
+        &self,
+        service_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.store.list_recent_events(service_filter, limit)
+    }
 }

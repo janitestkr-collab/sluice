@@ -21,8 +21,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::error::CtrlError;
 use crate::orchestrator::{
-    BurstRequest, CanaryRequest, CutoverRequest, DeployRequest, Orchestrator, RollbackRequest,
-    VerifyPointRequest,
+    BurstRequest, CanaryRequest, CutoverBatchRequest, CutoverRequest, DeployRequest, Orchestrator,
+    RollbackRequest, VerifyPointRequest,
 };
 
 pub const DEFAULT_API_LISTEN_ADDR: &str = "127.0.0.1:9480";
@@ -47,6 +47,7 @@ pub struct EventsQuery {
     pub after: Option<u64>,
     pub limit: Option<usize>,
     pub service: Option<String>,
+    pub tail: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -193,7 +194,9 @@ pub fn build_router_with_origins(
         ]);
 
     Router::new()
+        .route("/metrics", get(get_metrics))
         .route("/v1/health", get(get_health))
+        .route("/v1/cutover-batch", post(post_cutover_batch))
         .route("/v1/services", get(list_services))
         .route("/v1/services/{name}", get(get_service).put(put_service))
         .route("/v1/services/{name}/deploy", post(post_deploy))
@@ -209,6 +212,39 @@ pub fn build_router_with_origins(
         .route("/v1/stream", get(get_event_stream))
         .layer(cors)
         .with_state(state)
+}
+
+async fn get_metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
+        return resp;
+    }
+    let wants_openmetrics = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/openmetrics-text"));
+    let body = state
+        .orchestrator
+        .render_prometheus_metrics(wants_openmetrics);
+    let content_type = if wants_openmetrics {
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    } else {
+        "text/plain; version=0.0.4; charset=utf-8"
+    };
+    (StatusCode::OK, [(CONTENT_TYPE, content_type)], body).into_response()
+}
+
+async fn post_cutover_batch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<CutoverBatchRequest>,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
+        return resp;
+    }
+    match state.orchestrator.cutover_batch(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => ctrl_error_response(err),
+    }
 }
 
 async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -405,10 +441,16 @@ async fn get_events(
         return resp;
     }
     let limit = q.limit.unwrap_or(200);
-    match state
-        .orchestrator
-        .list_events(q.after, q.service.as_deref(), limit)
-    {
+    let result = if q.tail.unwrap_or(false) && q.after.is_none() {
+        state
+            .orchestrator
+            .list_recent_events(q.service.as_deref(), limit)
+    } else {
+        state
+            .orchestrator
+            .list_events(q.after, q.service.as_deref(), limit)
+    };
+    match result {
         Ok(events) => (StatusCode::OK, Json(json!({ "events": events }))).into_response(),
         Err(err) => ctrl_error_response(err),
     }

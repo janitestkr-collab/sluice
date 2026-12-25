@@ -9,6 +9,7 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sluice_proto::pb::virtax::cluster::Placed;
@@ -25,6 +26,9 @@ use crate::backend::{
 };
 use crate::error::CtrlError;
 use crate::events::{EventBus, now_unix_ms};
+use crate::metrics::{
+    MetricsRegistry, OtlpAttrValue, OtlpExporter, OtlpSpan, OtlpSpanStatus, now_unix_nanos,
+};
 use crate::store::{StateStore, StoredDiskBankEntry, StoredPoint};
 
 /// Default post-boot settle delay before capturing a golden Point.
@@ -75,6 +79,9 @@ impl DrillReadinessProbe for RunningPhaseDrillProbe {
 pub struct L7HealthDrillProbe {
     pub overall_timeout: Duration,
 }
+
+/// Alias emphasizing live L7 HTTP/`grpc.health.v1`/TCP dry-boot restore-drill verification.
+pub type LiveL7DrillProbe = L7HealthDrillProbe;
 
 impl Default for L7HealthDrillProbe {
     fn default() -> Self {
@@ -201,6 +208,68 @@ async fn open_probe_stream(
     }
 }
 
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct GrpcHealthCheckRequest {
+    #[prost(string, tag = "1")]
+    service: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct GrpcHealthCheckResponse {
+    #[prost(int32, tag = "1")]
+    status: i32,
+}
+
+const GRPC_HEALTH_STATUS_UNKNOWN: i32 = 0;
+const GRPC_HEALTH_STATUS_SERVING: i32 = 1;
+const GRPC_HEALTH_STATUS_NOT_SERVING: i32 = 2;
+const GRPC_HEALTH_STATUS_SERVICE_UNKNOWN: i32 = 3;
+
+fn encode_grpc_frame(msg: &impl prost::Message) -> Bytes {
+    let payload = msg.encode_to_vec();
+    let mut framed = Vec::with_capacity(5 + payload.len());
+    framed.push(0u8);
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    Bytes::from(framed)
+}
+
+fn decode_grpc_health_response(body: &[u8]) -> Result<i32, String> {
+    if body.len() < 5 {
+        return Err(format!(
+            "grpc.health.v1.Health/Check returned truncated gRPC frame ({} bytes)",
+            body.len()
+        ));
+    }
+    if body[0] != 0 {
+        return Err(format!(
+            "grpc.health.v1.Health/Check returned unsupported compressed flag {}",
+            body[0]
+        ));
+    }
+    let msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+    if body.len() < 5 + msg_len {
+        return Err(format!(
+            "grpc.health.v1.Health/Check frame length mismatch (expected {}, got {})",
+            5 + msg_len,
+            body.len()
+        ));
+    }
+    let decoded = GrpcHealthCheckResponse::decode(&body[5..5 + msg_len])
+        .map_err(|e| format!("failed to decode grpc.health.v1.HealthCheckResponse: {e}"))?;
+    Ok(decoded.status)
+}
+
+fn grpc_serving_status_name(status: i32) -> &'static str {
+    match status {
+        GRPC_HEALTH_STATUS_UNKNOWN => "UNKNOWN",
+        GRPC_HEALTH_STATUS_SERVING => "SERVING",
+        GRPC_HEALTH_STATUS_NOT_SERVING => "NOT_SERVING",
+        GRPC_HEALTH_STATUS_SERVICE_UNKNOWN => "SERVICE_UNKNOWN",
+        _ => "INVALID",
+    }
+}
+
 /// Executes a single L7/L4 health probe (`ProbeKind::Http`, `ProbeKind::Grpc`, or `ProbeKind::Tcp`).
 pub async fn execute_l7_health_probe(
     addr: SocketAddr,
@@ -249,6 +318,10 @@ pub async fn execute_l7_health_probe(
                 let conn_task = tokio::spawn(async move {
                     let _ = conn.await;
                 });
+                sender
+                    .ready()
+                    .await
+                    .map_err(|e| format!("http1 ready {addr}: {e}"))?;
                 let req = Request::builder()
                     .method(Method::GET)
                     .uri(&path)
@@ -275,12 +348,29 @@ pub async fn execute_l7_health_probe(
         }
         ProbeKind::Grpc { service } => {
             let trimmed = service.trim().trim_start_matches('/');
-            let rpc_path = if trimmed.contains('/') {
-                format!("/{trimmed}")
-            } else if trimmed == "sluice.probe.Probe" {
-                "/sluice.probe.Probe/Status".to_owned()
+            let (rpc_path, is_std_health_check, health_service_name) =
+                if trimmed == "sluice.probe.Probe" {
+                    ("/sluice.probe.Probe/Status".to_owned(), false, String::new())
+                } else if trimmed == "grpc.health.v1.Health/Check"
+                    || trimmed == "grpc.health.v1.Health"
+                    || trimmed.is_empty()
+                {
+                    ("/grpc.health.v1.Health/Check".to_owned(), true, String::new())
+                } else if trimmed.contains('/') {
+                    (format!("/{trimmed}"), false, String::new())
+                } else {
+                    (
+                        "/grpc.health.v1.Health/Check".to_owned(),
+                        true,
+                        trimmed.to_owned(),
+                    )
+                };
+            let request_frame = if is_std_health_check {
+                encode_grpc_frame(&GrpcHealthCheckRequest {
+                    service: health_service_name,
+                })
             } else {
-                "/grpc.health.v1.Health/Check".to_owned()
+                Bytes::from_static(&[0u8, 0, 0, 0, 0])
             };
             let fut = async move {
                 let stream = open_probe_stream(
@@ -299,13 +389,17 @@ pub async fn execute_l7_health_probe(
                 let conn_task = tokio::spawn(async move {
                     let _ = conn.await;
                 });
+                sender
+                    .ready()
+                    .await
+                    .map_err(|e| format!("grpc h2c ready {addr}: {e}"))?;
                 let req = Request::builder()
                     .method(Method::POST)
                     .version(Version::HTTP_2)
                     .uri(format!("http://{addr}{rpc_path}"))
                     .header(http::header::CONTENT_TYPE, "application/grpc")
                     .header(http::header::TE, "trailers")
-                    .body(Full::new(Bytes::from_static(&[0u8, 0, 0, 0, 0])))
+                    .body(Full::new(request_frame))
                     .map_err(|e| format!("build grpc probe request: {e}"))?;
                 let resp = sender
                     .send_request(req)
@@ -315,6 +409,11 @@ pub async fn execute_l7_health_probe(
                 let header_grpc_status = resp
                     .headers()
                     .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let header_grpc_message = resp
+                    .headers()
+                    .get("grpc-message")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
                 let collected = resp
@@ -327,10 +426,53 @@ pub async fn execute_l7_health_probe(
                     .and_then(|t| t.get("grpc-status"))
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+                let trailer_grpc_message = collected
+                    .trailers()
+                    .and_then(|t| t.get("grpc-message"))
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body_bytes = collected.to_bytes();
                 conn_task.abort();
 
                 let grpc_code = trailer_grpc_status.or(header_grpc_status);
-                if status == StatusCode::OK && grpc_code.as_deref().is_none_or(|c| c == "0") {
+                let grpc_msg = trailer_grpc_message.or(header_grpc_message);
+
+                if status != StatusCode::OK {
+                    return Err(format!(
+                        "gRPC {rpc_path} returned HTTP {} (grpc-status={grpc_code:?})",
+                        status.as_u16()
+                    ));
+                }
+
+                if is_std_health_check {
+                    match grpc_code.as_deref() {
+                        Some("0") => {}
+                        Some(code) => {
+                            return Err(format!(
+                                "gRPC {rpc_path} failed with grpc-status={code}{}",
+                                grpc_msg
+                                    .as_deref()
+                                    .map(|m| format!(" ({m})"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "gRPC {rpc_path} missing grpc-status header/trailer"
+                            ));
+                        }
+                    }
+
+                    let serving_status = decode_grpc_health_response(&body_bytes)?;
+                    if serving_status == GRPC_HEALTH_STATUS_SERVING {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "gRPC {rpc_path} reported {} (status={serving_status}), expected SERVING",
+                            grpc_serving_status_name(serving_status)
+                        ))
+                    }
+                } else if grpc_code.as_deref().is_none_or(|c| c == "0") {
                     Ok(())
                 } else {
                     Err(format!(
@@ -853,6 +995,8 @@ pub struct PointManager {
     budget_guard: PoolBudgetGuard,
     drill_probe: Arc<dyn DrillReadinessProbe>,
     settle_delay: Duration,
+    metrics: Option<Arc<MetricsRegistry>>,
+    otlp: Option<Arc<OtlpExporter>>,
 }
 
 impl std::fmt::Debug for PointManager {
@@ -882,7 +1026,19 @@ impl PointManager {
             budget_guard,
             drill_probe,
             settle_delay,
+            metrics: None,
+            otlp: None,
         }
+    }
+
+    pub fn with_observability(
+        mut self,
+        metrics: Arc<MetricsRegistry>,
+        otlp: Option<Arc<OtlpExporter>>,
+    ) -> Self {
+        self.metrics = Some(metrics);
+        self.otlp = otlp;
+        self
     }
 
     pub fn settle_delay(&self) -> Duration {
@@ -1049,30 +1205,20 @@ impl PointManager {
         revision_id: &str,
     ) -> RestoreDrillReport {
         let started = Instant::now();
+        let start_ns = now_unix_nanos();
         let frozen_disk = match point.disks.first() {
             Some(d) if point.ready && point.failed.is_none() => d.disk.clone(),
             _ => {
                 let reason = "point is not ready or missing frozen disk".to_owned();
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                let _ = self.events.emit(
-                    &spec.name,
-                    ReceiptEventKind::RestoreDrillFailed,
+                return self.finish_drill_failure(
+                    spec,
+                    &point.id,
+                    revision_id,
                     None,
-                    Some(revision_id.to_owned()),
-                    json!({
-                        "point_id": point.id,
-                        "elapsed_ms": elapsed_ms,
-                        "reason": reason,
-                    }),
+                    started,
+                    start_ns,
+                    reason,
                 );
-                return RestoreDrillReport {
-                    service: spec.name.clone(),
-                    point_id: point.id.clone(),
-                    passed: false,
-                    drill_machine_id: None,
-                    elapsed_ms,
-                    error: Some(reason),
-                };
             }
         };
 
@@ -1103,6 +1249,7 @@ impl PointManager {
                         revision_id,
                         None,
                         started,
+                        start_ns,
                         err.to_string(),
                     );
                 }
@@ -1114,6 +1261,7 @@ impl PointManager {
                     revision_id,
                     None,
                     started,
+                    start_ns,
                     err.to_string(),
                 );
             }
@@ -1151,6 +1299,7 @@ impl PointManager {
                     revision_id,
                     None,
                     started,
+                    start_ns,
                     err.to_string(),
                 );
             }
@@ -1176,9 +1325,23 @@ impl PointManager {
         }
         let _ = self.backend.remove_disk(&scratch_disk).await;
 
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let elapsed = started.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
         match drill_outcome {
             Ok(()) => {
+                if let Some(ref metrics) = self.metrics {
+                    metrics.record_restore_drill(&spec.name, true, elapsed);
+                }
+                self.emit_drill_otlp_span(
+                    spec,
+                    &point.id,
+                    revision_id,
+                    Some(&drill_vm.id),
+                    start_ns,
+                    elapsed_ms,
+                    true,
+                    None,
+                );
                 let _ = self.events.emit(
                     &spec.name,
                     ReceiptEventKind::RestoreDrillPassed,
@@ -1204,11 +1367,75 @@ impl PointManager {
                 revision_id,
                 Some(drill_vm.id),
                 started,
+                start_ns,
                 reason,
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_drill_otlp_span(
+        &self,
+        spec: &ServiceSpec,
+        point_id: &str,
+        revision_id: &str,
+        drill_machine_id: Option<&str>,
+        start_ns: u64,
+        elapsed_ms: u64,
+        passed: bool,
+        error: Option<&str>,
+    ) {
+        let Some(ref otlp) = self.otlp else {
+            return;
+        };
+        let probe_kind = match &spec.health_probe.probe {
+            ProbeKind::Http { .. } => "http",
+            ProbeKind::Grpc { .. } => "grpc",
+            ProbeKind::Tcp => "tcp",
+        };
+        let mut attrs = vec![
+            (
+                "sluice.service".to_owned(),
+                OtlpAttrValue::String(spec.name.clone()),
+            ),
+            (
+                "sluice.point_id".to_owned(),
+                OtlpAttrValue::String(point_id.to_owned()),
+            ),
+            (
+                "sluice.revision".to_owned(),
+                OtlpAttrValue::String(revision_id.to_owned()),
+            ),
+            (
+                "sluice.probe_kind".to_owned(),
+                OtlpAttrValue::String(probe_kind.to_owned()),
+            ),
+            ("sluice.passed".to_owned(), OtlpAttrValue::Bool(passed)),
+            (
+                "sluice.elapsed_ms".to_owned(),
+                OtlpAttrValue::Int(elapsed_ms as i64),
+            ),
+        ];
+        if let Some(mch) = drill_machine_id {
+            attrs.push((
+                "sluice.drill_machine_id".to_owned(),
+                OtlpAttrValue::String(mch.to_owned()),
+            ));
+        }
+        let status = match error {
+            Some(msg) => OtlpSpanStatus::Error(msg.to_owned()),
+            None => OtlpSpanStatus::Ok,
+        };
+        otlp.emit_span(OtlpSpan::finished(
+            "restore_drill",
+            start_ns,
+            now_unix_nanos(),
+            attrs,
+            status,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_drill_failure(
         &self,
         spec: &ServiceSpec,
@@ -1216,9 +1443,24 @@ impl PointManager {
         revision_id: &str,
         drill_machine_id: Option<String>,
         started: Instant,
+        start_ns: u64,
         reason: String,
     ) -> RestoreDrillReport {
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let elapsed = started.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        if let Some(ref metrics) = self.metrics {
+            metrics.record_restore_drill(&spec.name, false, elapsed);
+        }
+        self.emit_drill_otlp_span(
+            spec,
+            point_id,
+            revision_id,
+            drill_machine_id.as_deref(),
+            start_ns,
+            elapsed_ms,
+            false,
+            Some(&reason),
+        );
         let _ = self.events.emit(
             &spec.name,
             ReceiptEventKind::RestoreDrillFailed,

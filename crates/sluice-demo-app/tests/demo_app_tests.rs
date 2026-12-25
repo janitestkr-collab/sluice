@@ -7,6 +7,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use sluice_demo_app::pb::echo::EchoMessage;
 use sluice_demo_app::pb::echo::echo_client::EchoClient;
+use sluice_demo_app::pb::health::HealthCheckRequest;
+use sluice_demo_app::pb::health::health_check_response::ServingStatus;
+use sluice_demo_app::pb::health::health_client::HealthClient;
 use sluice_demo_app::{
     CowFixture, DEFAULT_COW_MIB, DemoAppConfig, PAGE_SIZE, parse_cli_args, start_demo_app,
     websocket_accept_key,
@@ -439,6 +442,97 @@ async fn serves_http1_h2c_grpc_bidi_websocket_fault_toggle_and_escape_probe_on_s
     .await;
     assert_eq!(blocked_status, StatusCode::OK);
     assert_eq!(blocked_json["blocked"], true);
+
+    app.shutdown();
+}
+
+#[tokio::test]
+async fn grpc_health_v1_check_and_watch_serve_status_and_admin_health_toggle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let restored_path = dir.path().join("restored");
+    let app = start_demo_app(DemoAppConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        cow_mib: 1,
+        revision: "v8-health".to_owned(),
+        machine_id: "mch_health_01".to_owned(),
+        restored_path,
+    })
+    .await
+    .expect("start demo app");
+    let addr = app.local_addr();
+    let endpoint = format!("http://{addr}");
+
+    let mut health = HealthClient::connect(endpoint)
+        .await
+        .expect("connect h2c HealthClient");
+
+    // Overall server health and known service names report SERVING.
+    for svc in ["", "sluice.echo.Echo", "sluice.probe.Probe"] {
+        let reply = health
+            .check(HealthCheckRequest {
+                service: svc.to_owned(),
+            })
+            .await
+            .expect("grpc.health.v1.Health/Check ok")
+            .into_inner();
+        assert_eq!(reply.status, ServingStatus::Serving as i32);
+    }
+
+    // Unknown service name returns gRPC NOT_FOUND per standard health checking protocol.
+    let err = health
+        .check(HealthCheckRequest {
+            service: "unknown.Service".to_owned(),
+        })
+        .await
+        .expect_err("unknown service must return NOT_FOUND");
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    // Toggle NOT_SERVING via /admin/health and confirm Check & Watch reflect NOT_SERVING.
+    let (h_status, _, h_json) = send_http(
+        addr,
+        Method::POST,
+        "/admin/health",
+        Some(br#"{"serving":false}"#.to_vec()),
+    )
+    .await;
+    assert_eq!(h_status, StatusCode::OK);
+    assert_eq!(h_json["serving"], false);
+    assert_eq!(h_json["grpc_status"], "NOT_SERVING");
+
+    let not_serving = health
+        .check(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("NOT_SERVING check ok")
+        .into_inner();
+    assert_eq!(not_serving.status, ServingStatus::NotServing as i32);
+
+    let mut watch_stream = health
+        .watch(HealthCheckRequest {
+            service: "sluice.echo.Echo".to_owned(),
+        })
+        .await
+        .expect("Watch stream ok")
+        .into_inner();
+    let first = watch_stream
+        .message()
+        .await
+        .expect("watch message ok")
+        .expect("initial watch status");
+    assert_eq!(first.status, ServingStatus::NotServing as i32);
+
+    // Restore SERVING via RunningDemoApp handle and re-verify.
+    app.set_serving(true);
+    assert!(app.is_serving());
+    let recovered = health
+        .check(HealthCheckRequest {
+            service: "sluice.echo.Echo".to_owned(),
+        })
+        .await
+        .expect("recovered Check ok")
+        .into_inner();
+    assert_eq!(recovered.status, ServingStatus::Serving as i32);
 
     app.shutdown();
 }

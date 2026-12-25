@@ -19,7 +19,11 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+prost.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sluice-proto.workspace = true
@@ -27,6 +31,7 @@ sluice-proxy.workspace = true
 sluice-sys.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true
 tonic.workspace = true
@@ -35,6 +40,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+sluice-demo-app.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 

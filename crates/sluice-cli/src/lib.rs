@@ -102,6 +102,12 @@ pub enum Command {
     Burst(BurstArgs),
     /// Inspect sluiced cluster health, service pools, replicas, and optional kernel telemetry.
     Status(StatusArgs),
+    /// Display a live operator table of services, revisions, in-flight/WS, HoldGate, SLO, and CoW/drops.
+    Top(TopArgs),
+    /// Dry-run declarative diff comparing a local ServiceSpec (.toml/.json) against the running cluster.
+    Diff(DiffArgs),
+    /// Show structured recent receipt events for a service (or _cluster).
+    Logs(LogsArgs),
     /// Execute a mandatory dry-boot restore drill against a Point.
     VerifyPoint(VerifyPointArgs),
     /// Run a concurrent HTTP benchmark against a service endpoint (optionally during cutover/burst).
@@ -388,6 +394,62 @@ pub struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct TopArgs {
+    /// Optional service name filter; omit to show all services.
+    pub service: Option<String>,
+
+    /// Continuously refresh the live operator table.
+    #[arg(long, short = 'w', default_value_t = false)]
+    pub watch: bool,
+
+    /// Refresh interval in milliseconds when --watch is enabled.
+    #[arg(long, default_value_t = 1_000)]
+    pub interval_ms: u64,
+
+    /// Number of table snapshots to collect (defaults to 1 unless --watch is set).
+    #[arg(long, short = 'n')]
+    pub iterations: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Path to a declarative ServiceSpec file (.toml or .json).
+    pub spec: PathBuf,
+
+    /// Return exit code 2 when differences are detected (0 when in sync).
+    #[arg(long, default_value_t = false)]
+    pub exit_code: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    /// Service name registered in sluiced (or _cluster for cluster-wide events).
+    pub service: String,
+
+    /// Maximum number of recent receipt events to return.
+    #[arg(long, short = 'n', default_value_t = 50)]
+    pub limit: usize,
+
+    /// Optional sequence cursor; return events strictly after this seq instead of tailing.
+    #[arg(long)]
+    pub after: Option<u64>,
+
+    /// Optional event kind filter (e.g. cutover_drained, restore_drill_passed).
+    #[arg(long)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffEntry {
+    pub path: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Value>,
+}
+
+#[derive(Debug, Args)]
 pub struct VerifyPointArgs {
     /// Service name registered in sluiced.
     pub service: String,
@@ -524,7 +586,7 @@ pub fn effective_timeout_secs(cli: &Cli) -> Result<u64, CliError> {
         return Ok(secs);
     }
     let is_readonly = match &cli.command {
-        Command::Status(_) => true,
+        Command::Status(_) | Command::Top(_) | Command::Diff(_) | Command::Logs(_) => true,
         Command::Up(up) => up.spec.is_none() && up.service.is_none(),
         _ => false,
     };
@@ -558,6 +620,9 @@ pub async fn execute_cli(cli: Cli) -> Result<CliOutput, CliError> {
         Command::Hibernate(args) => run_hibernate(&client, args, json_mode).await,
         Command::Burst(args) => run_burst(&client, args, json_mode).await,
         Command::Status(args) => run_status(&client, args, json_mode).await,
+        Command::Top(args) => run_top(&client, args, json_mode).await,
+        Command::Diff(args) => run_diff(&client, args, json_mode).await,
+        Command::Logs(args) => run_logs(&client, args, json_mode).await,
         Command::VerifyPoint(args) => run_verify_point(&client, args, json_mode).await,
         Command::Bench(args) => run_bench(&client, args, json_mode).await,
     }
@@ -974,6 +1039,511 @@ fn format_service_summary_line(out: &mut String, svc: &Value) {
         out,
         "  {name} rev={active} canary={canary_w}% replicas={replicas} golden={golden} disk_bank={bank}"
     );
+}
+
+async fn collect_top_snapshot(
+    client: &SluicedHttpClient,
+    service_filter: Option<&str>,
+) -> Result<(Value, String), CliError> {
+    let health: Value = client.get_json("/v1/health").await?;
+    let raw_services: Vec<Value> = if let Some(svc_name) = service_filter {
+        let path = format!("/v1/services/{}", encode_segment(svc_name));
+        vec![client.get_json::<Value>(&path).await?]
+    } else {
+        let resp: Value = client.get_json("/v1/services").await?;
+        resp.get("services")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let cow_res = client.get_json::<Value>("/v1/telemetry/cow").await;
+    let drops_res = client.get_json::<Value>("/v1/telemetry/drops").await;
+
+    let virtax_ver = health
+        .get("virtax_version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let uptime_s = health
+        .get("uptime_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        / 1_000;
+
+    let cow_summary = match &cow_res {
+        Ok(cow) => {
+            let bytes = cow
+                .get("in_memory_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("{:.1}MiB", (bytes as f64) / (1024.0 * 1024.0))
+        }
+        Err(_) => "n/a".to_owned(),
+    };
+
+    let drops_summary = match &drops_res {
+        Ok(drops) => {
+            let slot = |idx: usize| -> u64 {
+                drops
+                    .get("slots")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            format!(
+                "egress:{},node:{},spoofed:{},evicted:{}",
+                slot(9),
+                slot(19),
+                slot(4),
+                slot(21)
+            )
+        }
+        Err(_) => "n/a".to_owned(),
+    };
+
+    let mut rows_json = Vec::with_capacity(raw_services.len());
+    let mut human = String::new();
+    let _ = writeln!(
+        &mut human,
+        "SLUICE TOP  virtax={virtax_ver}  uptime={uptime_s}s  cow_ram={cow_summary}  drops={drops_summary}"
+    );
+    let _ = writeln!(
+        &mut human,
+        "{:<18} {:<16} {:<9} {:>9} {:>4} {:>11} {:>8} {:>7} {:>4}",
+        "SERVICE", "REV", "REPLICAS", "IN_FLIGHT", "WS", "HOLD(Q/503)", "SLO_ERR", "P99_MS", "BANK"
+    );
+
+    if raw_services.is_empty() {
+        human.push_str("(no services registered)\n");
+    } else {
+        for svc in &raw_services {
+            let name = svc.get("name").and_then(Value::as_str).unwrap_or("?");
+            let active_rev = svc
+                .get("active_revision")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let canary_rev = svc.get("canary_revision").and_then(Value::as_str);
+            let canary_w = svc
+                .get("canary_weight")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rev_display = match canary_rev {
+                Some(c) if canary_w > 0 => format!("{active_rev}(c:{canary_w}%{c})"),
+                _ => active_rev.to_owned(),
+            };
+
+            let replicas = svc
+                .get("replicas")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let total_replicas = replicas.len();
+            let mut healthy_replicas = 0usize;
+            let mut in_flight = 0u64;
+            let mut active_ws = 0u64;
+            for rep in replicas {
+                if rep.get("phase").and_then(Value::as_str) == Some("healthy") {
+                    healthy_replicas += 1;
+                }
+                in_flight += rep.get("in_flight").and_then(Value::as_u64).unwrap_or(0);
+                active_ws += rep.get("active_ws").and_then(Value::as_u64).unwrap_or(0);
+            }
+
+            let hg_queued = svc
+                .get("hold_gate")
+                .and_then(|h| h.get("held_count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let hg_503 = svc
+                .get("hold_gate")
+                .and_then(|h| h.get("overflow_rejections"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let slo_err = svc
+                .get("slo")
+                .and_then(|s| s.get("error_ratio"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let slo_p99_ms = svc
+                .get("slo")
+                .and_then(|s| s.get("p99_latency_ms"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let slo_samples = svc
+                .get("slo")
+                .and_then(|s| s.get("total_samples"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let bank = svc
+                .get("disk_bank_available")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            let rep_col = format!("{healthy_replicas}/{total_replicas}");
+            let hold_col = format!("{hg_queued}/{hg_503}");
+            let slo_col = format!("{:.2}%", slo_err * 100.0);
+            let p99_col = format!("{slo_p99_ms:.1}");
+            let _ = writeln!(
+                &mut human,
+                "{name:<18} {rev_display:<16} {rep_col:<9} {in_flight:>9} {active_ws:>4} {hold_col:>11} {slo_col:>8} {p99_col:>7} {bank:>4}"
+            );
+
+            rows_json.push(json!({
+                "service": name,
+                "active_revision": active_rev,
+                "canary_revision": canary_rev,
+                "canary_weight": canary_w,
+                "healthy_replicas": healthy_replicas,
+                "total_replicas": total_replicas,
+                "in_flight": in_flight,
+                "active_ws": active_ws,
+                "hold_gate_queued": hg_queued,
+                "hold_gate_rejected_503": hg_503,
+                "slo_error_ratio": slo_err,
+                "slo_p99_ms": slo_p99_ms,
+                "slo_total_samples": slo_samples,
+                "disk_bank_available": bank,
+            }));
+        }
+    }
+
+    let mut snap_obj = serde_json::Map::new();
+    snap_obj.insert("health".to_owned(), health);
+    snap_obj.insert("services".to_owned(), Value::Array(rows_json));
+    match cow_res {
+        Ok(cow) => {
+            snap_obj.insert("cow".to_owned(), cow);
+        }
+        Err(err) => {
+            snap_obj.insert("cow_error".to_owned(), json!(err.to_string()));
+        }
+    }
+    match drops_res {
+        Ok(drops) => {
+            snap_obj.insert("drops".to_owned(), drops);
+        }
+        Err(err) => {
+            snap_obj.insert("drops_error".to_owned(), json!(err.to_string()));
+        }
+    }
+
+    Ok((Value::Object(snap_obj), human.trim_end().to_owned()))
+}
+
+async fn run_top(
+    client: &SluicedHttpClient,
+    args: TopArgs,
+    json_mode: bool,
+) -> Result<CliOutput, CliError> {
+    if args.interval_ms < 50 {
+        return Err(CliError::InvalidArg(
+            "top --interval-ms must be >= 50".to_owned(),
+        ));
+    }
+    if args.iterations == Some(0) {
+        return Err(CliError::InvalidArg(
+            "top --iterations must be >= 1".to_owned(),
+        ));
+    }
+
+    let interval = Duration::from_millis(args.interval_ms);
+    if args.watch && args.iterations.is_none() {
+        loop {
+            let (payload, human) = collect_top_snapshot(client, args.service.as_deref()).await?;
+            if json_mode {
+                println!("{}", serde_json::to_string(&payload)?);
+            } else {
+                println!("{human}\n");
+            }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+        return Ok(CliOutput {
+            stdout: String::new(),
+            exit_code: 0,
+        });
+    }
+
+    let count = args.iterations.unwrap_or(1);
+    if count == 1 {
+        let (payload, human) = collect_top_snapshot(client, args.service.as_deref()).await?;
+        return format_output(json_mode, &payload, human, 0);
+    }
+
+    let mut payloads = Vec::with_capacity(count);
+    let mut frames = Vec::with_capacity(count);
+    for idx in 0..count {
+        let (payload, human) = collect_top_snapshot(client, args.service.as_deref()).await?;
+        payloads.push(payload);
+        frames.push(human);
+        if idx + 1 < count {
+            tokio::time::sleep(interval).await;
+        }
+    }
+    let combined = json!({ "snapshots": payloads });
+    format_output(json_mode, &combined, frames.join("\n\n"), 0)
+}
+
+fn compute_json_diff(prefix: &str, before: &Value, after: &Value, out: &mut Vec<DiffEntry>) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(b_map), Value::Object(a_map)) => {
+            let mut keys: Vec<&String> = b_map.keys().chain(a_map.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                match (b_map.get(key), a_map.get(key)) {
+                    (Some(bv), Some(av)) => compute_json_diff(&path, bv, av, out),
+                    (Some(bv), None) => out.push(DiffEntry {
+                        path,
+                        kind: "removed".to_owned(),
+                        before: Some(bv.clone()),
+                        after: None,
+                    }),
+                    (None, Some(av)) => out.push(DiffEntry {
+                        path,
+                        kind: "added".to_owned(),
+                        before: None,
+                        after: Some(av.clone()),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => {
+            let path = if prefix.is_empty() {
+                "<root>".to_owned()
+            } else {
+                prefix.to_owned()
+            };
+            out.push(DiffEntry {
+                path,
+                kind: "changed".to_owned(),
+                before: Some(before.clone()),
+                after: Some(after.clone()),
+            });
+        }
+    }
+}
+
+fn flatten_added_entries(prefix: &str, value: &Value, out: &mut Vec<DiffEntry>) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if let Some(child) = map.get(key) {
+                    flatten_added_entries(&path, child, out);
+                }
+            }
+        }
+        _ => out.push(DiffEntry {
+            path: prefix.to_owned(),
+            kind: "added".to_owned(),
+            before: None,
+            after: Some(value.clone()),
+        }),
+    }
+}
+
+async fn run_diff(
+    client: &SluicedHttpClient,
+    args: DiffArgs,
+    json_mode: bool,
+) -> Result<CliOutput, CliError> {
+    let raw = std::fs::read_to_string(&args.spec).map_err(|source| CliError::ReadSpec {
+        path: args.spec.display().to_string(),
+        source,
+    })?;
+    let ext = args.spec.extension().and_then(|e| e.to_str());
+    let desired = parse_service_spec_str(&raw, ext)?;
+    let desired_val = serde_json::to_value(&desired)?;
+
+    let path = format!("/v1/services/{}", encode_segment(&desired.name));
+    let (action, changes) = match client.get_json::<Value>(&path).await {
+        Ok(running) => {
+            let running_spec = running.get("spec").cloned().unwrap_or(Value::Null);
+            let mut entries = Vec::new();
+            compute_json_diff("", &running_spec, &desired_val, &mut entries);
+            let act = if entries.is_empty() {
+                "unchanged"
+            } else {
+                "update"
+            };
+            (act, entries)
+        }
+        Err(HttpClientError::ApiStatus { status: 404, .. }) => {
+            let mut entries = Vec::new();
+            flatten_added_entries("", &desired_val, &mut entries);
+            ("create", entries)
+        }
+        Err(err) => return Err(CliError::Http(err)),
+    };
+
+    let has_changes = !changes.is_empty();
+    let payload = json!({
+        "service": desired.name,
+        "action": action,
+        "has_changes": has_changes,
+        "changes": changes,
+    });
+
+    let mut human = String::new();
+    if !has_changes {
+        let _ = write!(
+            &mut human,
+            "diff service={}: no changes (in sync with running cluster)",
+            desired.name
+        );
+    } else {
+        let _ = writeln!(
+            &mut human,
+            "diff service={} (action={action}, changes={}):",
+            desired.name,
+            changes.len()
+        );
+        for entry in &changes {
+            match entry.kind.as_str() {
+                "added" => {
+                    let after = entry.after.as_ref().map_or_else(|| "null".to_owned(), Value::to_string);
+                    let _ = writeln!(&mut human, "  + {}: {after}", entry.path);
+                }
+                "removed" => {
+                    let before = entry.before.as_ref().map_or_else(|| "null".to_owned(), Value::to_string);
+                    let _ = writeln!(&mut human, "  - {}: {before}", entry.path);
+                }
+                _ => {
+                    let before = entry.before.as_ref().map_or_else(|| "null".to_owned(), Value::to_string);
+                    let after = entry.after.as_ref().map_or_else(|| "null".to_owned(), Value::to_string);
+                    let _ = writeln!(&mut human, "  ~ {}: {before} -> {after}", entry.path);
+                }
+            }
+        }
+    }
+
+    let exit_code = if args.exit_code && has_changes { 2 } else { 0 };
+    format_output(json_mode, &payload, human.trim_end().to_owned(), exit_code)
+}
+
+fn format_unix_ms_rfc3339(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1_000) as i64;
+    let ms = ts_ms % 1_000;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
+}
+
+async fn run_logs(
+    client: &SluicedHttpClient,
+    args: LogsArgs,
+    json_mode: bool,
+) -> Result<CliOutput, CliError> {
+    if args.limit == 0 {
+        return Err(CliError::InvalidArg(
+            "logs --limit must be >= 1".to_owned(),
+        ));
+    }
+    let mut query = format!(
+        "/v1/events?service={}&limit={}",
+        encode_segment(&args.service),
+        args.limit
+    );
+    if let Some(after_seq) = args.after {
+        let _ = write!(&mut query, "&after={after_seq}");
+    } else {
+        query.push_str("&tail=true");
+    }
+
+    let resp: Value = client.get_json(&query).await?;
+    let mut events = resp
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(ref kind_filter) = args.kind {
+        let want = kind_filter.trim();
+        if !want.is_empty() {
+            events.retain(|ev| {
+                ev.get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case(want))
+            });
+        }
+    }
+
+    let payload = json!({
+        "service": args.service,
+        "count": events.len(),
+        "events": events,
+    });
+
+    let mut human = String::new();
+    if events.is_empty() {
+        let _ = write!(&mut human, "logs service={}: (no events)", args.service);
+    } else {
+        for ev in &events {
+            let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let ts = ev.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0);
+            let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+            let svc = ev
+                .get("service")
+                .and_then(Value::as_str)
+                .unwrap_or(&args.service);
+            let rev = ev
+                .get("revision_id")
+                .and_then(Value::as_str)
+                .map(|r| format!(" rev={r}"))
+                .unwrap_or_default();
+            let mch = ev
+                .get("machine_id")
+                .and_then(Value::as_str)
+                .map(|m| format!(" mch={m}"))
+                .unwrap_or_default();
+            let detail = ev
+                .get("detail")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "{}".to_owned());
+            let _ = writeln!(
+                &mut human,
+                "#{seq:<4} {}  {kind:<24} {svc}{rev}{mch}  {detail}",
+                format_unix_ms_rfc3339(ts)
+            );
+        }
+    }
+
+    format_output(json_mode, &payload, human.trim_end().to_owned(), 0)
 }
 
 async fn run_verify_point(
