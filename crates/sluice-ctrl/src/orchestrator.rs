@@ -474,6 +474,9 @@ impl Drop for ForkActivityGuard<'_> {
     }
 }
 
+const PENDING_READY_BEACON_TTL: Duration = Duration::from_secs(60);
+const PENDING_READY_BEACON_MAX_ENTRIES: usize = 2048;
+
 /// Core Sluice control-plane orchestrator coordinating Virtax VMs, Points, DiskBank,
 /// BurstAutoscaler, HoldGate wakes, verified beacons, SLO auto-rollback, and SQLite WAL state.
 pub struct Orchestrator {
@@ -488,6 +491,7 @@ pub struct Orchestrator {
     autoscaler: Arc<BurstAutoscaler>,
     config: OrchestratorConfig,
     services: Mutex<HashMap<String, ServiceRuntime>>,
+    pending_ready_beacons: Mutex<HashMap<String, Instant>>,
     service_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_wakes: Mutex<HashSet<String>>,
     wake_tx: mpsc::UnboundedSender<String>,
@@ -560,6 +564,7 @@ impl Orchestrator {
             autoscaler: Arc::new(BurstAutoscaler::new()),
             config,
             services: Mutex::new(HashMap::new()),
+            pending_ready_beacons: Mutex::new(HashMap::new()),
             service_locks: Mutex::new(HashMap::new()),
             in_flight_wakes: Mutex::new(HashSet::new()),
             wake_tx,
@@ -841,6 +846,34 @@ impl Orchestrator {
 
     fn lock_services(&self) -> std::sync::MutexGuard<'_, HashMap<String, ServiceRuntime>> {
         self.services.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record_pending_ready_beacon(&self, machine_id: String) {
+        let now = Instant::now();
+        let mut pending = self
+            .pending_ready_beacons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_READY_BEACON_TTL);
+        if pending.len() >= PENDING_READY_BEACON_MAX_ENTRIES && !pending.contains_key(&machine_id)
+            && let Some(oldest_key) = pending
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            pending.remove(&oldest_key);
+        }
+        pending.insert(machine_id, now);
+    }
+
+    fn take_pending_ready_beacon(&self, machine_id: &str) -> bool {
+        let now = Instant::now();
+        let mut pending = self
+            .pending_ready_beacons
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_READY_BEACON_TTL);
+        pending.remove(machine_id).is_some()
     }
 
     fn service_lock(&self, service_name: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1248,7 +1281,14 @@ impl Orchestrator {
             }
         }
         for disk in self.backend.list_disks(Some(true), managed_filter).await? {
-            if !valid_disks.contains(&disk.id) && self.backend.remove_disk(&disk.id).await.is_ok() {
+            let has_service_label = disk
+                .labels
+                .get(LABEL_SERVICE)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_service_label
+                && !valid_disks.contains(&disk.id)
+                && self.backend.remove_disk(&disk.id).await.is_ok()
+            {
                 let _ = self.store.delete_disk_bank_entry(&disk.id);
                 report.removed_orphan_disks.push(disk.id);
             }
@@ -1458,6 +1498,7 @@ impl Orchestrator {
     /// `SO_PEERCRED` UDS or HMAC loopback), promoting `Warming -> Healthy` and releasing `HoldGate`.
     pub fn process_beacon(&self, event: BeaconEvent) -> Result<bool, CtrlError> {
         let mut promoted = false;
+        let mut cached_pending = false;
         let mut matched_service: Option<String> = None;
         let mut matched_revision: Option<String> = None;
         let mut matched_role: Option<String> = None;
@@ -1479,6 +1520,10 @@ impl Orchestrator {
                     break;
                 }
             }
+            if matched_service.is_none() && event.app_ready {
+                self.record_pending_ready_beacon(event.machine_id.clone());
+                cached_pending = true;
+            }
         }
 
         let service_for_event = matched_service
@@ -1498,6 +1543,7 @@ impl Orchestrator {
                 "restored_seq": event.restored_seq,
                 "restored_why": event.restored_why,
                 "promoted": promoted,
+                "cached_pending": cached_pending,
             }),
         );
 
@@ -1853,6 +1899,8 @@ impl Orchestrator {
                 created_at_ms: now_unix_ms(),
             })?;
 
+            let mut promoted_from_pending = false;
+            let mut hold_gate_to_notify: Option<Arc<HoldGate>> = None;
             {
                 let mut services = self.lock_services();
                 if let Some(rt) = services.get_mut(service_name) {
@@ -1873,6 +1921,13 @@ impl Orchestrator {
                     if guest_service.is_some() {
                         rt.guest_service = resolved_guest_svc.clone();
                     }
+                    if replica.phase() == ReplicaPhase::Warming
+                        && self.take_pending_ready_beacon(&placed.id)
+                    {
+                        replica.set_phase(ReplicaPhase::Healthy);
+                        promoted_from_pending = true;
+                        hold_gate_to_notify = Some(Arc::clone(&rt.hold_gate));
+                    }
                     rt.last_activity_at = Instant::now();
                     rt.replicas.insert(placed.id.clone(), Arc::clone(&replica));
                     rt.replica_roles.insert(placed.id.clone(), role.to_owned());
@@ -1880,6 +1935,15 @@ impl Orchestrator {
                         .insert(placed.id.clone(), origin_point);
                     rt.replica_boot_disks.insert(placed.id.clone(), boot_disk);
                 }
+            }
+
+            if promoted_from_pending {
+                self.store
+                    .update_replica_phase(&placed.id, ReplicaPhase::Healthy)?;
+                if let Some(hg) = hold_gate_to_notify {
+                    hg.notify_ready();
+                }
+                self.readiness_notify.notify_waiters();
             }
 
             created.push(replica);
@@ -2536,8 +2600,19 @@ impl Orchestrator {
                         Duration::from_secs(15),
                     )
                     .await?;
+                    if let Err(err) = self.backend.hibernate_machine(&rep.id).await {
+                        rep.set_phase(ReplicaPhase::Healthy);
+                        self.rebuild_routing_snapshot();
+                        return Err(err);
+                    }
+                    wait_for_machine_phase(
+                        self.backend.as_ref(),
+                        &rep.id,
+                        Phase::Hibernated,
+                        Duration::from_secs(30),
+                    )
+                    .await?;
                     rep.set_phase(ReplicaPhase::Hibernated);
-                    self.backend.hibernate_machine(&rep.id).await?;
                     self.store
                         .update_replica_phase(&rep.id, ReplicaPhase::Hibernated)?;
                     hibernated.push(rep.id.clone());
@@ -2658,21 +2733,60 @@ impl Orchestrator {
         if let Some(rep) = hibernated_replica {
             let svc_lock = self.service_lock(service_name);
             let _svc_guard = svc_lock.lock().await;
-            self.backend.wake_machine(&rep.id).await?;
-            let _ = wait_for_machine_phase(
+            match rep.phase() {
+                ReplicaPhase::Healthy => {
+                    hold_gate.notify_ready();
+                    return Ok(());
+                }
+                ReplicaPhase::Hibernated => {}
+                _ => return Ok(()),
+            }
+
+            // Transition Hibernated -> Warming BEFORE Machine.Wake so an AfterWake
+            // beacon arriving before Virtax reports Phase::Running promotes immediately.
+            rep.set_phase(ReplicaPhase::Warming);
+            let _ = self
+                .store
+                .update_replica_phase(&rep.id, ReplicaPhase::Warming);
+
+            if let Err(err) = self.backend.wake_machine(&rep.id).await {
+                if rep.phase() == ReplicaPhase::Warming {
+                    rep.set_phase(ReplicaPhase::Hibernated);
+                    let _ = self
+                        .store
+                        .update_replica_phase(&rep.id, ReplicaPhase::Hibernated);
+                }
+                return Err(err);
+            }
+
+            if let Err(err) = wait_for_machine_phase(
                 self.backend.as_ref(),
                 &rep.id,
                 Phase::Running,
                 Duration::from_secs(30),
             )
-            .await?;
-            let next_phase = if self.config.auto_promote_on_running {
-                ReplicaPhase::Healthy
-            } else {
-                ReplicaPhase::Warming
-            };
-            rep.set_phase(next_phase);
-            self.store.update_replica_phase(&rep.id, next_phase)?;
+            .await
+            {
+                if rep.phase() == ReplicaPhase::Warming {
+                    rep.set_phase(ReplicaPhase::Hibernated);
+                    let _ = self
+                        .store
+                        .update_replica_phase(&rep.id, ReplicaPhase::Hibernated);
+                }
+                return Err(err);
+            }
+
+            // Never overwrite Healthy back to Warming if an AfterWake beacon already
+            // promoted this replica before Phase::Running settled.
+            let promoted_healthy =
+                rep.phase() == ReplicaPhase::Healthy || self.config.auto_promote_on_running;
+            if promoted_healthy {
+                if rep.phase() != ReplicaPhase::Healthy {
+                    rep.set_phase(ReplicaPhase::Healthy);
+                }
+                self.store
+                    .update_replica_phase(&rep.id, ReplicaPhase::Healthy)?;
+            }
             {
                 let mut services = self.lock_services();
                 if let Some(rt) = services.get_mut(service_name) {
@@ -2680,8 +2794,9 @@ impl Orchestrator {
                 }
             }
             self.rebuild_routing_snapshot();
-            if next_phase == ReplicaPhase::Healthy {
+            if promoted_healthy || rep.phase() == ReplicaPhase::Healthy {
                 hold_gate.notify_ready();
+                self.readiness_notify.notify_waiters();
             }
             return Ok(());
         }
@@ -2811,6 +2926,7 @@ impl Orchestrator {
 
         let mut results = Vec::with_capacity(requested);
         let mut created_replicas = Vec::with_capacity(requested);
+        let mut any_promoted_healthy = false;
         let mut first_err: Option<CtrlError> = None;
 
         for handle in handles {
@@ -2865,9 +2981,16 @@ impl Orchestrator {
                         created_at_ms: now_unix_ms(),
                     })?;
 
+                    let mut promoted_from_pending = false;
                     {
                         let mut services = self.lock_services();
                         if let Some(rt) = services.get_mut(service_name) {
+                            if replica.phase() == ReplicaPhase::Warming
+                                && self.take_pending_ready_beacon(&fork.placed.id)
+                            {
+                                replica.set_phase(ReplicaPhase::Healthy);
+                                promoted_from_pending = true;
+                            }
                             rt.replicas
                                 .insert(fork.placed.id.clone(), Arc::clone(&replica));
                             rt.replica_roles
@@ -2879,7 +3002,19 @@ impl Orchestrator {
                         }
                     }
 
-                    if initial_phase == ReplicaPhase::Healthy {
+                    if promoted_from_pending {
+                        self.store
+                            .update_replica_phase(&fork.placed.id, ReplicaPhase::Healthy)?;
+                    }
+
+                    let observed_phase = replica.phase();
+                    if observed_phase == ReplicaPhase::Healthy {
+                        any_promoted_healthy = true;
+                        let promoted_via = if promoted_from_pending {
+                            "beacon"
+                        } else {
+                            "auto_promote"
+                        };
                         let _ = self.events.emit(
                             service_name,
                             ReceiptEventKind::BurstForkReady,
@@ -2890,6 +3025,7 @@ impl Orchestrator {
                                 "fork_ms": fork_ms,
                                 "disk_bank_hit": fork.disk_bank_hit,
                                 "used_inline_fallback": fork.used_inline_fallback,
+                                "promoted_via": promoted_via,
                             }),
                         );
                     }
@@ -2898,7 +3034,7 @@ impl Orchestrator {
                     results.push(BurstForkResult {
                         machine_id: fork.placed.id,
                         overlay_ip,
-                        phase: initial_phase,
+                        phase: observed_phase,
                         fork_ms,
                         disk_bank_hit: fork.disk_bank_hit,
                         used_inline_fallback: fork.used_inline_fallback,
@@ -2926,9 +3062,12 @@ impl Orchestrator {
         }
 
         self.rebuild_routing_snapshot();
-        if self.config.auto_promote_on_running {
+        if self.config.auto_promote_on_running || any_promoted_healthy {
             hold_gate.notify_ready();
-        } else if let Some(wait_ms) = req.wait_ready_ms
+            self.readiness_notify.notify_waiters();
+        }
+        if !self.config.auto_promote_on_running
+            && let Some(wait_ms) = req.wait_ready_ms
             && wait_ms > 0
         {
             let timeout = Duration::from_millis(wait_ms);

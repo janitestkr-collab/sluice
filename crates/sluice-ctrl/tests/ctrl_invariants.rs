@@ -11,14 +11,14 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use sluice_ctrl::{
-    BurstRequest, CanaryRequest, CreateMachineSpec, CtrlError, CutoverRequest,
+    BurstRequest, CanaryRequest, ClusterEvent, CreateMachineSpec, CtrlError, CutoverRequest,
     DEFAULT_SETTLE_DELAY, DeployRequest, FS_WRITE_CHUNK_BYTES, InMemoryTelemetryProvider,
     InMemoryVirtaxBackend, L7HealthDrillProbe, LABEL_MANAGED, LABEL_REVISION, LABEL_ROLE,
     LABEL_SERVICE, MachineSource, Orchestrator, OrchestratorConfig, PoolUsage, StateStore,
-    StoredReplica, VerifyPointRequest, VirtaxControlBackend, stop_grace_ms_to_secs,
-    to_virtax_egress,
+    StoredReplica, VerifyPointRequest, VirtaxControlBackend, execute_l7_health_probe,
+    is_machine_settled, stop_grace_ms_to_secs, to_virtax_egress,
 };
-use sluice_proto::pb::virtax::machine::{Point, PointDisk, egress};
+use sluice_proto::pb::virtax::machine::{Phase, Point, PointDisk, egress};
 use sluice_proto::{
     BeaconEvent, DrainPolicy, EgressPolicy, EgressRule, MatchRule, ProbeKind, ProbeSpec,
     ReceiptEventKind, ReplicaPhase, ScalePolicy, ServiceSpec, SloPolicy, TransportMode,
@@ -1726,4 +1726,540 @@ async fn background_maintenance_triggers_autoscale_and_idle_hibernation() {
     })
     .await
     .expect("background idle_hibernate_after_s loop should hibernate idle replicas");
+}
+
+#[tokio::test]
+async fn reconcile_after_restart_preserves_template_disks_without_service_label() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store.clone(),
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(true),
+    );
+    orch.upsert_service(sample_spec("template-guard")).unwrap();
+
+    // Template disk with sluice.managed=true but NO sluice.service label (must be preserved).
+    backend.insert_orphan_disk(
+        "dsk_template_managed",
+        BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            ("sluice.bench".to_owned(), "sb999".to_owned()),
+            ("sluice.bench.template".to_owned(), "true".to_owned()),
+        ]),
+    );
+    // Template disk without sluice.managed (harness base_disk_id shape, must be preserved).
+    backend.insert_orphan_disk(
+        "dsk_template_bench",
+        BTreeMap::from([
+            ("sluice.bench".to_owned(), "sb999".to_owned()),
+            ("sluice.bench.template".to_owned(), "true".to_owned()),
+        ]),
+    );
+    // Unused orphan disk WITH sluice.service label (must be swept).
+    backend.insert_orphan_disk(
+        "dsk_service_orphan",
+        BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), "template-guard".to_owned()),
+        ]),
+    );
+
+    let report = orch
+        .reconcile_after_restart()
+        .await
+        .expect("reconcile_after_restart");
+
+    assert!(
+        report
+            .removed_orphan_disks
+            .iter()
+            .any(|d| d == "dsk_service_orphan"),
+        "service-labeled orphan disk must be swept"
+    );
+    assert!(
+        !report
+            .removed_orphan_disks
+            .iter()
+            .any(|d| d == "dsk_template_managed" || d == "dsk_template_bench"),
+        "template disks without sluice.service must never be swept"
+    );
+    assert!(backend.wait_disk_ready("dsk_template_managed").await.is_ok());
+    assert!(backend.wait_disk_ready("dsk_template_bench").await.is_ok());
+    assert!(matches!(
+        backend.wait_disk_ready("dsk_service_orphan").await,
+        Err(CtrlError::DiskNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn early_fork_and_provision_beacons_before_phase_running_promote_to_healthy() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_async_phase_delay(Duration::from_millis(90));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store.clone(),
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(false), // Strict beacon mode: zero auto-promotion on Phase::Running.
+    );
+    orch.upsert_service(sample_spec("early-fork-svc")).unwrap();
+
+    // Simulate Virtax v0.1.20 hook ordering: deliver verified app_ready=true beacon as soon as
+    // MachineCreated fires — strictly BEFORE Phase::Running settles 90ms later!
+    let mut ev_rx = backend.subscribe_events(None).await.unwrap();
+    let orch_beacon = Arc::clone(&orch);
+    let beacon_driver = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if let ClusterEvent::MachineCreated { machine, .. } = ev {
+                let _ = orch_beacon.process_beacon(BeaconEvent {
+                    machine_id: machine,
+                    overlay_ip: Ipv4Addr::new(10, 64, 0, 20),
+                    app_port: 8080,
+                    app_ready: true,
+                    restored_seq: 1,
+                    restored_why: "carried".to_owned(),
+                    labels: BTreeMap::from([(
+                        LABEL_SERVICE.to_owned(),
+                        "early-fork-svc".to_owned(),
+                    )]),
+                    verified_at_ns: 1_798_185_600_000_000_000,
+                });
+            }
+        }
+    });
+
+    // 1. Deploy v1 + golden Point: early beacon cached before replica insert promotes v1 to Healthy.
+    let dep = orch
+        .deploy_revision(
+            "early-fork-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                capture_point: true,
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+    let v1_id = dep.machines[0].clone();
+    let golden_pt = dep.golden_point_id.clone().expect("golden point");
+    assert_eq!(
+        orch.get_replica_state("early-fork-svc", &v1_id)
+            .unwrap()
+            .phase(),
+        ReplicaPhase::Healthy,
+        "early beacon arriving before Phase::Running must promote deployed replica immediately"
+    );
+
+    // 2. Burst scale-out from golden Point: early AfterStartFromPoint beacon must promote burst fork!
+    let burst = orch
+        .burst_scale_out(
+            "early-fork-svc",
+            BurstRequest {
+                count: Some(1),
+                wait_ready_ms: Some(1_000),
+            },
+        )
+        .await
+        .expect("burst scale out");
+    assert_eq!(burst.forks.len(), 1);
+    assert_eq!(
+        burst.forks[0].phase,
+        ReplicaPhase::Healthy,
+        "early AfterStartFromPoint beacon must promote burst fork without stalling"
+    );
+    let burst_id = burst.forks[0].machine_id.clone();
+    assert_eq!(
+        orch.get_replica_state("early-fork-svc", &burst_id)
+            .unwrap()
+            .phase(),
+        ReplicaPhase::Healthy
+    );
+    let stored_burst = store
+        .list_replicas(Some("early-fork-svc"))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.machine_id == burst_id)
+        .expect("stored burst replica");
+    assert_eq!(stored_burst.phase, ReplicaPhase::Healthy);
+
+    // 3. Provision FromPoint via deploy_revision: early beacon promotes immediately.
+    let dep_pt = orch
+        .deploy_revision(
+            "early-fork-svc",
+            DeployRequest {
+                revision: "v2".to_owned(),
+                point_id: Some(golden_pt),
+                cutover: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy from point");
+    assert_eq!(
+        orch.get_replica_state("early-fork-svc", &dep_pt.machines[0])
+            .unwrap()
+            .phase(),
+        ReplicaPhase::Healthy
+    );
+
+    beacon_driver.abort();
+}
+
+#[tokio::test]
+async fn early_wake_beacon_before_phase_running_promotes_and_wake_error_reverts() {
+    let (up_addr, up_task) = spawn_http_backend(StatusCode::OK, "woken-early-ok").await;
+
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_default_overlay_ip(Some(Ipv4Addr::LOCALHOST));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store.clone(),
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(false), // Strict beacon mode.
+    );
+    let mut spec = sample_spec("early-wake-svc");
+    spec.app_port = up_addr.port();
+    spec.scale.hold_timeout_ms = 3_000;
+    orch.upsert_service(spec).unwrap();
+
+    let dep = orch
+        .deploy_revision(
+            "early-wake-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+    let vm_id = dep.machines[0].clone();
+    assert!(
+        orch.process_beacon(BeaconEvent {
+            machine_id: vm_id.clone(),
+            overlay_ip: Ipv4Addr::LOCALHOST,
+            app_port: up_addr.port(),
+            app_ready: true,
+            restored_seq: 0,
+            restored_why: "booted".to_owned(),
+            labels: BTreeMap::new(),
+            verified_at_ns: 1_798_185_600_000_000_000,
+        })
+        .unwrap()
+    );
+
+    // Enable async delay so wake stays (phase=Hibernated, wanted=Running) for 120ms.
+    backend.set_async_phase_delay(Duration::from_millis(120));
+    orch.hibernate_service("early-wake-svc")
+        .await
+        .expect("hibernate");
+    let rep = orch.get_replica_state("early-wake-svc", &vm_id).unwrap();
+    assert_eq!(rep.phase(), ReplicaPhase::Hibernated);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy = serve_tcp(listener, orch.proxy().clone())
+        .await
+        .expect("start proxy");
+    let proxy_addr = proxy.local_addr();
+
+    // Send a request that enters HoldGate and triggers single-flight wake.
+    let req_task = tokio::spawn(async move {
+        http_get(proxy_addr, "early-wake-svc.internal", "/hello").await
+    });
+
+    // Wait until Machine.Wake has been dispatched (wanted == Running) while phase is STILL Hibernated!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let placed = backend.get_machine(&vm_id).await.unwrap();
+            if placed.wanted() == Phase::Running {
+                assert_eq!(
+                    placed.phase(),
+                    Phase::Hibernated,
+                    "beacon must arrive strictly before Phase::Running settles"
+                );
+                assert_eq!(
+                    rep.phase(),
+                    ReplicaPhase::Warming,
+                    "perform_single_flight_wake must transition Hibernated -> Warming before wake_machine"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("wake_machine dispatched");
+
+    // Fire AfterWake beacon BEFORE Phase::Running settles!
+    let promoted = orch
+        .process_beacon(BeaconEvent {
+            machine_id: vm_id.clone(),
+            overlay_ip: Ipv4Addr::LOCALHOST,
+            app_port: up_addr.port(),
+            app_ready: true,
+            restored_seq: 1,
+            restored_why: "wake".to_owned(),
+            labels: BTreeMap::new(),
+            verified_at_ns: 1_798_185_601_000_000_000,
+        })
+        .expect("process early wake beacon");
+    assert!(promoted, "early AfterWake beacon must promote Warming -> Healthy");
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(2), req_task)
+        .await
+        .expect("held request timed out")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "woken-early-ok");
+
+    // Wait past async_phase_delay so wait_for_machine_phase(Running) completes — must NOT clobber Healthy back to Warming!
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        rep.phase(),
+        ReplicaPhase::Healthy,
+        "Phase::Running completion must never overwrite Healthy back to Warming"
+    );
+    let stored = store
+        .list_replicas(Some("early-wake-svc"))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.machine_id == vm_id)
+        .unwrap();
+    assert_eq!(stored.phase, ReplicaPhase::Healthy);
+
+    // Part B: Hibernate again, inject wake_machine RPC error -> replica must revert to Hibernated!
+    backend.set_async_phase_delay(Duration::ZERO);
+    orch.hibernate_service("early-wake-svc")
+        .await
+        .expect("second hibernate");
+    assert_eq!(rep.phase(), ReplicaPhase::Hibernated);
+
+    backend.set_fail_wake(Some("injected wake failure".to_owned()));
+    let (fail_status, _) = http_get(proxy_addr, "early-wake-svc.internal", "/fail").await;
+    assert_eq!(fail_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        rep.phase(),
+        ReplicaPhase::Hibernated,
+        "failed wake_machine must revert Warming back to Hibernated"
+    );
+
+    let _ = proxy.shutdown(DrainPolicy::default()).await;
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn hibernate_service_awaits_settled_hibernated_phase_and_preserves_phase_on_rpc_error() {
+    let backend = Arc::new(InMemoryVirtaxBackend::new());
+    backend.set_async_phase_delay(Duration::from_millis(90));
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let orch = Orchestrator::new(
+        backend.clone(),
+        store.clone(),
+        Arc::new(InMemoryTelemetryProvider::default()),
+        fast_config(true),
+    );
+    orch.upsert_service(sample_spec("hib-settled-svc")).unwrap();
+
+    let dep = orch
+        .deploy_revision(
+            "hib-settled-svc",
+            DeployRequest {
+                revision: "v1".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                cutover: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+    let vm_id = dep.machines[0].clone();
+
+    // 1. Failing hibernate_machine RPC must NOT mark replica Hibernated locally or in SQLite.
+    backend.set_fail_hibernate(Some("injected hibernate error".to_owned()));
+    let err = orch
+        .hibernate_service("hib-settled-svc")
+        .await
+        .expect_err("injected hibernate failure must bubble up");
+    assert!(matches!(err, CtrlError::BackendRpc { op: "Machine.Hibernate", .. }));
+    assert_eq!(
+        orch.get_replica_state("hib-settled-svc", &vm_id)
+            .unwrap()
+            .phase(),
+        ReplicaPhase::Healthy,
+        "failed hibernate_machine must not corrupt local ReplicaPhase to Hibernated"
+    );
+    let stored_before = store
+        .list_replicas(Some("hib-settled-svc"))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.machine_id == vm_id)
+        .unwrap();
+    assert_eq!(stored_before.phase, ReplicaPhase::Healthy);
+
+    // 2. Real async hibernate must await settled Phase::Hibernated before returning!
+    backend.set_fail_hibernate(None);
+    let t0 = std::time::Instant::now();
+    let res = orch
+        .hibernate_service("hib-settled-svc")
+        .await
+        .expect("hibernate must succeed after settling");
+    let elapsed = t0.elapsed();
+    assert_eq!(res.hibernated_machines, vec![vm_id.clone()]);
+    assert!(
+        elapsed >= Duration::from_millis(75),
+        "hibernate_service returned before async Phase::Hibernated settled ({elapsed:?})"
+    );
+    let placed = backend.get_machine(&vm_id).await.unwrap();
+    assert!(
+        is_machine_settled(&placed, Phase::Hibernated),
+        "Virtax machine must already be settled Hibernated when hibernate_service returns (phase={:?}, wanted={:?})",
+        placed.phase(),
+        placed.wanted()
+    );
+    assert_eq!(
+        orch.get_replica_state("hib-settled-svc", &vm_id)
+            .unwrap()
+            .phase(),
+        ReplicaPhase::Hibernated
+    );
+    // Immediate wake after hibernate_service returns must never hit WrongPhase!
+    backend
+        .wake_machine(&vm_id)
+        .await
+        .expect("immediate wake after hibernate_service must succeed without WrongPhase");
+}
+
+struct LocalForwardTunnelDialer {
+    target: SocketAddr,
+    calls: Arc<AtomicUsize>,
+}
+
+impl InsideTunnelDialer for LocalForwardTunnelDialer {
+    fn open_tunnel<'a>(&'a self, _machine_id: &'a str, _port: u16) -> ConnectFuture<'a> {
+        let target = self.target;
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::AcqRel);
+            let stream = TcpStream::connect(target)
+                .await
+                .map_err(sluice_proxy::ProxyError::Connect)?;
+            let _ = stream.set_nodelay(true);
+            Ok(Box::pin(stream) as BoxedIo)
+        })
+    }
+}
+
+#[tokio::test]
+async fn l7_health_probe_http_and_grpc_support_inside_tunnel_and_fallback() {
+    // 1. HTTP/1.1 target reachable only via mock InsideTunnelDialer.
+    let (http_addr, http_task) = spawn_http_backend(StatusCode::OK, "ok").await;
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let http_dialer: Arc<dyn InsideTunnelDialer> = Arc::new(LocalForwardTunnelDialer {
+        target: http_addr,
+        calls: Arc::clone(&http_calls),
+    });
+    let http_probe = ProbeSpec {
+        probe: ProbeKind::Http {
+            path: "/health".to_owned(),
+        },
+        interval_ms: 100,
+        timeout_ms: 2_000,
+    };
+    let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+    execute_l7_health_probe(
+        unreachable,
+        &http_probe,
+        TransportMode::InsideTunnel,
+        Some(&http_dialer),
+        "mch_http_tun",
+    )
+    .await
+    .expect("HTTP probe with InsideTunnel transport must succeed via tunnel dialer");
+    assert_eq!(http_calls.load(Ordering::Acquire), 1);
+
+    execute_l7_health_probe(
+        unreachable,
+        &http_probe,
+        TransportMode::DirectOverlay,
+        Some(&http_dialer),
+        "mch_http_fallback",
+    )
+    .await
+    .expect("HTTP probe with DirectOverlay must fall back to InsideTunnel on TCP failure");
+    assert_eq!(http_calls.load(Ordering::Acquire), 2);
+
+    // 2. HTTP/2 gRPC target reachable only via mock InsideTunnelDialer.
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind grpc");
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    let grpc_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = grpc_listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+            });
+        }
+    });
+
+    let grpc_calls = Arc::new(AtomicUsize::new(0));
+    let grpc_dialer: Arc<dyn InsideTunnelDialer> = Arc::new(LocalForwardTunnelDialer {
+        target: grpc_addr,
+        calls: Arc::clone(&grpc_calls),
+    });
+    let grpc_probe = ProbeSpec {
+        probe: ProbeKind::Grpc {
+            service: "sluice.probe.Probe".to_owned(),
+        },
+        interval_ms: 100,
+        timeout_ms: 2_000,
+    };
+
+    execute_l7_health_probe(
+        unreachable,
+        &grpc_probe,
+        TransportMode::InsideTunnel,
+        Some(&grpc_dialer),
+        "mch_grpc_tun",
+    )
+    .await
+    .expect("gRPC probe with InsideTunnel transport must succeed via tunnel dialer");
+    assert_eq!(grpc_calls.load(Ordering::Acquire), 1);
+
+    execute_l7_health_probe(
+        unreachable,
+        &grpc_probe,
+        TransportMode::DirectOverlay,
+        Some(&grpc_dialer),
+        "mch_grpc_fallback",
+    )
+    .await
+    .expect("gRPC probe with DirectOverlay must fall back to InsideTunnel on TCP failure");
+    assert_eq!(grpc_calls.load(Ordering::Acquire), 2);
+
+    http_task.abort();
+    grpc_task.abort();
 }

@@ -259,6 +259,30 @@ async fn guest_hooks_probe_and_beacon_push_end_to_end_under_200ms() {
     assert_eq!(service.machine_id(), "mch_01guest");
     assert_eq!(service.app_port(), app_port);
 
+    // 1b. Cold Configure immediately spawns a follow-up readiness beacon once local app accepts.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while beacons.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cold Configure must emit readiness beacon");
+    {
+        let mut sent = beacons.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            ReadyBeaconRequest {
+                claimed_machine: "mch_01guest".to_owned(),
+                restored_seq: 0,
+                restored_why: "booted".to_owned(),
+                app_port,
+                app_ready: true,
+            }
+        );
+        sent.clear();
+    }
+
     // 2. HOOK_BEFORE_CAPTURE quiesces quickly (<200ms) and does NOT emit a ready beacon.
     let t0 = Instant::now();
     let hook_before = guest_client
@@ -537,6 +561,16 @@ async fn from_point_hook_omits_stale_parent_id_and_refreshes_from_hostd_whois_re
         .expect("configure parent");
     assert_eq!(service.machine_id(), "mch_golden_parent");
 
+    // Quiesce before capture (cancelling any cold-boot follow-up) and clear parent beacons.
+    service
+        .hook(tonic::Request::new(HookRequest {
+            moment: Hook::BeforeCapture as i32,
+        }))
+        .await
+        .expect("before capture");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    seen.lock().unwrap().clear();
+
     // Fork boots FromPoint without a new Guest.Configure call -> sends empty claimed_machine
     // with restored_why == "carried", and refreshes local machine_id from hostd response.
     service
@@ -553,6 +587,111 @@ async fn from_point_hook_omits_stale_parent_id_and_refreshes_from_hostd_whois_re
     assert_eq!(captured[0].restored_seq, 1);
     assert!(captured[0].app_ready);
     assert_eq!(service.machine_id(), "mch_forked_authoritative");
+
+    app_task.abort();
+    hostd_task.abort();
+}
+
+#[tokio::test]
+async fn cold_configure_emits_beacon_after_delayed_app_start_and_cancels_on_quiesce() {
+    use sluice_proto::pb::virtax::init::guest_server::Guest as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let restored_path = dir.path().join("restored");
+    std::fs::write(&restored_path, "0 booted\n").expect("write restored");
+
+    let (hostd_addr, beacons, hostd_task) =
+        spawn_capture_hostd(StatusCode::OK, Duration::ZERO).await;
+    let hostd_url = format!("http://{hostd_addr}/v1/ready");
+
+    // Reserve an ephemeral port, close it so the app starts "cold" after Guest::configure.
+    let reserved = TcpListener::bind("127.0.0.1:0").await.expect("reserve port");
+    let delayed_addr = reserved.local_addr().unwrap();
+    let delayed_port = delayed_addr.port();
+    drop(reserved);
+
+    let service = GuestService::new(GuestdConfig {
+        socket_path: dir.path().join("sluice-guestd.sock"),
+        restored_path: restored_path.clone(),
+        hostd_url: hostd_url.clone(),
+        app_port: delayed_port,
+        probe_timeout: Duration::from_millis(30),
+        beacon_timeout: Duration::from_millis(120),
+    });
+
+    // Cold FromOci boot: only Guest::configure runs (zero Hook RPCs).
+    let ans = service
+        .configure(tonic::Request::new(ConfigureRequest {
+            config: "null".to_owned(),
+            machine: "mch_cold_oci_01".to_owned(),
+            why: Why::Started as i32,
+        }))
+        .await
+        .expect("configure cold oci")
+        .into_inner();
+    assert!(ans.configured);
+
+    // App binds 120ms after configure returns; bounded backoff follow-up must discover it.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let app_listener = TcpListener::bind(delayed_addr)
+        .await
+        .expect("bind delayed app");
+    let app_task = tokio::spawn(async move {
+        while let Ok((_s, _)) = app_listener.accept().await {}
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while beacons.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("cold Guest::configure must emit beacon once app binds");
+
+    {
+        let sent = beacons.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            ReadyBeaconRequest {
+                claimed_machine: "mch_cold_oci_01".to_owned(),
+                restored_seq: 0,
+                restored_why: "booted".to_owned(),
+                app_port: delayed_port,
+                app_ready: true,
+            }
+        );
+    }
+
+    // Quiesced guest must NOT spawn a cold-boot beacon loop on Configure.
+    beacons.lock().unwrap().clear();
+    let quiesced_service = GuestService::new(GuestdConfig {
+        socket_path: dir.path().join("sluice-guestd-q.sock"),
+        restored_path,
+        hostd_url,
+        app_port: delayed_port,
+        probe_timeout: Duration::from_millis(30),
+        beacon_timeout: Duration::from_millis(120),
+    });
+    quiesced_service
+        .hook(tonic::Request::new(HookRequest {
+            moment: Hook::BeforeCapture as i32,
+        }))
+        .await
+        .expect("quiesce");
+    quiesced_service
+        .configure(tonic::Request::new(ConfigureRequest {
+            config: "null".to_owned(),
+            machine: "mch_quiesced".to_owned(),
+            why: Why::ConfigChanged as i32,
+        }))
+        .await
+        .expect("configure while quiescing");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        beacons.lock().unwrap().is_empty(),
+        "quiescing guest must not emit cold-boot beacons"
+    );
 
     app_task.abort();
     hostd_task.abort();
