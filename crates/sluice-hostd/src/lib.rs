@@ -19,7 +19,7 @@ use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode}
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,12 +32,15 @@ use sluice_proto::{BeaconEvent, ReadyBeaconRequest};
 use sluice_sys::beacon::{HmacBeaconAuth, send_loopback_beacon};
 use thiserror::Error;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tonic::transport::{Channel, Endpoint};
 
 pub const DEFAULT_HOSTD_PORT: u16 = 7490;
 pub const DEFAULT_GUEST_SERVICE: &str = "sluice-guestd";
 pub const DEFAULT_HMAC_SECRET_ENV: &str = "SLUICE_BEACON_SECRET";
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
 pub const PROBE_STATUS_METHOD: &str = "/sluice.probe.Probe/Status";
 pub const PROBE_QUIESCE_METHOD: &str = "/sluice.probe.Probe/Quiesce";
 
@@ -499,6 +502,7 @@ struct ServerState {
     worker: WorkerHostedClient,
     forwarder: BeaconForwarder,
     guest_service_name: String,
+    read_timeout: Duration,
 }
 
 fn json_response(status: StatusCode, body: serde_json::Value) -> HttpResponse<Full<Bytes>> {
@@ -517,11 +521,15 @@ fn peer_ipv4(peer: SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
-async fn read_limited_body(req: HttpRequest<Incoming>) -> Result<Bytes, StatusCode> {
+async fn read_limited_body(
+    req: HttpRequest<Incoming>,
+    timeout: Duration,
+) -> Result<Bytes, StatusCode> {
     let limited = Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES);
-    match limited.collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(_) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+    match tokio::time::timeout(timeout, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
     }
 }
 
@@ -560,13 +568,15 @@ async fn handle_ready(
     peer: SocketAddr,
     state: &ServerState,
 ) -> HttpResponse<Full<Bytes>> {
-    let raw = match read_limited_body(req).await {
+    let raw = match read_limited_body(req, state.read_timeout).await {
         Ok(bytes) => bytes,
         Err(code) => {
-            return json_response(
-                code,
-                json!({ "verified": false, "error": "payload_too_large" }),
-            );
+            let err = if code == StatusCode::REQUEST_TIMEOUT {
+                "body_read_timeout"
+            } else {
+                "payload_too_large"
+            };
+            return json_response(code, json!({ "verified": false, "error": err }));
         }
     };
 
@@ -580,13 +590,15 @@ async fn handle_ready(
         }
     };
 
-    if beacon_req.claimed_machine.trim().is_empty() || beacon_req.app_port == 0 {
+    let claimed = beacon_req.claimed_machine.trim();
+    let allow_empty_carried = claimed.is_empty() && beacon_req.restored_why == "carried";
+    if beacon_req.app_port == 0 || (claimed.is_empty() && !allow_empty_carried) {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({
                 "verified": false,
                 "error": "invalid_beacon_fields",
-                "detail": "claimed_machine must be non-empty and app_port must be > 0",
+                "detail": "app_port must be > 0 and claimed_machine must be non-empty unless restored_why == \"carried\"",
             }),
         );
     }
@@ -605,7 +617,7 @@ async fn handle_ready(
     let placed = match state.worker.who_is(peer_v4).await {
         Ok(placed) => placed,
         Err(err) => {
-            tracing::warn!(%peer_v4, claimed = %beacon_req.claimed_machine, %err, "Hosted/WhoIs rejected caller");
+            tracing::warn!(%peer_v4, claimed = %claimed, %err, "Hosted/WhoIs rejected caller");
             return json_response(
                 StatusCode::FORBIDDEN,
                 json!({
@@ -618,10 +630,10 @@ async fn handle_ready(
         }
     };
 
-    if placed.id != beacon_req.claimed_machine {
+    if !claimed.is_empty() && placed.id != claimed {
         tracing::warn!(
             %peer_v4,
-            claimed = %beacon_req.claimed_machine,
+            claimed = %claimed,
             actual = %placed.id,
             "rejected spoofed readiness beacon"
         );
@@ -630,7 +642,7 @@ async fn handle_ready(
             json!({
                 "verified": false,
                 "error": "spoofed_machine_id",
-                "claimed": beacon_req.claimed_machine,
+                "claimed": claimed,
                 "actual": placed.id,
             }),
         );
@@ -722,9 +734,16 @@ async fn handle_quiesce(
             json!({ "error": "caller_not_verified" }),
         );
     };
-    let raw = match read_limited_body(req).await {
+    let raw = match read_limited_body(req, state.read_timeout).await {
         Ok(b) => b,
-        Err(code) => return json_response(code, json!({ "error": "payload_too_large" })),
+        Err(code) => {
+            let err = if code == StatusCode::REQUEST_TIMEOUT {
+                "body_read_timeout"
+            } else {
+                "payload_too_large"
+            };
+            return json_response(code, json!({ "error": err }));
+        }
     };
     let timeout_ms = if raw.is_empty() {
         default_quiesce_timeout_ms()
@@ -795,35 +814,68 @@ pub async fn start_hostd_server(
     forwarder: BeaconForwarder,
     guest_service_name: String,
 ) -> Result<RunningHostd, HostdError> {
+    start_hostd_server_with_limits(
+        listen_addr,
+        worker,
+        forwarder,
+        guest_service_name,
+        DEFAULT_HEADER_READ_TIMEOUT,
+        DEFAULT_MAX_CONCURRENT_CONNS,
+    )
+    .await
+}
+
+pub async fn start_hostd_server_with_limits(
+    listen_addr: SocketAddr,
+    worker: WorkerHostedClient,
+    forwarder: BeaconForwarder,
+    guest_service_name: String,
+    header_read_timeout: Duration,
+    max_concurrent_conns: usize,
+) -> Result<RunningHostd, HostdError> {
     let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
     let state = Arc::new(ServerState {
         worker,
         forwarder,
         guest_service_name,
+        read_timeout: header_read_timeout,
     });
 
     let task = tokio::spawn(async move {
-        serve_listener(listener, state).await;
+        serve_listener_with_limits(listener, state, header_read_timeout, max_concurrent_conns)
+            .await;
     })
     .abort_handle();
 
     Ok(RunningHostd { local_addr, task })
 }
 
-async fn serve_listener(listener: TcpListener, state: Arc<ServerState>) {
+async fn serve_listener_with_limits(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    header_read_timeout: Duration,
+    max_concurrent_conns: usize,
+) {
+    let conn_sem = Arc::new(Semaphore::new(max_concurrent_conns.max(1)));
     loop {
+        let Ok(permit) = Arc::clone(&conn_sem).acquire_owned().await else {
+            break;
+        };
         let Ok((stream, peer)) = listener.accept().await else {
             break;
         };
         let _ = stream.set_nodelay(true);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |req| {
                 let state = Arc::clone(&state);
                 async move { Ok::<_, Infallible>(handle_request(req, peer, state).await) }
             });
             if let Err(err) = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {
@@ -846,7 +898,14 @@ pub async fn run_forever(
         worker,
         forwarder,
         guest_service_name,
+        read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
     });
-    serve_listener(listener, state).await;
+    serve_listener_with_limits(
+        listener,
+        state,
+        DEFAULT_HEADER_READ_TIMEOUT,
+        DEFAULT_MAX_CONCURRENT_CONNS,
+    )
+    .await;
     Ok(())
 }

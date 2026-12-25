@@ -64,9 +64,9 @@ impl Drop for HoldSlotGuard<'_> {
     fn drop(&mut self) {
         let prev = self.gate.held_count.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "held_count underflow");
-        if prev == 1 {
-            self.gate.wake_in_flight.store(false, Ordering::Release);
-        }
+        // Never clear `wake_in_flight` on client cancel/timeout; only
+        // `notify_ready()` or `notify_wake_failed()` clears it so an in-flight
+        // wake/fork is never duplicated when the first caller disconnects early.
     }
 }
 
@@ -91,6 +91,10 @@ impl HoldGate {
             overflow_rejections: AtomicU64::new(0),
             signal,
         })
+    }
+
+    pub fn is_wake_in_flight(&self) -> bool {
+        self.wake_in_flight.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> HoldGateStats {

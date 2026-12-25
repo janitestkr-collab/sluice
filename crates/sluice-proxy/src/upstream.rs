@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,17 +19,26 @@ pub type UpstreamBody = BoxBody<Bytes, ProxyError>;
 
 const MAX_IDLE_H1_PER_REPLICA: usize = 32;
 
-type H2PoolMap = Arc<Mutex<HashMap<String, http2::SendRequest<UpstreamBody>>>>;
+struct H2PoolEntry {
+    conn_id: u64,
+    sender: http2::SendRequest<UpstreamBody>,
+}
+
+type H2PoolMap = Arc<Mutex<HashMap<String, H2PoolEntry>>>;
+type H2DialLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 type H1PoolMap = Arc<Mutex<HashMap<String, Vec<http1::SendRequest<UpstreamBody>>>>>;
 
-/// HTTP/1.1 and multiplexed HTTP/2 (`h2c`) upstream connection pool with keepalive pings
-/// and immediate pool retirement when a replica enters `ReplicaPhase::Draining`.
+/// HTTP/1.1 and multiplexed HTTP/2 (`h2c`) upstream connection pool with keepalive pings,
+/// single-flight HTTP/2 dial coalescing, and mutex-guarded retirement when a replica enters
+/// `ReplicaPhase::Draining`.
 pub struct UpstreamPool {
     connector: Arc<dyn BackendConnector>,
     h2_keepalive_interval: Duration,
     h2_keepalive_timeout: Duration,
     h2_keepalive_while_idle: bool,
+    next_h2_conn_id: AtomicU64,
     h2_pool: H2PoolMap,
+    h2_dial_locks: H2DialLocks,
     h1_pool: H1PoolMap,
 }
 
@@ -44,7 +54,9 @@ impl UpstreamPool {
             h2_keepalive_interval,
             h2_keepalive_timeout,
             h2_keepalive_while_idle,
+            next_h2_conn_id: AtomicU64::new(1),
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
+            h2_dial_locks: Arc::new(Mutex::new(HashMap::new())),
             h1_pool: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -60,76 +72,157 @@ impl UpstreamPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(replica_id);
+        self.h2_dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(replica_id);
+    }
+
+    pub fn pooled_h2_count(&self, replica_id: &str) -> usize {
+        usize::from(
+            self.h2_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(replica_id),
+        )
+    }
+
+    pub fn pooled_h1_count(&self, replica_id: &str) -> usize {
+        self.h1_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(replica_id)
+            .map_or(0, Vec::len)
+    }
+
+    fn take_live_h2_sender(&self, replica_id: &str) -> Option<(u64, http2::SendRequest<UpstreamBody>)> {
+        let mut map = self.h2_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get(replica_id) {
+            Some(entry) if !entry.sender.is_closed() => Some((entry.conn_id, entry.sender.clone())),
+            Some(_) => {
+                map.remove(replica_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn evict_h2_if_matching(&self, replica_id: &str, conn_id: u64) {
+        let mut map = self.h2_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(replica_id)
+            .is_some_and(|entry| entry.conn_id == conn_id || entry.sender.is_closed())
+        {
+            map.remove(replica_id);
+        }
+    }
+
+    fn dial_lock_for(&self, replica_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .h2_dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(replica_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Sends an HTTP/2 (`h2c`) or gRPC request over a pooled multiplexed connection configured
-    /// with periodic keepalive pings (`10s` default).
+    /// with periodic keepalive pings (`10s` default) and per-replica single-flight dial coalescing.
     pub async fn send_h2(
         &self,
         replica: &Arc<ReplicaState>,
         mut req: Request<UpstreamBody>,
     ) -> Result<Response<Incoming>, ProxyError> {
-        let cached = {
-            let mut map = self.h2_pool.lock().unwrap_or_else(PoisonError::into_inner);
-            match map.get(&replica.id) {
-                Some(sender) if !sender.is_closed() => Some(sender.clone()),
-                Some(_) => {
-                    map.remove(&replica.id);
-                    None
+        for attempt in 0..2 {
+            // Fast path: reuse existing multiplexed connection without touching the dial lock.
+            if let Some((conn_id, mut sender)) = self.take_live_h2_sender(&replica.id) {
+                match sender.try_send_request(req).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(mut err) => {
+                        self.evict_h2_if_matching(&replica.id, conn_id);
+                        if let Some(unsent) = err.take_message() {
+                            req = unsent;
+                        } else {
+                            return Err(ProxyError::UpstreamHttp(err.into_error()));
+                        }
+                    }
                 }
-                None => None,
             }
-        };
 
-        if let Some(mut sender) = cached {
-            match sender.try_send_request(req).await {
-                Ok(resp) => return Ok(resp),
-                Err(mut err) => {
-                    self.h2_pool
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&replica.id);
-                    if let Some(unsent) = err.take_message() {
-                        req = unsent;
-                    } else {
+            // Single-flight dial gate: coalesce concurrent cold/cutover callers onto one handshake.
+            let dial_lock = self.dial_lock_for(&replica.id);
+            let dial_guard = dial_lock.lock().await;
+
+            if let Some((conn_id, mut sender)) = self.take_live_h2_sender(&replica.id) {
+                drop(dial_guard);
+                match sender.try_send_request(req).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(mut err) => {
+                        self.evict_h2_if_matching(&replica.id, conn_id);
+                        if let Some(unsent) = err.take_message()
+                            && attempt == 0
+                        {
+                            req = unsent;
+                            continue;
+                        }
                         return Err(ProxyError::UpstreamHttp(err.into_error()));
                     }
                 }
             }
-        }
 
-        let io = self.connector.connect(&replica.endpoint).await?;
-        let mut builder = http2::Builder::new(TokioExecutor::new());
-        builder
-            .timer(TokioTimer::new())
-            .keep_alive_interval(Some(self.h2_keepalive_interval))
-            .keep_alive_timeout(self.h2_keepalive_timeout)
-            .keep_alive_while_idle(self.h2_keepalive_while_idle)
-            .initial_stream_window_size(Some(2 * 1024 * 1024))
-            .initial_connection_window_size(Some(4 * 1024 * 1024));
+            let io = self.connector.connect(&replica.endpoint).await?;
+            let mut builder = http2::Builder::new(TokioExecutor::new());
+            builder
+                .timer(TokioTimer::new())
+                .keep_alive_interval(Some(self.h2_keepalive_interval))
+                .keep_alive_timeout(self.h2_keepalive_timeout)
+                .keep_alive_while_idle(self.h2_keepalive_while_idle)
+                .initial_stream_window_size(Some(2 * 1024 * 1024))
+                .initial_connection_window_size(Some(4 * 1024 * 1024));
 
-        let (mut sender, conn) = builder.handshake(TokioIo::new(io)).await?;
+            let (mut sender, conn) = builder.handshake(TokioIo::new(io)).await?;
+            let conn_id = self.next_h2_conn_id.fetch_add(1, Ordering::Relaxed);
 
-        let pool_ref = Arc::clone(&self.h2_pool);
-        let replica_id = replica.id.clone();
-        tokio::spawn(async move {
-            let _ = conn.await;
-            let mut map = pool_ref.lock().unwrap_or_else(PoisonError::into_inner);
-            if map.get(&replica_id).is_some_and(|s| s.is_closed()) {
-                map.remove(&replica_id);
+            let pool_ref = Arc::clone(&self.h2_pool);
+            let replica_id = replica.id.clone();
+            tokio::spawn(async move {
+                let _ = conn.await;
+                let mut map = pool_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                if map
+                    .get(&replica_id)
+                    .is_some_and(|entry| entry.conn_id == conn_id)
+                {
+                    map.remove(&replica_id);
+                }
+            });
+
+            // Check `replica.phase() == Healthy` INSIDE the pool mutex so `begin_drain()` +
+            // `retire_replica()` can never race and leave a draining sender stranded in `h2_pool`.
+            {
+                let mut map = self.h2_pool.lock().unwrap_or_else(PoisonError::into_inner);
+                if replica.phase() == ReplicaPhase::Healthy {
+                    map.insert(
+                        replica.id.clone(),
+                        H2PoolEntry {
+                            conn_id,
+                            sender: sender.clone(),
+                        },
+                    );
+                }
             }
-        });
+            drop(dial_guard);
 
-        if replica.phase() == ReplicaPhase::Healthy {
-            self.h2_pool
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(replica.id.clone(), sender.clone());
+            sender.ready().await?;
+            let resp = sender.send_request(req).await?;
+            return Ok(resp);
         }
 
-        sender.ready().await?;
-        let resp = sender.send_request(req).await?;
-        Ok(resp)
+        Err(ProxyError::Internal(
+            "exhausted H2 single-flight dial retries".to_owned(),
+        ))
     }
 
     /// Sends an HTTP/1.1 request, reusing an idle keep-alive connection when available and
@@ -222,7 +315,7 @@ pub struct H1ReturnHandle {
 
 impl H1ReturnHandle {
     pub fn return_if_healthy(self, reusable: bool) {
-        if !reusable || self.replica.phase() != ReplicaPhase::Healthy {
+        if !reusable {
             return;
         }
         let Some(sender) = self
@@ -236,7 +329,11 @@ impl H1ReturnHandle {
         if sender.is_closed() {
             return;
         }
+        // Check `replica.phase() == Healthy` INSIDE the pool mutex against `retire_replica()`.
         let mut map = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.replica.phase() != ReplicaPhase::Healthy {
+            return;
+        }
         let entry = map.entry(self.replica.id.clone()).or_default();
         if entry.len() < MAX_IDLE_H1_PER_REPLICA {
             entry.push(sender);

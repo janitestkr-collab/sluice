@@ -1,5 +1,6 @@
 use std::mem::{align_of, offset_of, size_of};
 
+pub use sluice_proto::CowPhysicalDelta;
 use sluice_proto::{CowRegionEntry, CowSnapshot};
 
 use crate::error::SysError;
@@ -7,6 +8,7 @@ use crate::error::SysError;
 pub const VIRTAX_CONTROL_PATH: &str = "/dev/virtax-control";
 pub const VIRTAX_ABI_SYSFS_PATH: &str = "/sys/module/virtax_host/parameters/abi";
 
+pub const PAGE_SIZE: u64 = 4096;
 pub const NAME_SIZE: usize = 64;
 pub const PATH_SIZE: usize = 4096;
 pub const MOST_LAYERS: usize = 64;
@@ -270,8 +272,8 @@ pub fn build_cow_snapshot(
                 memory,
                 machine_id,
                 size_bytes: entry.size,
-                held_bytes: entry.held,
-                away_bytes: entry.away,
+                held_bytes: entry.held.saturating_mul(PAGE_SIZE),
+                away_bytes: entry.away.saturating_mul(PAGE_SIZE),
                 taken: entry.taken != 0,
                 mapped: entry.mapped != 0,
             }
@@ -288,6 +290,17 @@ pub fn build_cow_snapshot(
         regions_total: held.regions,
         regions,
     }
+}
+
+/// Computes physical host RAM growth (`Held.in_memory`) and per-VM private dirty deltas
+/// between a `baseline` and `current` `CowSnapshot`.
+pub fn cow_physical_delta(
+    current: &CowSnapshot,
+    baseline: &CowSnapshot,
+    machine_ids: &[&str],
+    single_vm_in_memory_delta: Option<u64>,
+) -> CowPhysicalDelta {
+    current.physical_delta_since(baseline, machine_ids, single_vm_in_memory_delta)
 }
 
 #[cfg(target_os = "linux")]

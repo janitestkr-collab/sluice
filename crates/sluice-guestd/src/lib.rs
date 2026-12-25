@@ -289,12 +289,11 @@ pub async fn check_local_app_ready(port: u16, timeout: Duration) -> bool {
     )
 }
 
-/// Pushes a JSON `ReadyBeaconRequest` to `sluice-hostd` over HTTP/1.1 within `timeout`.
-pub async fn push_readiness_beacon(
+async fn push_readiness_beacon_inner(
     hostd_url: &str,
     payload: &ReadyBeaconRequest,
     timeout: Duration,
-) -> Result<BeaconPushResult, GuestdError> {
+) -> Result<(BeaconPushResult, Option<String>), GuestdError> {
     let (host, port, host_header, path_and_query) = validate_http_url(hostd_url)?;
     let body_bytes = serde_json::to_vec(payload).map_err(|e| GuestdError::Io {
         path: hostd_url.to_owned(),
@@ -338,13 +337,35 @@ pub async fn push_readiness_beacon(
             detail: format!("send request: {e}"),
         })?;
         let status = resp.status();
-        let _ = resp.into_body().collect().await;
+        let resp_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
         conn_task.abort();
 
-        Ok(BeaconPushResult {
-            status_code: status.as_u16(),
-            accepted: status.is_success(),
-        })
+        let authoritative_machine_id = if status.is_success() {
+            serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("machine_id")
+                        .and_then(|m| m.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+        } else {
+            None
+        };
+
+        Ok((
+            BeaconPushResult {
+                status_code: status.as_u16(),
+                accepted: status.is_success(),
+            },
+            authoritative_machine_id,
+        ))
     };
 
     tokio::time::timeout(timeout, send_fut)
@@ -353,6 +374,16 @@ pub async fn push_readiness_beacon(
             path: hostd_url.to_owned(),
             detail: format!("timed out after {}ms", timeout.as_millis()),
         })?
+}
+
+/// Pushes a JSON `ReadyBeaconRequest` to `sluice-hostd` over HTTP/1.1 within `timeout`.
+pub async fn push_readiness_beacon(
+    hostd_url: &str,
+    payload: &ReadyBeaconRequest,
+    timeout: Duration,
+) -> Result<BeaconPushResult, GuestdError> {
+    let (res, _) = push_readiness_beacon_inner(hostd_url, payload, timeout).await?;
+    Ok(res)
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +400,7 @@ struct SharedState {
     runtime: RwLock<RuntimeState>,
     quiescing: AtomicBool,
     hook_count: AtomicU64,
+    followup_gen: AtomicU64,
 }
 
 impl SharedState {
@@ -408,6 +440,7 @@ impl GuestService {
                 runtime: RwLock::new(runtime),
                 quiescing: AtomicBool::new(false),
                 hook_count: AtomicU64::new(0),
+                followup_gen: AtomicU64::new(0),
             }),
         }
     }
@@ -432,28 +465,40 @@ impl GuestService {
         self.state.read_runtime().hostd_url
     }
 
-    fn spawn_followup_readiness_beacon(&self) {
+    fn spawn_followup_readiness_beacon(&self, from_point: bool) {
+        let generation = self.state.followup_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             let deadline = Instant::now() + FOLLOWUP_PROBE_WINDOW;
             while Instant::now() < deadline {
-                if state.quiescing.load(Ordering::Acquire) {
+                if state.quiescing.load(Ordering::Acquire)
+                    || state.followup_gen.load(Ordering::Acquire) != generation
+                {
                     return;
                 }
                 let rt = state.read_runtime();
-                if rt.machine_id.is_empty() {
+                if !from_point && rt.machine_id.is_empty() {
                     return;
                 }
                 if check_local_app_ready(rt.app_port, rt.probe_timeout).await {
                     let restored = read_restored_file(&rt.restored_path);
+                    let (claimed_machine, restored_why) = if from_point {
+                        (String::new(), "carried".to_owned())
+                    } else {
+                        (rt.machine_id, restored.why)
+                    };
                     let beacon = ReadyBeaconRequest {
-                        claimed_machine: rt.machine_id,
+                        claimed_machine,
                         restored_seq: restored.seq,
-                        restored_why: restored.why,
+                        restored_why,
                         app_port: rt.app_port,
                         app_ready: true,
                     };
-                    let _ = push_readiness_beacon(&rt.hostd_url, &beacon, rt.beacon_timeout).await;
+                    if let Ok((_res, Some(auth_id))) =
+                        push_readiness_beacon_inner(&rt.hostd_url, &beacon, rt.beacon_timeout).await
+                    {
+                        state.write_runtime(|w| w.machine_id = auth_id);
+                    }
                     return;
                 }
                 tokio::time::sleep(FOLLOWUP_PROBE_INTERVAL).await;
@@ -525,8 +570,11 @@ impl Guest for GuestService {
             }
             Hook::AfterStartFromPoint | Hook::AfterWake => {
                 self.state.quiescing.store(false, Ordering::Release);
+                // Cancel any prior follow-up probe loop before issuing a fresh hook beacon.
+                self.state.followup_gen.fetch_add(1, Ordering::AcqRel);
                 let rt = self.state.read_runtime();
                 let restored = read_restored_file(&rt.restored_path);
+                let is_from_point = matches!(moment, Hook::AfterStartFromPoint);
 
                 let remaining_for_probe = hard_deadline.saturating_duration_since(Instant::now());
                 let probe_budget = rt
@@ -535,11 +583,22 @@ impl Guest for GuestService {
                     .min(remaining_for_probe);
                 let app_ready = check_local_app_ready(rt.app_port, probe_budget).await;
 
-                if !rt.machine_id.is_empty() {
+                // Work around Virtax v0.1.20 `guest/init/src/services.rs:180-192`, where
+                // `Services::keep_from` preserves the parent golden VM's `machine_id` across
+                // `FromPoint` forks instead of re-invoking `Guest.Configure`. On
+                // `AfterStartFromPoint`, send an empty `claimed_machine` with
+                // `restored_why == "carried"` so `sluice-hostd` resolves the authoritative
+                // forked `placed.id` from `Hosted/WhoIs(peer_ip)`.
+                if is_from_point || !rt.machine_id.is_empty() {
+                    let (claimed_machine, restored_why) = if is_from_point {
+                        (String::new(), "carried".to_owned())
+                    } else {
+                        (rt.machine_id.clone(), restored.why.clone())
+                    };
                     let beacon = ReadyBeaconRequest {
-                        claimed_machine: rt.machine_id.clone(),
+                        claimed_machine,
                         restored_seq: restored.seq,
-                        restored_why: restored.why.clone(),
+                        restored_why,
                         app_port: rt.app_port,
                         app_ready,
                     };
@@ -547,8 +606,12 @@ impl Guest for GuestService {
                         hard_deadline.saturating_duration_since(Instant::now());
                     if !remaining_for_beacon.is_zero() {
                         let push_budget = rt.beacon_timeout.min(remaining_for_beacon);
-                        match push_readiness_beacon(&rt.hostd_url, &beacon, push_budget).await {
-                            Ok(res) => {
+                        match push_readiness_beacon_inner(&rt.hostd_url, &beacon, push_budget).await
+                        {
+                            Ok((res, auth_machine_id)) => {
+                                if let Some(auth_id) = auth_machine_id {
+                                    self.state.write_runtime(|w| w.machine_id = auth_id);
+                                }
                                 tracing::info!(
                                     moment = moment.as_str_name(),
                                     status = res.status_code,
@@ -568,7 +631,7 @@ impl Guest for GuestService {
                     }
 
                     if !app_ready {
-                        self.spawn_followup_readiness_beacon();
+                        self.spawn_followup_readiness_beacon(is_from_point);
                     }
                 }
             }

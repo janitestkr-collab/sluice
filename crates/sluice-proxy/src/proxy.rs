@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -9,13 +11,13 @@ use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use sluice_proto::{DrainPolicy, UpstreamProtocol};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::body::{TrackedBody, TrackedRequestBody, parse_grpc_status};
 use crate::connector::{BackendConnector, DirectOverlayConfig};
 use crate::drain::{DrainOutcome, ReplicaState};
 use crate::error::ProxyError;
-use crate::routing::{RevisionPool, RouteResolution, RoutingTable};
+use crate::routing::{RevisionPool, RouteDecision, RouteResolution, RoutingTable};
 use crate::slo::{SloSnapshot, SloTracker, SloTripEvent, SloTripReason, now_unix_ms};
 use crate::upstream::{UpstreamBody, UpstreamPool};
 
@@ -34,6 +36,97 @@ struct ProxyInner {
     routing: Arc<RoutingTable>,
     upstream_pool: Arc<UpstreamPool>,
     slo_events_tx: broadcast::Sender<SloTripEvent>,
+    active_streams: AtomicUsize,
+    active_ws: AtomicUsize,
+    ws_drained_notify: Notify,
+}
+
+struct ProxyStreamCounterGuard {
+    inner: Arc<ProxyInner>,
+}
+
+impl ProxyStreamCounterGuard {
+    fn acquire(inner: &Arc<ProxyInner>) -> Self {
+        inner.active_streams.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for ProxyStreamCounterGuard {
+    fn drop(&mut self) {
+        self.inner.active_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ProxyWsCounterGuard {
+    inner: Arc<ProxyInner>,
+}
+
+impl ProxyWsCounterGuard {
+    fn acquire(inner: &Arc<ProxyInner>) -> Self {
+        inner.active_ws.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for ProxyWsCounterGuard {
+    fn drop(&mut self) {
+        if self.inner.active_ws.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.ws_drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// Records a timeout/cancellation SLO error if a client aborts a canary request before
+/// upstream response headers arrive (preventing blackhole canaries from escaping rollback).
+struct PendingSloGuard {
+    proxy: SluiceProxy,
+    service_name: String,
+    revision_id: String,
+    is_canary: bool,
+    slo: Arc<SloTracker>,
+    started_at: Instant,
+    armed: bool,
+}
+
+impl PendingSloGuard {
+    fn new(proxy: SluiceProxy, decision: &RouteDecision, started_at: Instant) -> Self {
+        Self {
+            proxy,
+            service_name: decision.service_name.clone(),
+            revision_id: decision.revision_id.clone(),
+            is_canary: decision.is_canary,
+            slo: Arc::clone(&decision.slo),
+            started_at,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSloGuard {
+    fn drop(&mut self) {
+        if self.armed && self.is_canary {
+            let latency_us = self.started_at.elapsed().as_micros() as u64;
+            self.proxy.record_slo_and_maybe_rollback(
+                &self.service_name,
+                &self.revision_id,
+                true,
+                &self.slo,
+                StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                None,
+                latency_us,
+                true,
+            );
+        }
+    }
 }
 
 /// Shareable L7/gRPC/WebSocket reverse proxy engine.
@@ -60,6 +153,9 @@ impl SluiceProxy {
                 routing,
                 upstream_pool,
                 slo_events_tx,
+                active_streams: AtomicUsize::new(0),
+                active_ws: AtomicUsize::new(0),
+                ws_drained_notify: Notify::new(),
             }),
         }
     }
@@ -74,6 +170,43 @@ impl SluiceProxy {
 
     pub fn retire_replica(&self, replica_id: &str) {
         self.inner.upstream_pool.retire_replica(replica_id);
+    }
+
+    /// Returns real aggregate `(in_flight_streams, active_websockets)` across this proxy
+    /// and all routed replicas.
+    pub fn active_counts(&self) -> (usize, usize) {
+        let snap = self.inner.routing.load_full();
+        let mut seen = HashSet::new();
+        let mut replica_streams = 0usize;
+        let mut replica_ws = 0usize;
+        for svc in &snap.services {
+            for pool in &svc.pools {
+                for replica in &pool.replicas {
+                    if seen.insert(replica.id.as_str()) {
+                        replica_streams = replica_streams.saturating_add(replica.in_flight());
+                        replica_ws = replica_ws.saturating_add(replica.active_ws());
+                    }
+                }
+            }
+        }
+        let proxy_streams = self.inner.active_streams.load(Ordering::SeqCst);
+        let proxy_ws = self.inner.active_ws.load(Ordering::SeqCst);
+        (
+            replica_streams.max(proxy_streams),
+            replica_ws.max(proxy_ws),
+        )
+    }
+
+    pub(crate) async fn wait_until_ws_drained(&self) {
+        loop {
+            let notified = self.inner.ws_drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.active_ws.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Marks `replica` `Draining`, retires its cached upstream sockets, and fences until
@@ -151,28 +284,19 @@ impl SluiceProxy {
         })
     }
 
-    /// Handles one incoming downstream HTTP/1.1, HTTP/2, gRPC, SSE, or WebSocket request.
-    pub async fn handle_request(
+    async fn resolve_with_hold_gate(
         &self,
-        req: Request<Incoming>,
         listen_port: u16,
-    ) -> Result<Response<ProxyBody>, Infallible> {
-        let client_version = req.version();
-        let is_upgrade = is_upgrade_request(req.headers());
-
-        let decision = match self
-            .inner
-            .routing
-            .resolve(listen_port, req.uri(), req.headers())
-        {
-            RouteResolution::Selected(dec) => dec,
-            RouteResolution::NotFound => {
-                return Ok(simple_response(
-                    StatusCode::NOT_FOUND,
-                    "no route matched request",
-                    None,
-                ));
-            }
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<RouteDecision, Response<ProxyBody>> {
+        match self.inner.routing.resolve(listen_port, uri, headers) {
+            RouteResolution::Selected(dec) => Ok(dec),
+            RouteResolution::NotFound => Err(simple_response(
+                StatusCode::NOT_FOUND,
+                "no route matched request",
+                None,
+            )),
             RouteResolution::NeedsHold {
                 service_name,
                 hold_gate,
@@ -184,43 +308,73 @@ impl SluiceProxy {
                     .await
                     .is_err()
                 {
-                    return Ok(simple_response(
+                    return Err(simple_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "service waking or overloaded; retry shortly",
                         Some("1"),
                     ));
                 }
-                match self
-                    .inner
-                    .routing
-                    .resolve(listen_port, req.uri(), req.headers())
-                {
-                    RouteResolution::Selected(dec) => dec,
-                    RouteResolution::NeedsHold { .. } => {
-                        return Ok(simple_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "no healthy replicas available",
-                            Some("1"),
-                        ));
-                    }
-                    RouteResolution::NotFound => {
-                        return Ok(simple_response(
-                            StatusCode::NOT_FOUND,
-                            "no route matched request",
-                            None,
-                        ));
-                    }
+                match self.inner.routing.resolve(listen_port, uri, headers) {
+                    RouteResolution::Selected(dec) => Ok(dec),
+                    RouteResolution::NeedsHold { .. } => Err(simple_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no healthy replicas available",
+                        Some("1"),
+                    )),
+                    RouteResolution::NotFound => Err(simple_response(
+                        StatusCode::NOT_FOUND,
+                        "no route matched request",
+                        None,
+                    )),
                 }
             }
-        };
+        }
+    }
 
-        let started_at = Instant::now();
-
+    /// Handles one incoming downstream HTTP/1.1, HTTP/2, gRPC, SSE, or WebSocket request.
+    pub async fn handle_request(
+        &self,
+        req: Request<Incoming>,
+        listen_port: u16,
+    ) -> Result<Response<ProxyBody>, Infallible> {
+        let is_upgrade = is_upgrade_request(req.headers());
         if is_upgrade {
+            let decision = match self
+                .resolve_with_hold_gate(listen_port, req.uri(), req.headers())
+                .await
+            {
+                Ok(dec) => dec,
+                Err(resp) => return Ok(resp),
+            };
+            let started_at = Instant::now();
             return Ok(self
                 .handle_upgrade_request(req, decision, started_at)
                 .await);
         }
+
+        let (parts, incoming_body) = req.into_parts();
+        let boxed: UpstreamBody = BoxBody::new(incoming_body.map_err(ProxyError::UpstreamHttp));
+        self.handle_boxed_request(Request::from_parts(parts, boxed), listen_port)
+            .await
+    }
+
+    /// Handles one incoming request whose body is already boxed as `UpstreamBody`
+    /// (used by both HTTP/1.1 hyper connections and RFC 9113 §6.8 `h2` connections).
+    pub async fn handle_boxed_request(
+        &self,
+        req: Request<UpstreamBody>,
+        listen_port: u16,
+    ) -> Result<Response<ProxyBody>, Infallible> {
+        let client_version = req.version();
+        let decision = match self
+            .resolve_with_hold_gate(listen_port, req.uri(), req.headers())
+            .await
+        {
+            Ok(dec) => dec,
+            Err(resp) => return Ok(resp),
+        };
+        let started_at = Instant::now();
+        let stream_counter = ProxyStreamCounterGuard::acquire(&self.inner);
 
         let use_h2 = match decision.replica.endpoint.protocol {
             UpstreamProtocol::H2cGrpc => true,
@@ -228,12 +382,10 @@ impl SluiceProxy {
             UpstreamProtocol::AutoHttp => client_version == Version::HTTP_2,
         };
 
-        let shared_guard = Arc::new(decision.guard);
+        let shared_guard = Arc::new((decision.guard, stream_counter));
         let (parts, incoming_body) = req.into_parts();
-        let tracked_req_body: UpstreamBody = BoxBody::new(TrackedRequestBody::new(
-            incoming_body.map_err(ProxyError::UpstreamHttp),
-            Arc::clone(&shared_guard),
-        ));
+        let tracked_req_body: UpstreamBody =
+            BoxBody::new(TrackedRequestBody::new(incoming_body, Arc::clone(&shared_guard)));
 
         let upstream_req = match build_upstream_request(
             parts,
@@ -253,6 +405,16 @@ impl SluiceProxy {
             }
         };
 
+        let mut pending_slo = PendingSloGuard {
+            proxy: self.clone(),
+            service_name: decision.service_name.clone(),
+            revision_id: decision.revision_id.clone(),
+            is_canary: decision.is_canary,
+            slo: Arc::clone(&decision.slo),
+            started_at,
+            armed: true,
+        };
+
         let upstream_result = if use_h2 {
             self.inner
                 .upstream_pool
@@ -265,6 +427,7 @@ impl SluiceProxy {
                 .send_h1(&decision.replica, upstream_req)
                 .await
         };
+        pending_slo.disarm();
 
         let (up_res, h1_return_handle) = match upstream_result {
             Ok(pair) => pair,
@@ -310,7 +473,8 @@ impl SluiceProxy {
             if let Some(handle) = h1_return_handle {
                 handle.return_if_healthy(!outcome.cancelled && !outcome.stream_error);
             }
-            if !outcome.cancelled {
+            if !outcome.cancelled || is_canary {
+                let effective_error = outcome.stream_error || (is_canary && outcome.cancelled);
                 proxy_for_cb.record_slo_and_maybe_rollback(
                     &service_name,
                     &revision_id,
@@ -319,7 +483,7 @@ impl SluiceProxy {
                     outcome.status_code,
                     outcome.grpc_status,
                     outcome.latency_us,
-                    outcome.stream_error,
+                    effective_error,
                 );
             }
         });
@@ -339,9 +503,10 @@ impl SluiceProxy {
     async fn handle_upgrade_request(
         &self,
         mut req: Request<Incoming>,
-        decision: crate::routing::RouteDecision,
+        decision: RouteDecision,
         started_at: Instant,
     ) -> Response<ProxyBody> {
+        let stream_counter = ProxyStreamCounterGuard::acquire(&self.inner);
         let client_upgrade = hyper::upgrade::on(&mut req);
         let (parts, incoming_body) = req.into_parts();
         let up_body: UpstreamBody = BoxBody::new(incoming_body.map_err(ProxyError::UpstreamHttp));
@@ -363,12 +528,15 @@ impl SluiceProxy {
             }
         };
 
-        let mut up_res = match self
+        let mut pending_slo = PendingSloGuard::new(self.clone(), &decision, started_at);
+        let up_res_result = self
             .inner
             .upstream_pool
             .send_h1_upgrade(&decision.replica, upstream_req)
-            .await
-        {
+            .await;
+        pending_slo.disarm();
+
+        let mut up_res = match up_res_result {
             Ok(res) => res,
             Err(err) => {
                 tracing::debug!(error = %err, "upstream upgrade connect failed");
@@ -396,9 +564,11 @@ impl SluiceProxy {
             // Atomic handoff: acquire WsGuard BEFORE StreamGuard drops so in_flight + active_ws
             // never transiently drops to zero.
             let ws_guard = decision.guard.promote_to_ws();
+            let ws_counter = ProxyWsCounterGuard::acquire(&self.inner);
 
             tokio::spawn(async move {
                 let _ws_guard = ws_guard;
+                let _ws_counter = ws_counter;
                 match tokio::try_join!(client_upgrade, upstream_upgrade) {
                     Ok((client_io, upstream_io)) => {
                         let mut client_io = TokioIo::new(client_io);
@@ -429,17 +599,40 @@ impl SluiceProxy {
             return Response::from_parts(res_parts, empty_body);
         }
 
-        // Upstream declined upgrade (non-101): stream normal response under StreamGuard.
+        // Upstream declined upgrade (non-101): stream normal response under StreamGuard
+        // and record its outcome in SloTracker so 5xx/failed WS upgrades trip canary rollback.
         let (mut res_parts, body) = up_res.into_parts();
         let status_code = res_parts.status.as_u16();
         strip_hop_by_hop_headers(&mut res_parts.headers, false, false);
+
+        let proxy_for_cb = self.clone();
+        let service_name = decision.service_name;
+        let revision_id = decision.revision_id;
+        let is_canary = decision.is_canary;
+        let slo = decision.slo;
+        let completion = Box::new(move |outcome: crate::body::StreamOutcome| {
+            if !outcome.cancelled || is_canary {
+                let effective_error = outcome.stream_error || (is_canary && outcome.cancelled);
+                proxy_for_cb.record_slo_and_maybe_rollback(
+                    &service_name,
+                    &revision_id,
+                    is_canary,
+                    &slo,
+                    outcome.status_code,
+                    outcome.grpc_status,
+                    outcome.latency_us,
+                    effective_error,
+                );
+            }
+        });
+
         let tracked: ProxyBody = BoxBody::new(TrackedBody::new(
             body.map_err(ProxyError::UpstreamHttp),
-            decision.guard,
+            (decision.guard, stream_counter),
             status_code,
             None,
             started_at,
-            None,
+            Some(completion),
         ));
         Response::from_parts(res_parts, tracked)
     }

@@ -1,23 +1,103 @@
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::future::poll_fn;
+use h2::RecvStream;
+use h2::server::SendResponse;
+use http::{Request, Response, Version};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{BodyExt as _, combinators::BoxBody};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use sluice_proto::DrainPolicy;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::error::ProxyError;
+use crate::h2_drain::serve_h2_with_policy_watch;
 use crate::proxy::SluiceProxy;
+use crate::upstream::UpstreamBody;
 
-/// Running listener handle supporting graceful RFC 9113 §6.8 GOAWAY and HTTP/1.1 drain.
+/// RFC 9113 §3.4 HTTP/2 client connection preface (24 bytes).
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+struct ServerDrainState {
+    active_h2_conns: AtomicUsize,
+    active_h2_streams: Arc<AtomicUsize>,
+    h2_drained_notify: Notify,
+    h2_timed_out: AtomicBool,
+    timed_out_h2_streams: AtomicUsize,
+}
+
+impl ServerDrainState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active_h2_conns: AtomicUsize::new(0),
+            active_h2_streams: Arc::new(AtomicUsize::new(0)),
+            h2_drained_notify: Notify::new(),
+            h2_timed_out: AtomicBool::new(false),
+            timed_out_h2_streams: AtomicUsize::new(0),
+        })
+    }
+
+    fn record_h2_timeout(&self, streams: usize) {
+        self.timed_out_h2_streams
+            .fetch_add(streams, Ordering::SeqCst);
+        self.h2_timed_out.store(true, Ordering::SeqCst);
+    }
+
+    async fn wait_h2_conns_drained(&self) {
+        loop {
+            let notified = self.h2_drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_h2_conns.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct H2ConnGuard {
+    drain: Arc<ServerDrainState>,
+}
+
+impl H2ConnGuard {
+    fn acquire(drain: &Arc<ServerDrainState>) -> Self {
+        drain.active_h2_conns.fetch_add(1, Ordering::SeqCst);
+        Self {
+            drain: Arc::clone(drain),
+        }
+    }
+}
+
+impl Drop for H2ConnGuard {
+    fn drop(&mut self) {
+        if self.drain.active_h2_conns.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drain.h2_drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// Running listener handle supporting graceful RFC 9113 §6.8 two-step `GOAWAY` and HTTP/1.1 drain.
 pub struct ProxyServerHandle {
     local_addr: SocketAddr,
     stop_tx: oneshot::Sender<()>,
+    h2_shutdown_tx: watch::Sender<Option<DrainPolicy>>,
     accept_task: tokio::task::JoinHandle<GracefulShutdown>,
+    proxy: SluiceProxy,
+    drain_state: Arc<ServerDrainState>,
 }
 
 impl ProxyServerHandle {
@@ -25,41 +105,337 @@ impl ProxyServerHandle {
         self.local_addr
     }
 
+    fn live_active_counts(proxy: &SluiceProxy, drain_state: &ServerDrainState) -> (usize, usize) {
+        let (proxy_streams, proxy_ws) = proxy.active_counts();
+        let h2_streams = drain_state.active_h2_streams.load(Ordering::SeqCst);
+        let timed_out_h2 = drain_state.timed_out_h2_streams.load(Ordering::SeqCst);
+        (proxy_streams.max(h2_streams).max(timed_out_h2), proxy_ws)
+    }
+
     /// Stops accepting new TCP connections, triggers graceful RFC 9113 §6.8 two-step `GOAWAY`
     /// on all HTTP/2 connections and `Connection: close` on HTTP/1.1 connections, and waits
-    /// up to `policy.drain_timeout_ms` for active streams to complete.
+    /// up to `policy.drain_timeout_ms` for active streams and WebSockets to complete.
     pub async fn shutdown(self, policy: DrainPolicy) -> Result<(), ProxyError> {
-        let _ = self.stop_tx.send(());
-        let graceful = self
-            .accept_task
+        let Self {
+            stop_tx,
+            h2_shutdown_tx,
+            accept_task,
+            proxy,
+            drain_state,
+            ..
+        } = self;
+
+        let _ = stop_tx.send(());
+        let graceful = accept_task
             .await
             .map_err(|err| ProxyError::Internal(format!("accept loop join failed: {err}")))?;
 
+        let _ = h2_shutdown_tx.send(Some(policy));
+
         let timeout = Duration::from_millis(policy.drain_timeout_ms);
-        tokio::time::timeout(timeout, graceful.shutdown())
-            .await
-            .map_err(|_| ProxyError::DrainTimedOut {
-                remaining_in_flight: 1,
-                remaining_ws: 0,
-            })?;
+        let drain_all = async {
+            tokio::join!(
+                graceful.shutdown(),
+                drain_state.wait_h2_conns_drained(),
+                proxy.wait_until_ws_drained(),
+            );
+        };
+
+        if tokio::time::timeout(timeout, drain_all).await.is_err()
+            || drain_state.h2_timed_out.load(Ordering::SeqCst)
+        {
+            let (remaining_in_flight, remaining_ws) = Self::live_active_counts(&proxy, &drain_state);
+            return Err(ProxyError::DrainTimedOut {
+                remaining_in_flight,
+                remaining_ws,
+            });
+        }
+
         Ok(())
     }
 }
 
-fn auto_builder() -> auto::Builder<TokioExecutor> {
-    let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder.http1().preserve_header_case(true);
-    builder
-        .http2()
-        .timer(TokioTimer::new())
-        .keep_alive_interval(Some(Duration::from_secs(10)))
-        .keep_alive_timeout(Duration::from_secs(20))
-        .initial_stream_window_size(Some(2 * 1024 * 1024))
-        .initial_connection_window_size(Some(4 * 1024 * 1024));
-    builder
+/// Prepends already-sniffed connection preface bytes ahead of an underlying async stream.
+struct PrefixedIo<IO> {
+    prefix: [u8; 24],
+    pos: usize,
+    len: usize,
+    inner: IO,
 }
 
-/// Spawns a plaintext HTTP/1.1 + HTTP/2 (`h2c`) + WebSocket proxy listener.
+impl<IO> PrefixedIo<IO> {
+    fn new(inner: IO, prefix: [u8; 24], len: usize) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            len,
+            inner,
+        }
+    }
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for PrefixedIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.len {
+            let remaining = self.len - self.pos;
+            let to_copy = remaining.min(buf.remaining());
+            buf.put_slice(&self.prefix[self.pos..self.pos + to_copy]);
+            self.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Adapts an `h2::RecvStream` into an `http_body::Body` while releasing HTTP/2 flow-control
+/// windows and forwarding client trailers.
+struct H2RecvBody {
+    stream: RecvStream,
+    data_done: bool,
+}
+
+impl H2RecvBody {
+    fn new(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            data_done: false,
+        }
+    }
+}
+
+impl Body for H2RecvBody {
+    type Data = Bytes;
+    type Error = ProxyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if !self.data_done {
+            match self.stream.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let _ = self.stream.flow_control().release_capacity(chunk.len());
+                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Some(Err(ProxyError::H2(err))));
+                }
+                Poll::Ready(None) => {
+                    self.data_done = true;
+                }
+            }
+        }
+
+        match self.stream.poll_trailers(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(trailers))) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+            Poll::Ready(Ok(None)) => Poll::Ready(None),
+            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(ProxyError::H2(err)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.stream.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+async fn handle_h2_stream(
+    proxy: SluiceProxy,
+    listen_port: u16,
+    req: Request<RecvStream>,
+    mut respond: SendResponse<Bytes>,
+) {
+    let (mut parts, recv_stream) = req.into_parts();
+    parts.version = Version::HTTP_2;
+    let body: UpstreamBody = BoxBody::new(H2RecvBody::new(recv_stream));
+    let boxed_req = Request::from_parts(parts, body);
+
+    let resp = tokio::select! {
+        biased;
+        _ = poll_fn(|cx| respond.poll_reset(cx)) => {
+            // Client reset the stream before upstream headers arrived; drop `handle_boxed_request`
+            // immediately so PendingSloGuard & StreamGuard release cleanly.
+            return;
+        }
+        Ok(resp) = proxy.handle_boxed_request(boxed_req, listen_port) => resp,
+    };
+
+    let (mut res_parts, mut res_body) = resp.into_parts();
+    res_parts.version = Version::HTTP_2;
+    let end_of_stream = res_body.is_end_stream();
+    let head = Response::from_parts(res_parts, ());
+
+    let Ok(mut send) = respond.send_response(head, end_of_stream) else {
+        return;
+    };
+    if end_of_stream {
+        return;
+    }
+
+    let mut trailers_sent = false;
+    loop {
+        let next_frame = tokio::select! {
+            biased;
+            _ = poll_fn(|cx| send.poll_reset(cx)) => {
+                // Client reset/cancelled the stream mid-body; dropping `res_body` triggers
+                // TrackedBody::drop with `cancelled = true` and releases StreamGuard.
+                return;
+            }
+            frame = res_body.frame() => frame,
+        };
+
+        let Some(frame_res) = next_frame else {
+            break;
+        };
+
+        match frame_res {
+            Ok(frame) if frame.is_data() => {
+                let mut data = frame.into_data().expect("checked is_data");
+                while !data.is_empty() {
+                    send.reserve_capacity(data.len());
+                    let cap = poll_fn(|cx| {
+                        if send.poll_reset(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        send.poll_capacity(cx)
+                    })
+                    .await;
+                    match cap {
+                        Some(Ok(0)) => continue,
+                        Some(Ok(avail)) => {
+                            let chunk = data.split_to(avail.min(data.len()));
+                            if send.send_data(chunk, false).is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            Ok(frame) if frame.is_trailers() => {
+                let trailers = frame.into_trailers().expect("checked is_trailers");
+                let _ = send.send_trailers(trailers);
+                trailers_sent = true;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                send.send_reset(h2::Reason::INTERNAL_ERROR);
+                return;
+            }
+        }
+    }
+
+    if !trailers_sent {
+        let _ = send.send_data(Bytes::new(), true);
+    }
+}
+
+async fn serve_h2_connection<IO>(
+    io: IO,
+    proxy: SluiceProxy,
+    listen_port: u16,
+    shutdown_rx: watch::Receiver<Option<DrainPolicy>>,
+    drain_state: Arc<ServerDrainState>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _conn_guard = H2ConnGuard::acquire(&drain_state);
+    let active_counter = Arc::clone(&drain_state.active_h2_streams);
+    let proxy_for_streams = proxy.clone();
+    match serve_h2_with_policy_watch(
+        io,
+        shutdown_rx,
+        Some(active_counter),
+        move |req, respond| {
+            let proxy = proxy_for_streams.clone();
+            async move { handle_h2_stream(proxy, listen_port, req, respond).await }
+        },
+    )
+    .await
+    {
+        Ok((report, timed_out_streams)) => {
+            if report.timed_out {
+                drain_state.record_h2_timeout(timed_out_streams);
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "downstream HTTP/2 connection ended");
+        }
+    }
+}
+
+enum SniffOutcome {
+    Empty,
+    H2(PrefixedIo<TcpStream>),
+    Http1(PrefixedIo<TcpStream>),
+}
+
+async fn sniff_h2c_preface(
+    mut stream: TcpStream,
+    mut shutdown_rx: watch::Receiver<Option<DrainPolicy>>,
+) -> io::Result<SniffOutcome> {
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+
+    while len < H2_PREFACE.len() {
+        if shutdown_rx.borrow().is_some() {
+            return Ok(SniffOutcome::Empty);
+        }
+        let read_res = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || shutdown_rx.borrow().is_some() {
+                    return Ok(SniffOutcome::Empty);
+                }
+                continue;
+            }
+            res = stream.read(&mut buf[len..]) => res,
+        };
+        let n = read_res?;
+        if n == 0 {
+            if len == 0 {
+                return Ok(SniffOutcome::Empty);
+            }
+            return Ok(SniffOutcome::Http1(PrefixedIo::new(stream, buf, len)));
+        }
+        len += n;
+        if buf[..len] != H2_PREFACE[..len] {
+            return Ok(SniffOutcome::Http1(PrefixedIo::new(stream, buf, len)));
+        }
+    }
+
+    Ok(SniffOutcome::H2(PrefixedIo::new(stream, buf, len)))
+}
+
+/// Spawns a plaintext HTTP/1.1 + HTTP/2 (`h2c` via RFC 9113 §6.8 two-step GOAWAY) + WebSocket
+/// proxy listener.
 pub async fn serve_tcp(
     listener: TcpListener,
     proxy: SluiceProxy,
@@ -67,6 +443,10 @@ pub async fn serve_tcp(
     let local_addr = listener.local_addr().map_err(ProxyError::Connect)?;
     let listen_port = local_addr.port();
     let (stop_tx, mut stop_rx) = oneshot::channel();
+    let (h2_shutdown_tx, h2_shutdown_rx) = watch::channel(None::<DrainPolicy>);
+    let drain_state = ServerDrainState::new();
+    let proxy_for_accept = proxy.clone();
+    let drain_for_accept = Arc::clone(&drain_state);
 
     let accept_task = tokio::spawn(async move {
         let graceful = GracefulShutdown::new();
@@ -79,18 +459,37 @@ pub async fn serve_tcp(
                         break;
                     };
                     let _ = stream.set_nodelay(true);
-                    let proxy = proxy.clone();
+                    let proxy = proxy_for_accept.clone();
                     let watcher = graceful.watcher();
+                    let h2_rx = h2_shutdown_rx.clone();
+                    let drain = Arc::clone(&drain_for_accept);
                     tokio::spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let service = service_fn(move |req| {
-                            let proxy = proxy.clone();
-                            async move { proxy.handle_request(req, listen_port).await }
-                        });
-                        let builder = auto_builder();
-                        let conn = builder.serve_connection_with_upgrades(io, service);
-                        if let Err(err) = watcher.watch(conn).await {
-                            tracing::debug!(error = %err, "downstream TCP connection ended");
+                        let outcome = match sniff_h2c_preface(stream, h2_rx.clone()).await {
+                            Ok(o) => o,
+                            Err(err) => {
+                                tracing::debug!(error = %err, "TCP preface sniff failed");
+                                return;
+                            }
+                        };
+                        match outcome {
+                            SniffOutcome::Empty => {}
+                            SniffOutcome::H2(io) => {
+                                serve_h2_connection(io, proxy, listen_port, h2_rx, drain).await;
+                            }
+                            SniffOutcome::Http1(io) => {
+                                let service = service_fn(move |req| {
+                                    let proxy = proxy.clone();
+                                    async move { proxy.handle_request(req, listen_port).await }
+                                });
+                                let mut builder = auto::Builder::new(TokioExecutor::new());
+                                builder.http1().preserve_header_case(true);
+                                let builder = builder.http1_only();
+                                let conn =
+                                    builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+                                if let Err(err) = watcher.watch(conn).await {
+                                    tracing::debug!(error = %err, "downstream HTTP/1.1 connection ended");
+                                }
+                            }
                         }
                     });
                 }
@@ -102,11 +501,14 @@ pub async fn serve_tcp(
     Ok(ProxyServerHandle {
         local_addr,
         stop_tx,
+        h2_shutdown_tx,
         accept_task,
+        proxy,
+        drain_state,
     })
 }
 
-/// Spawns a TLS ALPN (`h2` + `http/1.1`) + WebSocket proxy listener.
+/// Spawns a TLS ALPN (`h2` via RFC 9113 §6.8 two-step GOAWAY + `http/1.1`) + WebSocket listener.
 pub async fn serve_tls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -115,6 +517,10 @@ pub async fn serve_tls(
     let local_addr = listener.local_addr().map_err(ProxyError::Connect)?;
     let listen_port = local_addr.port();
     let (stop_tx, mut stop_rx) = oneshot::channel();
+    let (h2_shutdown_tx, h2_shutdown_rx) = watch::channel(None::<DrainPolicy>);
+    let drain_state = ServerDrainState::new();
+    let proxy_for_accept = proxy.clone();
+    let drain_for_accept = Arc::clone(&drain_state);
 
     let accept_task = tokio::spawn(async move {
         let graceful = GracefulShutdown::new();
@@ -128,8 +534,10 @@ pub async fn serve_tls(
                     };
                     let _ = stream.set_nodelay(true);
                     let acceptor = acceptor.clone();
-                    let proxy = proxy.clone();
+                    let proxy = proxy_for_accept.clone();
                     let watcher = graceful.watcher();
+                    let h2_rx = h2_shutdown_rx.clone();
+                    let drain = Arc::clone(&drain_for_accept);
                     tokio::spawn(async move {
                         let tls_stream = match acceptor.accept(stream).await {
                             Ok(s) => s,
@@ -138,15 +546,22 @@ pub async fn serve_tls(
                                 return;
                             }
                         };
-                        let io = TokioIo::new(tls_stream);
-                        let service = service_fn(move |req| {
-                            let proxy = proxy.clone();
-                            async move { proxy.handle_request(req, listen_port).await }
-                        });
-                        let builder = auto_builder();
-                        let conn = builder.serve_connection_with_upgrades(io, service);
-                        if let Err(err) = watcher.watch(conn).await {
-                            tracing::debug!(error = %err, "downstream TLS connection ended");
+                        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+                        if is_h2 {
+                            serve_h2_connection(tls_stream, proxy, listen_port, h2_rx, drain).await;
+                        } else {
+                            let io = TokioIo::new(tls_stream);
+                            let service = service_fn(move |req| {
+                                let proxy = proxy.clone();
+                                async move { proxy.handle_request(req, listen_port).await }
+                            });
+                            let mut builder = auto::Builder::new(TokioExecutor::new());
+                            builder.http1().preserve_header_case(true);
+                            let builder = builder.http1_only();
+                            let conn = builder.serve_connection_with_upgrades(io, service);
+                            if let Err(err) = watcher.watch(conn).await {
+                                tracing::debug!(error = %err, "downstream TLS HTTP/1.1 connection ended");
+                            }
                         }
                     });
                 }
@@ -158,6 +573,9 @@ pub async fn serve_tls(
     Ok(ProxyServerHandle {
         local_addr,
         stop_tx,
+        h2_shutdown_tx,
         accept_task,
+        proxy,
+        drain_state,
     })
 }

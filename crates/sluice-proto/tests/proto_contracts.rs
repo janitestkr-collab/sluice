@@ -8,10 +8,10 @@ use sluice_proto::pb::virtax::cluster::Placed;
 use sluice_proto::pb::virtax::control::machine::CreateRequest;
 use sluice_proto::pb::virtax::machine::{FromPoint, Start, start};
 use sluice_proto::{
-    BeaconEvent, CowRegionEntry, CowSnapshot, DrainPolicy, DropsSnapshot, EgressPolicy, MatchRule,
-    PROOF_SCHEMA_VERSION, ProbeKind, ProbeSpec, ProofCheck, ProofEnvironment, ProofReport,
-    ReadyBeaconRequest, ReceiptEvent, ReceiptEventKind, ReplicaPhase, ScalePolicy, ServiceSpec,
-    SloPolicy, SpecError, TransportMode, UpstreamProtocol, VIRTAX_DROPS_SLOTS,
+    BeaconEvent, CowRegionEntry, CowSnapshot, DrainPolicy, DropsSnapshot, EgressPolicy, EgressRule,
+    MatchRule, PROOF_SCHEMA_VERSION, ProbeKind, ProbeSpec, ProofCheck, ProofEnvironment,
+    ProofReport, ReadyBeaconRequest, ReceiptEvent, ReceiptEventKind, ReplicaPhase, ScalePolicy,
+    ServiceSpec, SloPolicy, SpecError, TransportMode, UpstreamProtocol, VIRTAX_DROPS_SLOTS,
 };
 
 fn sample_service_spec() -> ServiceSpec {
@@ -93,6 +93,58 @@ fn service_spec_validation_enforces_invariants() {
     let mut bad = sample_service_spec();
     bad.canary_slo.max_5xx_ratio = 1.5;
     assert_eq!(bad.validate(), Err(SpecError::InvalidErrorRatio));
+
+    // EgressRule port ranges: 0..=0 (all ports) and valid 1..=65535 ranges pass;
+    // partial-zero and inverted ranges must be rejected.
+    let mut valid_egress = sample_service_spec();
+    valid_egress.egress_mode = EgressPolicy::Rules {
+        rules: vec![
+            EgressRule {
+                cidr: "10.0.0.0/8".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 0,
+                port_end: 0,
+                allow: true,
+            },
+            EgressRule {
+                cidr: "1.1.1.1/32".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 443,
+                port_end: 443,
+                allow: true,
+            },
+            EgressRule {
+                cidr: "10.64.0.0/16".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 8000,
+                port_end: 8080,
+                allow: true,
+            },
+        ],
+    };
+    valid_egress
+        .validate()
+        .expect("0..=0 and 1..=65535 ranges must pass");
+
+    for (port_start, port_end) in [(0, 443), (443, 0), (8080, 8000)] {
+        let mut bad = sample_service_spec();
+        bad.egress_mode = EgressPolicy::Rules {
+            rules: vec![EgressRule {
+                cidr: "10.0.0.0/8".to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start,
+                port_end,
+                allow: true,
+            }],
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(SpecError::InvalidEgressPortRange {
+                port_start,
+                port_end
+            })
+        );
+    }
 }
 
 #[test]
@@ -181,6 +233,23 @@ fn beacon_receipt_cow_drops_and_proof_report_round_trip() {
     assert_eq!(cow.logical_bytes_for_machines(&ids), 128 * 1024 * 1024);
     assert_eq!(cow.private_held_bytes_for_machines(&ids), 16 * 1024 * 1024);
     assert!((cow.shared_ratio_for_machines(&ids) - 0.875).abs() < 1e-9);
+
+    let baseline_cow = CowSnapshot {
+        abi_version: 2,
+        captured_at_ms: 1_798_185_600_000,
+        in_memory_bytes: 32 * 1024 * 1024,
+        put_away_bytes: 0,
+        room_bytes: 1024 * 1024 * 1024,
+        layers: 1,
+        regions_total: 0,
+        regions: vec![],
+    };
+    let delta = cow.physical_delta_since(&baseline_cow, &ids, Some(80 * 1024 * 1024));
+    assert_eq!(delta.in_memory_delta_bytes, 96 * 1024 * 1024);
+    assert_eq!(delta.private_held_bytes, 16 * 1024 * 1024);
+    assert_eq!(delta.machine_count, 2);
+    // 2 cold VMs = 160 MiB; actual physical growth = 96 MiB -> 40% physical CoW savings.
+    assert!((delta.physical_savings_ratio.unwrap() - 0.4).abs() < 1e-9);
 
     let mut before_slots = [0u64; VIRTAX_DROPS_SLOTS];
     before_slots[9] = 3;

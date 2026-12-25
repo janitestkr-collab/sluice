@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sluice_proto::SloPolicy;
@@ -7,7 +7,7 @@ use sluice_proto::SloPolicy;
 /// Number of 1-second rolling buckets tracked by `SloTracker`.
 pub const SLO_BUCKETS: usize = 10;
 
-/// Fixed microsecond upper bounds for lock-free p99 latency estimation.
+/// Fixed microsecond upper bounds for p99 latency estimation.
 const LATENCY_BOUNDS_US: [u64; 36] = [
     100, 250, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 20_000, 30_000, 40_000, 50_000, 75_000,
     100_000, 125_000, 150_000, 200_000, 250_000, 300_000, 400_000, 500_000, 750_000, 1_000_000,
@@ -55,68 +55,91 @@ pub struct SloTripEvent {
 }
 
 #[derive(Debug)]
+struct BucketData {
+    epoch_sec: Option<u64>,
+    ok: u64,
+    err_5xx: u64,
+    grpc_err: u64,
+    latency_sum_us: u64,
+    latency_max_us: u64,
+    latency_bins: [u64; LATENCY_BINS],
+}
+
+impl BucketData {
+    fn new() -> Self {
+        Self {
+            epoch_sec: None,
+            ok: 0,
+            err_5xx: 0,
+            grpc_err: 0,
+            latency_sum_us: 0,
+            latency_max_us: 0,
+            latency_bins: [0; LATENCY_BINS],
+        }
+    }
+
+    fn reset_for_epoch(&mut self, epoch_sec: u64) {
+        self.epoch_sec = Some(epoch_sec);
+        self.ok = 0;
+        self.err_5xx = 0;
+        self.grpc_err = 0;
+        self.latency_sum_us = 0;
+        self.latency_max_us = 0;
+        self.latency_bins.fill(0);
+    }
+
+    fn record(
+        &mut self,
+        status_code: u16,
+        grpc_status: Option<i32>,
+        latency_us: u64,
+        stream_error: bool,
+    ) {
+        if stream_error || status_code >= 500 {
+            self.err_5xx = self.err_5xx.saturating_add(1);
+        } else if grpc_status.is_some_and(|code| code != 0) {
+            self.grpc_err = self.grpc_err.saturating_add(1);
+        } else {
+            self.ok = self.ok.saturating_add(1);
+        }
+        self.latency_sum_us = self.latency_sum_us.saturating_add(latency_us);
+        self.latency_max_us = self.latency_max_us.max(latency_us);
+        self.latency_bins[latency_bin_index(latency_us)] += 1;
+    }
+}
+
+/// Per-slot synchronized bucket preventing preempted-writer rollover corruption and torn reads.
+#[derive(Debug)]
 struct SloBucket {
-    /// Stores `(slot_epoch << 1)` when ready or `(slot_epoch << 1) | 1` while resetting.
-    /// `slot_epoch = epoch_sec + 1` so `0` always denotes an uninitialized bucket.
-    state: AtomicU64,
-    ok: AtomicU64,
-    err_5xx: AtomicU64,
-    grpc_err: AtomicU64,
-    latency_sum_us: AtomicU64,
-    latency_max_us: AtomicU64,
-    latency_bins: [AtomicU64; LATENCY_BINS],
+    inner: Mutex<BucketData>,
 }
 
 impl SloBucket {
     fn new() -> Self {
         Self {
-            state: AtomicU64::new(0),
-            ok: AtomicU64::new(0),
-            err_5xx: AtomicU64::new(0),
-            grpc_err: AtomicU64::new(0),
-            latency_sum_us: AtomicU64::new(0),
-            latency_max_us: AtomicU64::new(0),
-            latency_bins: std::array::from_fn(|_| AtomicU64::new(0)),
+            inner: Mutex::new(BucketData::new()),
         }
     }
 
-    fn reset_counters(&self) {
-        self.ok.store(0, Ordering::Relaxed);
-        self.err_5xx.store(0, Ordering::Relaxed);
-        self.grpc_err.store(0, Ordering::Relaxed);
-        self.latency_sum_us.store(0, Ordering::Relaxed);
-        self.latency_max_us.store(0, Ordering::Relaxed);
-        for bin in &self.latency_bins {
-            bin.store(0, Ordering::Relaxed);
-        }
-    }
-
-    fn ensure_epoch(&self, epoch_sec: u64) -> bool {
-        let slot_epoch = epoch_sec.saturating_add(1);
-        let ready = slot_epoch << 1;
-        let resetting = ready | 1;
-
-        loop {
-            let cur = self.state.load(Ordering::Acquire);
-            if cur == ready {
-                return true;
+    fn record_for_epoch(
+        &self,
+        epoch_sec: u64,
+        status_code: u16,
+        grpc_status: Option<i32>,
+        latency_us: u64,
+        stream_error: bool,
+    ) {
+        let mut data = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match data.epoch_sec {
+            Some(cur) if cur > epoch_sec => {
+                // Sample belongs to an older epoch already rolled over; discard cleanly.
             }
-            if cur > ready {
-                // Sample belongs to an older bucket already superseded.
-                return false;
+            Some(cur) if cur == epoch_sec => {
+                data.record(status_code, grpc_status, latency_us, stream_error);
             }
-            if cur & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            if self
-                .state
-                .compare_exchange_weak(cur, resetting, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.reset_counters();
-                self.state.store(ready, Ordering::Release);
-                return true;
+            _ => {
+                data.reset_for_epoch(epoch_sec);
+                data.record(status_code, grpc_status, latency_us, stream_error);
             }
         }
     }
@@ -128,7 +151,7 @@ fn latency_bin_index(latency_us: u64) -> usize {
     }
 }
 
-/// Lock-free 10-bucket 1-second rolling SLO ring buffer and automatic circuit breaker.
+/// 10-bucket 1-second rolling SLO ring buffer and automatic circuit breaker.
 #[derive(Debug)]
 pub struct SloTracker {
     policy: SloPolicy,
@@ -184,24 +207,13 @@ impl SloTracker {
         stream_error: bool,
     ) -> Option<SloTripReason> {
         let idx = (epoch_sec as usize) % SLO_BUCKETS;
-        let bucket = &self.buckets[idx];
-        if bucket.ensure_epoch(epoch_sec) {
-            if stream_error || status_code >= 500 {
-                bucket.err_5xx.fetch_add(1, Ordering::Relaxed);
-            } else if grpc_status.is_some_and(|code| code != 0) {
-                bucket.grpc_err.fetch_add(1, Ordering::Relaxed);
-            } else {
-                bucket.ok.fetch_add(1, Ordering::Relaxed);
-            }
-
-            bucket
-                .latency_sum_us
-                .fetch_add(latency_us, Ordering::Relaxed);
-            bucket
-                .latency_max_us
-                .fetch_max(latency_us, Ordering::Relaxed);
-            bucket.latency_bins[latency_bin_index(latency_us)].fetch_add(1, Ordering::Relaxed);
-        }
+        self.buckets[idx].record_for_epoch(
+            epoch_sec,
+            status_code,
+            grpc_status,
+            latency_us,
+            stream_error,
+        );
 
         if !self.policy.auto_rollback || self.is_tripped() {
             return None;
@@ -254,28 +266,26 @@ impl SloTracker {
         let mut merged_bins = [0u64; LATENCY_BINS];
 
         for bucket in &self.buckets {
-            let raw = bucket.state.load(Ordering::Acquire);
-            if raw == 0 || (raw & 1) == 1 {
+            let data = bucket.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(bucket_sec) = data.epoch_sec else {
                 continue;
-            }
-            let bucket_sec = (raw >> 1).saturating_sub(1);
+            };
             if bucket_sec > now_sec || now_sec - bucket_sec >= window {
                 continue;
             }
 
-            ok += bucket.ok.load(Ordering::Relaxed);
-            err_5xx += bucket.err_5xx.load(Ordering::Relaxed);
-            grpc_err += bucket.grpc_err.load(Ordering::Relaxed);
-            latency_sum_us =
-                latency_sum_us.saturating_add(bucket.latency_sum_us.load(Ordering::Relaxed));
-            latency_max_us = latency_max_us.max(bucket.latency_max_us.load(Ordering::Relaxed));
-            for (dst, src) in merged_bins.iter_mut().zip(bucket.latency_bins.iter()) {
-                *dst += src.load(Ordering::Relaxed);
+            ok = ok.saturating_add(data.ok);
+            err_5xx = err_5xx.saturating_add(data.err_5xx);
+            grpc_err = grpc_err.saturating_add(data.grpc_err);
+            latency_sum_us = latency_sum_us.saturating_add(data.latency_sum_us);
+            latency_max_us = latency_max_us.max(data.latency_max_us);
+            for (dst, &src) in merged_bins.iter_mut().zip(data.latency_bins.iter()) {
+                *dst = dst.saturating_add(src);
             }
         }
 
-        let total_samples = ok + err_5xx + grpc_err;
-        let bad = err_5xx + grpc_err;
+        let total_samples = ok.saturating_add(err_5xx).saturating_add(grpc_err);
+        let bad = err_5xx.saturating_add(grpc_err);
         let error_ratio = if total_samples == 0 {
             0.0
         } else {
