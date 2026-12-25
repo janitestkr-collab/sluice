@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Sluice Contributors
+
+syntax = "proto3";
+
+package sluice.probe;
+
+service Probe {
+  rpc Status(StatusRequest) returns (StatusReply);
+  rpc Quiesce(QuiesceRequest) returns (QuiesceReply);
+}
+
+message StatusRequest {}
+
+message StatusReply {
+  string machine_id = 1;
+  uint64 restored_seq = 2;
+  string restored_why = 3;
+  bool app_listening = 4;
+  uint64 hook_count = 5;
+}
+
+message QuiesceRequest {
+  uint32 timeout_ms = 1;
+}
+
+message QuiesceReply {
+  bool ready_for_capture = 1;
+}

@@ -1,0 +1,22 @@
+[package]
+name = "sluice-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Direct Linux /dev/virtax-control ABI v2 ioctl reader, unpinned VIRTAX_DROPS eBPF reader, and SO_PEERCRED/HMAC beacon channel"
+
+[dependencies]
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sluice-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

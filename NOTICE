@@ -1,0 +1,27 @@
+Sluice
+Copyright (c) 2026 Sluice Contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Notices
+===================
+
+1. Virtax Protocol Definitions (Apache-2.0)
+   Selected `.proto` interface definitions under `crates/sluice-proto/proto/virtax/`
+   are vendored from boxd-sh/virtax v0.1.20 (`https://github.com/boxd-sh/virtax`),
+   which is licensed under the Apache License, Version 2.0 per upstream `REUSE.toml`.
+
+   Copyright (c) 2026 Azin Tech Operating Company B.V.
+   Required Notice: Copyright (c) 2026 Azin Tech Operating Company B.V.
+
+   SPDX provenance comment headers were prepended to the vendored `.proto` files;
+   the protobuf package, service, message, and field definitions are unmodified.
+
+2. Virtax Host Kernel ABI & eBPF Map Layout Constants (GPL-2.0-only OR MIT)
+   The Linux ioctl struct layouts and eBPF drop-reason constants implemented in
+   `crates/sluice-sys` match the public interface definitions in boxd-sh/virtax
+   v0.1.20 (`worker/kernel/c/abi.h`, `worker/kernel/zig/abi.zig`, and
+   `worker/network/maps/src/lib.rs`), licensed under `GPL-2.0-only OR MIT`
+   per upstream `REUSE.toml` (consumed under the MIT option).
+
+   Copyright (c) 2026 Azin Tech Operating Company B.V.

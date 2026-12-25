@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sluice-proto",
+    "crates/sluice-sys",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/janitestkr-collab/sluice"
+
+[workspace.dependencies]
+sluice-proto = { path = "crates/sluice-proto" }
+sluice-sys = { path = "crates/sluice-sys" }
+
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+libc = "0.2"
+prost = "0.14"
+prost-types = "0.14"
+protox = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+toml = "1"
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "router", "server", "transport", "tls-ring", "tls-native-roots"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

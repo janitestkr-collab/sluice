@@ -1,0 +1,35 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Virtax runtime secrets & state (NEVER commit)
+.virtax/
+.virtax-state/
+.virtax-state-work/
+.sluice-env
+cluster.toml
+*.key
+*.pem
+*.crt
+*.p12
+.env
+.env.*
+
+# Runtime / benchmark outputs & caches
+/results/
+.cache/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / UI
+node_modules/
+dist/
+.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

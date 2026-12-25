@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Azin Tech Operating Company B.V.
+// Vendored from boxd-sh/virtax v0.1.20 (Apache-2.0 edge protocol definitions).
+syntax = "proto3";
+
+package virtax.init;
+
+import "virtax/init/init.proto";
+
+service Guest {
+  rpc Configure(ConfigureRequest) returns (ConfigureAnswer);
+  rpc Hook(HookRequest) returns (HookAnswer);
+}
+
+enum Why {
+  WHY_STARTED = 0;
+  WHY_CONFIG_CHANGED = 1;
+}
+
+message ConfigureRequest {
+  string config = 1;
+  string machine = 2;
+  Why why = 3;
+}
+
+message ConfigureAnswer {
+  bool configured = 1;
+}
+
+message HookRequest {
+  virtax.init.Hook moment = 1;
+}
+
+message HookAnswer {
+  bool done = 1;
+}
