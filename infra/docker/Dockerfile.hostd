@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+# SPDX-License-Identifier: Apache-2.0
+# Deterministic static x86_64-unknown-linux-musl OCI image for sluice-hostd.
+# Compatible with: docker build --provenance=false -f infra/docker/Dockerfile.hostd .
+
+ARG RUST_IMAGE=rust:1-bookworm
+FROM --platform=linux/amd64 ${RUST_IMAGE} AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools binutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    RUSTFLAGS="-C target-feature=+crt-static -C strip=symbols --remap-path-prefix=/src=/build" \
+    SOURCE_DATE_EPOCH=0
+
+RUN cargo build --release --locked \
+        --target x86_64-unknown-linux-musl \
+        --package sluice-hostd \
+        --bin sluice-hostd \
+    && ! readelf -l target/x86_64-unknown-linux-musl/release/sluice-hostd | grep -q INTERP \
+    && ! readelf -d target/x86_64-unknown-linux-musl/release/sluice-hostd | grep -q NEEDED \
+    && install -D -m 0755 target/x86_64-unknown-linux-musl/release/sluice-hostd /out/sluice-hostd \
+    && touch -d '@0' /out/sluice-hostd
+
+FROM scratch
+COPY --from=builder /out/sluice-hostd /sluice-hostd
+EXPOSE 7490
+ENTRYPOINT ["/sluice-hostd"]

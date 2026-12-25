@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2026 Sluice Contributors
+
+syntax = "proto3";
+
+package sluice.echo;
+
+service Echo {
+  rpc BidiEcho(stream EchoMessage) returns (stream EchoMessage);
+}
+
+message EchoMessage {
+  uint64 seq = 1;
+  string payload = 2;
+  uint32 delay_ms = 3;
+}
