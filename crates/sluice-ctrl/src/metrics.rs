@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST};
 use http::{Method, Request, Uri};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
@@ -38,6 +38,49 @@ pub const DEFAULT_OTLP_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub const DEFAULT_OTLP_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum spans grouped into a single OTLP/HTTP JSON `v1/traces` POST.
 pub const DEFAULT_OTLP_MAX_BATCH_SIZE: usize = 32;
+
+/// Maximum response body size buffered from an OTLP collector HTTP response.
+const MAX_OTLP_RESPONSE_BODY_BYTES: usize = 64 * 1024;
+
+/// Strips embedded userinfo (`user:pass@`), query strings (`?...`), and fragments (`#...`)
+/// from an OTLP endpoint URL before writing it to logs or error messages.
+pub fn redact_url_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    if let Some(scheme_end) = without_query.find("://") {
+        let scheme_prefix = &without_query[..scheme_end + 3];
+        let rest = &without_query[scheme_end + 3..];
+        let (authority, path) = match rest.find('/') {
+            Some(slash_idx) => (&rest[..slash_idx], &rest[slash_idx..]),
+            None => (rest, ""),
+        };
+        let clean_authority = match authority.rfind('@') {
+            Some(at_idx) => &authority[at_idx + 1..],
+            None => authority,
+        };
+        format!("{scheme_prefix}{clean_authority}{path}")
+    } else {
+        let (head, tail) = match without_query.find('/') {
+            Some(slash_idx) => (&without_query[..slash_idx], &without_query[slash_idx..]),
+            None => (without_query, ""),
+        };
+        let clean_head = match head.rfind('@') {
+            Some(at_idx) => &head[at_idx + 1..],
+            None => head,
+        };
+        format!("{clean_head}{tail}")
+    }
+}
+
+fn write_counter_header(out: &mut String, base: &str, help: &str, openmetrics: bool) {
+    if openmetrics {
+        let _ = writeln!(out, "# HELP {base} {help}");
+        let _ = writeln!(out, "# TYPE {base} counter");
+    } else {
+        let _ = writeln!(out, "# HELP {base}_total {help}");
+        let _ = writeln!(out, "# TYPE {base}_total counter");
+    }
+}
 
 const CORE_DROP_SLOTS: [usize; 4] = [
     DROP_REASON_EGRESS,
@@ -253,19 +296,29 @@ impl MetricsRegistry {
         self.otlp_dropped_spans_total.load(Ordering::Relaxed)
     }
 
+    pub fn otlp_export_errors_total(&self) -> u64 {
+        self.otlp_export_errors_total.load(Ordering::Relaxed)
+    }
+
     /// Renders all Sluice counters, gauges, and histograms in Prometheus/OpenMetrics text format.
-    pub fn render_prometheus(&self, input: &MetricsRenderInput, openmetrics_eof: bool) -> String {
+    pub fn render_prometheus(&self, input: &MetricsRenderInput, openmetrics: bool) -> String {
         let mut out = String::with_capacity(4096);
 
         // 1. Cutover counters & duration histogram.
-        out.push_str("# HELP sluice_cutovers_total Total completed rolling service cutovers.\n");
-        out.push_str("# TYPE sluice_cutovers_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_cutovers",
+            "Total completed rolling service cutovers.",
+            openmetrics,
+        );
         let _ = writeln!(out, "sluice_cutovers_total {}", self.cutovers_total());
 
-        out.push_str(
-            "# HELP sluice_cutover_dropped_streams_total Total active streams or WebSockets dropped during cutover drains.\n",
+        write_counter_header(
+            &mut out,
+            "sluice_cutover_dropped_streams",
+            "Total active streams or WebSockets dropped during cutover drains.",
+            openmetrics,
         );
-        out.push_str("# TYPE sluice_cutover_dropped_streams_total counter\n");
         let _ = writeln!(
             out,
             "sluice_cutover_dropped_streams_total {}",
@@ -321,8 +374,12 @@ impl MetricsRegistry {
             );
         }
 
-        out.push_str("# HELP sluice_hold_gate_rejected_503_total Total HoldGate overflow requests rejected with HTTP 503.\n");
-        out.push_str("# TYPE sluice_hold_gate_rejected_503_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_hold_gate_rejected_503",
+            "Total HoldGate overflow requests rejected with HTTP 503.",
+            openmetrics,
+        );
         for svc in &input.services {
             let _ = writeln!(
                 out,
@@ -341,8 +398,12 @@ impl MetricsRegistry {
         for svc in &input.services {
             slo_rollbacks.entry(svc.service.clone()).or_insert(0);
         }
-        out.push_str("# HELP sluice_slo_rollbacks_total Total automatic SLO circuit-breaker rollbacks per service.\n");
-        out.push_str("# TYPE sluice_slo_rollbacks_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_slo_rollbacks",
+            "Total automatic SLO circuit-breaker rollbacks per service.",
+            openmetrics,
+        );
         for (svc, count) in &slo_rollbacks {
             let _ = writeln!(
                 out,
@@ -384,8 +445,12 @@ impl MetricsRegistry {
         for svc in &input.services {
             burst_forks.entry(svc.service.clone()).or_insert(0);
         }
-        out.push_str("# HELP sluice_burst_forks_total Total warm-Point CoW burst replicas forked per service.\n");
-        out.push_str("# TYPE sluice_burst_forks_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_burst_forks",
+            "Total warm-Point CoW burst replicas forked per service.",
+            openmetrics,
+        );
         for (svc, count) in &burst_forks {
             let _ = writeln!(
                 out,
@@ -421,8 +486,12 @@ impl MetricsRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        out.push_str("# HELP sluice_restore_drills_total Total dry-boot restore drills executed by outcome.\n");
-        out.push_str("# TYPE sluice_restore_drills_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_restore_drills",
+            "Total dry-boot restore drills executed by outcome.",
+            openmetrics,
+        );
         for ((svc, outcome), count) in &drills {
             let _ = writeln!(
                 out,
@@ -462,8 +531,12 @@ impl MetricsRegistry {
                 *entry = (*entry).max(val);
             }
         }
-        out.push_str("# HELP sluice_virtax_drops_total Virtax eBPF VIRTAX_DROPS packet counter by canonical reason.\n");
-        out.push_str("# TYPE sluice_virtax_drops_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_virtax_drops",
+            "Virtax eBPF VIRTAX_DROPS packet counter by canonical reason.",
+            openmetrics,
+        );
         for (reason, count) in &drops_by_reason {
             let _ = writeln!(
                 out,
@@ -473,23 +546,43 @@ impl MetricsRegistry {
         }
 
         // 7. OTLP exporter queue health counters.
-        out.push_str("# HELP sluice_otlp_exported_spans_total Total OTLP spans exported via HTTP JSON.\n");
-        out.push_str("# TYPE sluice_otlp_exported_spans_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_otlp_exported_spans",
+            "Total OTLP spans exported via HTTP JSON.",
+            openmetrics,
+        );
         let _ = writeln!(
             out,
             "sluice_otlp_exported_spans_total {}",
             self.otlp_exported_spans_total()
         );
 
-        out.push_str("# HELP sluice_otlp_dropped_spans_total Total OTLP spans dropped due to bounded queue saturation.\n");
-        out.push_str("# TYPE sluice_otlp_dropped_spans_total counter\n");
+        write_counter_header(
+            &mut out,
+            "sluice_otlp_dropped_spans",
+            "Total OTLP spans dropped due to bounded queue saturation.",
+            openmetrics,
+        );
         let _ = writeln!(
             out,
             "sluice_otlp_dropped_spans_total {}",
             self.otlp_dropped_spans_total()
         );
 
-        if openmetrics_eof {
+        write_counter_header(
+            &mut out,
+            "sluice_otlp_export_errors",
+            "Total OTLP HTTP export batch failures.",
+            openmetrics,
+        );
+        let _ = writeln!(
+            out,
+            "sluice_otlp_export_errors_total {}",
+            self.otlp_export_errors_total()
+        );
+
+        if openmetrics {
             out.push_str("# EOF\n");
         }
         out
@@ -728,20 +821,46 @@ enum ExporterMsg {
 }
 
 /// Bounded, non-blocking OTLP/HTTP JSON (`v1/traces`) exporter that never stalls control-plane paths.
-#[derive(Debug)]
 pub struct OtlpExporter {
     traces_url: String,
     metrics_url: String,
     http_timeout: Duration,
+    tls_connector: Result<Option<TlsConnector>, String>,
     tx: mpsc::Sender<ExporterMsg>,
     metrics: Arc<MetricsRegistry>,
     worker: AbortHandle,
+}
+
+impl std::fmt::Debug for OtlpExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpExporter")
+            .field("traces_url", &redact_url_for_log(&self.traces_url))
+            .field("metrics_url", &redact_url_for_log(&self.metrics_url))
+            .field("http_timeout", &self.http_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for OtlpExporter {
     fn drop(&mut self) {
         self.worker.abort();
     }
+}
+
+fn validate_otlp_endpoint(url: &str) -> Result<bool, String> {
+    let safe_url = redact_url_for_log(url);
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("invalid OTLP URL {safe_url:?}: {e}"))?;
+    let is_tls = match uri.scheme_str().unwrap_or("http") {
+        "http" => false,
+        "https" => true,
+        other => return Err(format!("unsupported OTLP URL scheme {other:?}")),
+    };
+    if uri.host().is_none() {
+        return Err(format!("missing host in OTLP URL {safe_url:?}"));
+    }
+    Ok(is_tls)
 }
 
 impl OtlpExporter {
@@ -753,15 +872,45 @@ impl OtlpExporter {
         let flush_interval = config.flush_interval.max(Duration::from_millis(5));
         let http_timeout = config.http_timeout.max(Duration::from_millis(100));
 
+        let needs_tls = match validate_otlp_endpoint(&traces_url) {
+            Ok(is_tls) => is_tls,
+            Err(err) => {
+                tracing::warn!(
+                    url = %redact_url_for_log(&traces_url),
+                    %err,
+                    "invalid OTLP endpoint configured"
+                );
+                false
+            }
+        } || validate_otlp_endpoint(&metrics_url).unwrap_or(false);
+
+        let tls_connector = if needs_tls {
+            match build_tls_connector() {
+                Ok(connector) => Ok(Some(connector)),
+                Err(err) => {
+                    tracing::warn!(
+                        url = %redact_url_for_log(&traces_url),
+                        %err,
+                        "failed to initialize cached TLS connector for OTLP endpoint"
+                    );
+                    Err(err)
+                }
+            }
+        } else {
+            Ok(None)
+        };
+
         let (tx, rx) = mpsc::channel(queue_capacity);
         let worker_url = traces_url.clone();
         let worker_metrics = Arc::clone(&metrics);
+        let worker_tls = tls_connector.clone();
         let worker = tokio::spawn(run_otlp_worker(
             rx,
             worker_url,
             max_batch_size,
             flush_interval,
             http_timeout,
+            worker_tls,
             worker_metrics,
         ))
         .abort_handle();
@@ -770,6 +919,7 @@ impl OtlpExporter {
             traces_url,
             metrics_url,
             http_timeout,
+            tls_connector,
             tx,
             metrics,
             worker,
@@ -809,7 +959,13 @@ impl OtlpExporter {
         input: &MetricsRenderInput,
     ) -> Result<(), String> {
         let payload = self.metrics.build_otlp_metrics_payload(input);
-        post_otlp_json(&self.metrics_url, &payload, self.http_timeout).await
+        post_otlp_json(
+            &self.metrics_url,
+            &payload,
+            self.http_timeout,
+            self.tls_connector.as_ref().map(Option::as_ref).map_err(String::as_str),
+        )
+        .await
     }
 }
 
@@ -819,6 +975,7 @@ async fn run_otlp_worker(
     max_batch_size: usize,
     flush_interval: Duration,
     http_timeout: Duration,
+    tls_connector: Result<Option<TlsConnector>, String>,
     metrics: Arc<MetricsRegistry>,
 ) {
     let mut batch: Vec<OtlpSpan> = Vec::with_capacity(max_batch_size);
@@ -858,11 +1015,16 @@ async fn run_otlp_worker(
             let count = batch.len() as u64;
             let payload = build_otlp_traces_payload(&batch);
             batch.clear();
-            match post_otlp_json(&traces_url, &payload, http_timeout).await {
+            let tls_ref = tls_connector
+                .as_ref()
+                .map(Option::as_ref)
+                .map_err(String::as_str);
+            match post_otlp_json(&traces_url, &payload, http_timeout, tls_ref).await {
                 Ok(()) => metrics.record_otlp_exported(count),
                 Err(err) => {
                     metrics.record_otlp_error();
-                    tracing::debug!(url = %traces_url, %err, "OTLP trace export failed");
+                    let safe_url = redact_url_for_log(&traces_url);
+                    tracing::warn!(url = %safe_url, %err, "OTLP trace export failed");
                 }
             }
         }
@@ -952,7 +1114,9 @@ where
         .await
         .map_err(|e| format!("http1 send failed: {e}"))?;
     let status = resp.status();
-    let _ = resp.into_body().collect().await;
+    let _ = Limited::new(resp.into_body(), MAX_OTLP_RESPONSE_BODY_BYTES)
+        .collect()
+        .await;
     conn_task.abort();
     if status.is_success() {
         Ok(())
@@ -984,10 +1148,16 @@ fn build_tls_connector() -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-async fn post_otlp_json(url: &str, payload: &Value, timeout: Duration) -> Result<(), String> {
+async fn post_otlp_json(
+    url: &str,
+    payload: &Value,
+    timeout: Duration,
+    tls_connector: Result<Option<&TlsConnector>, &str>,
+) -> Result<(), String> {
+    let safe_url = redact_url_for_log(url);
     let uri: Uri = url
         .parse()
-        .map_err(|e| format!("invalid OTLP URL {url:?}: {e}"))?;
+        .map_err(|e| format!("invalid OTLP URL {safe_url:?}: {e}"))?;
     let is_tls = match uri.scheme_str().unwrap_or("http") {
         "http" => false,
         "https" => true,
@@ -995,7 +1165,7 @@ async fn post_otlp_json(url: &str, payload: &Value, timeout: Duration) -> Result
     };
     let host = uri
         .host()
-        .ok_or_else(|| format!("missing host in OTLP URL {url:?}"))?;
+        .ok_or_else(|| format!("missing host in OTLP URL {safe_url:?}"))?;
     let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
     let host_unbracketed = host
         .strip_prefix('[')
@@ -1015,6 +1185,20 @@ async fn post_otlp_json(url: &str, payload: &Value, timeout: Duration) -> Result
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/v1/traces".to_owned());
 
+    let cached_connector = if is_tls {
+        match tls_connector {
+            Ok(Some(connector)) => Some(connector.clone()),
+            Ok(None) => {
+                return Err(
+                    "cached TLS connector unavailable for https:// OTLP endpoint".to_owned(),
+                );
+            }
+            Err(err) => return Err(err.to_owned()),
+        }
+    } else {
+        None
+    };
+
     let body = serde_json::to_vec(payload).map_err(|e| format!("serialize OTLP JSON: {e}"))?;
     let req = Request::builder()
         .method(Method::POST)
@@ -1030,8 +1214,7 @@ async fn post_otlp_json(url: &str, payload: &Value, timeout: Duration) -> Result
             .await
             .map_err(|e| format!("connect OTLP {connect_addr}: {e}"))?;
         let _ = stream.set_nodelay(true);
-        if is_tls {
-            let connector = build_tls_connector()?;
+        if let Some(connector) = cached_connector {
             let server_name = if let Ok(ip) = host_owned.parse::<IpAddr>() {
                 ServerName::IpAddress(ip.into())
             } else {
@@ -1050,5 +1233,10 @@ async fn post_otlp_json(url: &str, payload: &Value, timeout: Duration) -> Result
 
     tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| format!("OTLP export to {url} timed out after {}ms", timeout.as_millis()))?
+        .map_err(|_| {
+            format!(
+                "OTLP export to {safe_url} timed out after {}ms",
+                timeout.as_millis()
+            )
+        })?
 }

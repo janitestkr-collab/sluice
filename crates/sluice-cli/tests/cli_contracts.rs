@@ -784,6 +784,75 @@ async fn cli_top_diff_and_logs_operator_diagnostics_work_end_to_end() {
     assert!(logs_human.stdout.contains("cutover_drained"));
     assert!(logs_human.stdout.contains("payments"));
 
+    // 5. Server-side `logs --kind` filters BEFORE `LIMIT`: even when > limit newer events
+    //    (6 beacon_verified > limit=3) follow `cutover_drained`, `--limit 3 --kind cutover_drained`
+    //    (and case-insensitive `--kind CUTOVER_DRAINED`) still returns the matching event!
+    let logs_kind_before_limit = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "logs",
+        "payments",
+        "--limit",
+        "3",
+        "--kind",
+        "cutover_drained",
+    ]))
+    .await
+    .expect("sluice logs --limit 3 --kind cutover_drained");
+    assert_eq!(logs_kind_before_limit.exit_code, 0);
+    let kind_val: Value = serde_json::from_str(&logs_kind_before_limit.stdout).unwrap();
+    assert_eq!(
+        kind_val["count"],
+        json!(1),
+        "expected server-side kind filter before LIMIT to return cutover_drained: {kind_val}"
+    );
+    assert_eq!(
+        kind_val["events"][0]["kind"],
+        json!("cutover_drained")
+    );
+
+    let logs_kind_case_insensitive = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "logs",
+        "payments",
+        "--limit",
+        "3",
+        "--kind",
+        "CUTOVER_DRAINED",
+    ]))
+    .await
+    .expect("sluice logs case-insensitive --kind");
+    assert_eq!(logs_kind_case_insensitive.exit_code, 0);
+    let ci_val: Value = serde_json::from_str(&logs_kind_case_insensitive.stdout).unwrap();
+    assert_eq!(ci_val["count"], json!(1));
+    assert_eq!(ci_val["events"][0]["kind"], json!("cutover_drained"));
+
+    let logs_kind_after = execute_cli(Cli::parse_from([
+        "sluice",
+        "--api",
+        &api,
+        "--json",
+        "logs",
+        "payments",
+        "--after",
+        "0",
+        "--limit",
+        "2",
+        "--kind",
+        "cutover_drained",
+    ]))
+    .await
+    .expect("sluice logs --after 0 --limit 2 --kind cutover_drained");
+    assert_eq!(logs_kind_after.exit_code, 0);
+    let after_val: Value = serde_json::from_str(&logs_kind_after.stdout).unwrap();
+    assert_eq!(after_val["count"], json!(1));
+    assert_eq!(after_val["events"][0]["kind"], json!("cutover_drained"));
+
     drop(_stream_guard);
     drop(_ws_guard);
     server.shutdown();

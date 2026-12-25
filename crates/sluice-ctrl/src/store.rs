@@ -689,9 +689,20 @@ impl StateStore {
         service_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.list_events_filtered(after_seq, service_filter, None, limit)
+    }
+
+    pub fn list_events_filtered(
+        &self,
+        after_seq: Option<u64>,
+        service_filter: Option<&str>,
+        kind_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
         let conn = self.lock();
         let after = after_seq.unwrap_or(0) as i64;
         let limit = limit.clamp(1, 2_000) as i64;
+        let kind_clean = kind_filter.map(str::trim).filter(|k| !k.is_empty());
 
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
@@ -705,26 +716,51 @@ impl StateStore {
             ))
         };
 
-        let raw = if let Some(svc) = service_filter {
-            let mut stmt = conn.prepare(
-                "
-                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                FROM events WHERE seq > ?1 AND service = ?2
-                ORDER BY seq ASC LIMIT ?3
-                ",
-            )?;
-            let iter = stmt.query_map(params![after, svc, limit], map_row)?;
-            iter.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "
-                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                FROM events WHERE seq > ?1
-                ORDER BY seq ASC LIMIT ?2
-                ",
-            )?;
-            let iter = stmt.query_map(params![after, limit], map_row)?;
-            iter.collect::<Result<Vec<_>, _>>()?
+        let raw = match (service_filter, kind_clean) {
+            (Some(svc), Some(kind)) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events WHERE seq > ?1 AND service = ?2 AND LOWER(kind) = LOWER(?3)
+                    ORDER BY seq ASC LIMIT ?4
+                    ",
+                )?;
+                let iter = stmt.query_map(params![after, svc, kind, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (Some(svc), None) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events WHERE seq > ?1 AND service = ?2
+                    ORDER BY seq ASC LIMIT ?3
+                    ",
+                )?;
+                let iter = stmt.query_map(params![after, svc, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (None, Some(kind)) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events WHERE seq > ?1 AND LOWER(kind) = LOWER(?2)
+                    ORDER BY seq ASC LIMIT ?3
+                    ",
+                )?;
+                let iter = stmt.query_map(params![after, kind, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM events WHERE seq > ?1
+                    ORDER BY seq ASC LIMIT ?2
+                    ",
+                )?;
+                let iter = stmt.query_map(params![after, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
         };
 
         let mut out = Vec::with_capacity(raw.len());
@@ -750,8 +786,20 @@ impl StateStore {
         service_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ReceiptEvent>, CtrlError> {
+        self.list_recent_events_filtered(service_filter, None, limit)
+    }
+
+    /// Returns the most recent `limit` receipt events matching optional service and case-insensitive
+    /// event kind filters (applied in SQL before `LIMIT`), ordered ascending by `seq`.
+    pub fn list_recent_events_filtered(
+        &self,
+        service_filter: Option<&str>,
+        kind_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReceiptEvent>, CtrlError> {
         let conn = self.lock();
         let limit = limit.clamp(1, 2_000) as i64;
+        let kind_clean = kind_filter.map(str::trim).filter(|k| !k.is_empty());
 
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
@@ -765,32 +813,63 @@ impl StateStore {
             ))
         };
 
-        let raw = if let Some(svc) = service_filter {
-            let mut stmt = conn.prepare(
-                "
-                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                FROM (
+        let raw = match (service_filter, kind_clean) {
+            (Some(svc), Some(kind)) => {
+                let mut stmt = conn.prepare(
+                    "
                     SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                    FROM events WHERE service = ?1
-                    ORDER BY seq DESC LIMIT ?2
-                ) ORDER BY seq ASC
-                ",
-            )?;
-            let iter = stmt.query_map(params![svc, limit], map_row)?;
-            iter.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = conn.prepare(
-                "
-                SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                FROM (
+                    FROM (
+                        SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                        FROM events WHERE service = ?1 AND LOWER(kind) = LOWER(?2)
+                        ORDER BY seq DESC LIMIT ?3
+                    ) ORDER BY seq ASC
+                    ",
+                )?;
+                let iter = stmt.query_map(params![svc, kind, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (Some(svc), None) => {
+                let mut stmt = conn.prepare(
+                    "
                     SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
-                    FROM events
-                    ORDER BY seq DESC LIMIT ?1
-                ) ORDER BY seq ASC
-                ",
-            )?;
-            let iter = stmt.query_map(params![limit], map_row)?;
-            iter.collect::<Result<Vec<_>, _>>()?
+                    FROM (
+                        SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                        FROM events WHERE service = ?1
+                        ORDER BY seq DESC LIMIT ?2
+                    ) ORDER BY seq ASC
+                    ",
+                )?;
+                let iter = stmt.query_map(params![svc, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (None, Some(kind)) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM (
+                        SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                        FROM events WHERE LOWER(kind) = LOWER(?1)
+                        ORDER BY seq DESC LIMIT ?2
+                    ) ORDER BY seq ASC
+                    ",
+                )?;
+                let iter = stmt.query_map(params![kind, limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "
+                    SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                    FROM (
+                        SELECT seq, timestamp_ms, service, kind, machine_id, revision_id, detail_json
+                        FROM events
+                        ORDER BY seq DESC LIMIT ?1
+                    ) ORDER BY seq ASC
+                    ",
+                )?;
+                let iter = stmt.query_map(params![limit], map_row)?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            }
         };
 
         let mut out = Vec::with_capacity(raw.len());

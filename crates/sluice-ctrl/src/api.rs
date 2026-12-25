@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sluice_proto::ServiceSpec;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::AbortHandle;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -26,11 +27,16 @@ use crate::orchestrator::{
 };
 
 pub const DEFAULT_API_LISTEN_ADDR: &str = "127.0.0.1:9480";
+pub const MAX_CUTOVER_BATCH_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_IN_FLIGHT_METRICS_REQUESTS: usize = 8;
+pub const MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS: usize = 4;
 
 #[derive(Clone)]
 pub struct ApiState {
     pub orchestrator: Arc<Orchestrator>,
     pub bearer_token: Option<String>,
+    pub metrics_in_flight: Arc<Semaphore>,
+    pub cutover_batch_in_flight: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,6 +53,7 @@ pub struct EventsQuery {
     pub after: Option<u64>,
     pub limit: Option<usize>,
     pub service: Option<String>,
+    pub kind: Option<String>,
     pub tail: Option<bool>,
 }
 
@@ -143,6 +150,17 @@ fn ctrl_error_response(err: CtrlError) -> Response {
         .into_response()
 }
 
+async fn require_auth_middleware(
+    State(state): State<ApiState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), req.headers()) {
+        return resp;
+    }
+    next.run(req).await
+}
+
 /// Constructs the `axum::Router` for `sluiced` restricting CORS strictly to loopback origins.
 pub fn build_router(orchestrator: Arc<Orchestrator>, bearer_token: Option<String>) -> Router {
     build_router_with_origins(orchestrator, bearer_token, Vec::new())
@@ -157,6 +175,8 @@ pub fn build_router_with_origins(
     let state = ApiState {
         orchestrator,
         bearer_token: bearer_token.filter(|t| !t.trim().is_empty()),
+        metrics_in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_METRICS_REQUESTS)),
+        cutover_batch_in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS)),
     };
 
     let explicit_origins: Arc<Vec<String>> = Arc::new(
@@ -196,7 +216,15 @@ pub fn build_router_with_origins(
     Router::new()
         .route("/metrics", get(get_metrics))
         .route("/v1/health", get(get_health))
-        .route("/v1/cutover-batch", post(post_cutover_batch))
+        .route(
+            "/v1/cutover-batch",
+            post(post_cutover_batch)
+                .layer(DefaultBodyLimit::max(MAX_CUTOVER_BATCH_BODY_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    require_auth_middleware,
+                )),
+        )
         .route("/v1/services", get(list_services))
         .route("/v1/services/{name}", get(get_service).put(put_service))
         .route("/v1/services/{name}/deploy", post(post_deploy))
@@ -218,13 +246,34 @@ async fn get_metrics(State(state): State<ApiState>, headers: HeaderMap) -> Respo
     if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
+    let Ok(in_flight_permit) = Arc::clone(&state.metrics_in_flight).try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, "1")],
+            Json(json!({ "error": "too many concurrent /metrics scrapes" })),
+        )
+            .into_response();
+    };
     let wants_openmetrics = headers
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("application/openmetrics-text"));
-    let body = state
-        .orchestrator
-        .render_prometheus_metrics(wants_openmetrics);
+    let orch = Arc::clone(&state.orchestrator);
+    let body = match tokio::task::spawn_blocking(move || {
+        let _permit = in_flight_permit;
+        orch.render_prometheus_metrics(wants_openmetrics)
+    })
+    .await
+    {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("metrics rendering failed: {err}") })),
+            )
+                .into_response();
+        }
+    };
     let content_type = if wants_openmetrics {
         "application/openmetrics-text; version=1.0.0; charset=utf-8"
     } else {
@@ -241,6 +290,15 @@ async fn post_cutover_batch(
     if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
         return resp;
     }
+    let Ok(_in_flight_permit) = Arc::clone(&state.cutover_batch_in_flight).try_acquire_owned()
+    else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, "1")],
+            Json(json!({ "error": "too many concurrent /v1/cutover-batch requests" })),
+        )
+            .into_response();
+    };
     match state.orchestrator.cutover_batch(req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -441,14 +499,15 @@ async fn get_events(
         return resp;
     }
     let limit = q.limit.unwrap_or(200);
+    let kind_filter = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let result = if q.tail.unwrap_or(false) && q.after.is_none() {
         state
             .orchestrator
-            .list_recent_events(q.service.as_deref(), limit)
+            .list_recent_events_filtered(q.service.as_deref(), kind_filter, limit)
     } else {
         state
             .orchestrator
-            .list_events(q.after, q.service.as_deref(), limit)
+            .list_events_filtered(q.after, q.service.as_deref(), kind_filter, limit)
     };
     match result {
         Ok(events) => (StatusCode::OK, Json(json!({ "events": events }))).into_response(),

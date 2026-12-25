@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Version};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,9 @@ pub const DEFAULT_POOL_BUDGET_LIMIT: f64 = 0.75;
 
 /// Hard upper bound on retained golden Points per service.
 pub const MAX_RETAINED_POINTS_CAP: usize = 3;
+
+/// Maximum response body size buffered from an L7 HTTP or gRPC health probe.
+pub const MAX_PROBE_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 
 pub type DrillProbeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
@@ -234,6 +237,16 @@ fn encode_grpc_frame(msg: &impl prost::Message) -> Bytes {
     Bytes::from(framed)
 }
 
+fn is_grpc_content_type(ct: &str) -> bool {
+    let ct = ct.trim();
+    if ct.len() < "application/grpc".len() {
+        return false;
+    }
+    let (prefix, rest) = ct.split_at("application/grpc".len());
+    prefix.eq_ignore_ascii_case("application/grpc")
+        && (rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
+}
+
 fn decode_grpc_health_response(body: &[u8]) -> Result<i32, String> {
     if body.len() < 5 {
         return Err(format!(
@@ -248,14 +261,16 @@ fn decode_grpc_health_response(body: &[u8]) -> Result<i32, String> {
         ));
     }
     let msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-    if body.len() < 5 + msg_len {
+    let expected = 5usize.checked_add(msg_len).ok_or_else(|| {
+        format!("grpc.health.v1.Health/Check frame length overflow (msg_len={msg_len})")
+    })?;
+    if body.len() != expected {
         return Err(format!(
-            "grpc.health.v1.Health/Check frame length mismatch (expected {}, got {})",
-            5 + msg_len,
+            "grpc.health.v1.Health/Check frame length mismatch (expected {expected}, got {})",
             body.len()
         ));
     }
-    let decoded = GrpcHealthCheckResponse::decode(&body[5..5 + msg_len])
+    let decoded = GrpcHealthCheckResponse::decode(&body[5..expected])
         .map_err(|e| format!("failed to decode grpc.health.v1.HealthCheckResponse: {e}"))?;
     Ok(decoded.status)
 }
@@ -334,13 +349,19 @@ pub async fn execute_l7_health_probe(
                     .await
                     .map_err(|e| format!("send http probe {path}: {e}"))?;
                 let status = resp.status();
-                let _ = resp.into_body().collect().await;
+                let body_read = Limited::new(resp.into_body(), MAX_PROBE_RESPONSE_BODY_BYTES)
+                    .collect()
+                    .await;
                 conn_task.abort();
-                if status.is_success() {
-                    Ok(())
-                } else {
-                    Err(format!("GET {path} returned HTTP {}", status.as_u16()))
+                if !status.is_success() {
+                    return Err(format!("GET {path} returned HTTP {}", status.as_u16()));
                 }
+                body_read.map_err(|e| {
+                    format!(
+                        "read http probe {path} body (limit {MAX_PROBE_RESPONSE_BODY_BYTES} bytes): {e}"
+                    )
+                })?;
+                Ok(())
             };
             tokio::time::timeout(per_attempt_timeout, fut)
                 .await
@@ -406,6 +427,11 @@ pub async fn execute_l7_health_probe(
                     .await
                     .map_err(|e| format!("send grpc probe {rpc_path}: {e}"))?;
                 let status = resp.status();
+                let content_type = resp
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let header_grpc_status = resp
                     .headers()
                     .get("grpc-status")
@@ -416,11 +442,14 @@ pub async fn execute_l7_health_probe(
                     .get("grpc-message")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                let collected = resp
-                    .into_body()
+                let collected = Limited::new(resp.into_body(), MAX_PROBE_RESPONSE_BODY_BYTES)
                     .collect()
                     .await
-                    .map_err(|e| format!("read grpc probe body: {e}"))?;
+                    .map_err(|e| {
+                        format!(
+                            "read grpc probe body (limit {MAX_PROBE_RESPONSE_BODY_BYTES} bytes): {e}"
+                        )
+                    })?;
                 let trailer_grpc_status = collected
                     .trailers()
                     .and_then(|t| t.get("grpc-status"))
@@ -445,6 +474,11 @@ pub async fn execute_l7_health_probe(
                 }
 
                 if is_std_health_check {
+                    if !content_type.as_deref().is_some_and(is_grpc_content_type) {
+                        return Err(format!(
+                            "gRPC {rpc_path} returned invalid content-type {content_type:?}, expected application/grpc"
+                        ));
+                    }
                     match grpc_code.as_deref() {
                         Some("0") => {}
                         Some(code) => {
