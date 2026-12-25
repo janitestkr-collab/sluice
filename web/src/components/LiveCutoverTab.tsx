@@ -1,9 +1,23 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LiveCutoverState } from '../lib/cutoverEngine';
-import { RollingNumber, useSlidingCapsule } from '../lib/motion';
+import {
+  prefersReducedMotion,
+  RollingNumber,
+  setRatioVar,
+  useSlidingCapsule,
+} from '../lib/motion';
+import { useScrollEdges } from '../lib/useScrollEdges';
 import type { ConsoleReceiptLine, RoutingEngine, TransportMode } from '../types/sluice';
 import { CopyButton } from './CopyButton';
-import { BurstIcon, CanaryIcon, HibernateIcon, ResetIcon, StatusMark } from './Icons';
+import {
+  BurstIcon,
+  CalmFilterEmptyIcon,
+  CanaryIcon,
+  HibernateIcon,
+  ResetIcon,
+  StatusMark,
+} from './Icons';
+import type { ToastTone } from './Toast';
 import { TopologyCanvas } from './TopologyCanvas';
 
 export type ConsoleFilterId = 'all' | 'drain' | 'whois' | 'kernel';
@@ -43,6 +57,8 @@ const WHOIS_TAGS = new Set([
 
 const KERNEL_TAGS = new Set(['COW_IOCTL', 'EBPF_DROP', 'EBPF_DNAT', 'POOL_CAP', 'RECONCILE']);
 
+const MAX_STAGGER_ITEMS = 6;
+
 function matchesConsoleFilter(entry: ConsoleReceiptLine, filter: ConsoleFilterId): boolean {
   if (filter === 'all') return true;
   if (filter === 'drain') return DRAIN_TAGS.has(entry.tag);
@@ -57,12 +73,18 @@ interface LiveCutoverTabProps {
   cowSharedPct: number;
   streamConnected: boolean;
   streamPaused: boolean;
+  consoleFilter: ConsoleFilterId;
+  flowPaused: boolean;
+  dropdownOpen: boolean;
+  onChangeConsoleFilter: (next: ConsoleFilterId) => void;
+  onToggleFlowPaused: () => void;
   onToggleStreamPause: () => void;
   onSelectEngine: (engine: RoutingEngine) => void;
   onTriggerBurst: () => void;
   onTriggerCanaryFault: () => void;
   onTriggerHibernateWake: () => void;
   onReset: () => void;
+  onNotify: (tone: ToastTone, message: string) => void;
 }
 
 export function LiveCutoverTab({
@@ -72,16 +94,28 @@ export function LiveCutoverTab({
   cowSharedPct,
   streamConnected,
   streamPaused,
+  consoleFilter,
+  flowPaused,
+  dropdownOpen,
+  onChangeConsoleFilter,
+  onToggleFlowPaused,
   onToggleStreamPause,
   onSelectEngine,
   onTriggerBurst,
   onTriggerCanaryFault,
   onTriggerHibernateWake,
   onReset,
+  onNotify,
 }: LiveCutoverTabProps) {
-  const [consoleFilter, setConsoleFilter] = useState<ConsoleFilterId>('all');
   const engineTrackRef = useRef<HTMLDivElement | null>(null);
   const filterTrackRef = useRef<HTMLDivElement | null>(null);
+  const consoleLogRef = useRef<HTMLOListElement | null>(null);
+
+  // Track seen receipt IDs for 1-shot arrival targeting & unread pill count
+  const seenIdsRef = useRef<Set<string>>(new Set());
+  const prevFilterRef = useRef<ConsoleFilterId>(consoleFilter);
+  const hasMountedRef = useRef(false);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   useSlidingCapsule(engineTrackRef, state.engine);
   useSlidingCapsule(filterTrackRef, consoleFilter);
@@ -93,80 +127,170 @@ export function LiveCutoverTab({
     [state.receipts, consoleFilter],
   );
 
+  const lastReceiptId = filteredReceipts[filteredReceipts.length - 1]?.id ?? '';
+  const logEdges = useScrollEdges(consoleLogRef, `${consoleFilter}:${filteredReceipts.length}:${lastReceiptId}`);
+
+  const isInitialOrFilterSwap = !hasMountedRef.current || prevFilterRef.current !== consoleFilter;
+
+  const newEntryIds = useMemo(() => {
+    if (isInitialOrFilterSwap) return new Set<string>();
+    const newlyArrived = new Set<string>();
+    for (const entry of filteredReceipts) {
+      if (!seenIdsRef.current.has(entry.id)) {
+        newlyArrived.add(entry.id);
+      }
+    }
+    return newlyArrived;
+  }, [filteredReceipts, isInitialOrFilterSwap]);
+
+  useEffect(() => {
+    const filterSwapped = prevFilterRef.current !== consoleFilter;
+    const isInitial = !hasMountedRef.current;
+
+    if (!isInitial && !filterSwapped && newEntryIds.size > 0) {
+      if (!logEdges.atBottom) {
+        setUnreadCount((count) => count + newEntryIds.size);
+      } else {
+        const el = consoleLogRef.current;
+        if (el && typeof el.scrollTo === 'function') {
+          el.scrollTo({
+            top: el.scrollHeight,
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          });
+        }
+      }
+    }
+
+    if (filterSwapped) {
+      setUnreadCount(0);
+    }
+
+    for (const entry of state.receipts) {
+      seenIdsRef.current.add(entry.id);
+    }
+    prevFilterRef.current = consoleFilter;
+    hasMountedRef.current = true;
+  }, [state.receipts, consoleFilter, newEntryIds, logEdges.atBottom]);
+
+  useEffect(() => {
+    if (logEdges.atBottom && unreadCount > 0) {
+      setUnreadCount(0);
+    }
+  }, [logEdges.atBottom, unreadCount]);
+
+  function handleJumpToLatest() {
+    const el = consoleLogRef.current;
+    if (el) {
+      if (typeof el.scrollTo === 'function') {
+        el.scrollTo({
+          top: el.scrollHeight,
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+    setUnreadCount(0);
+  }
+
+  const showJumpLatest = filteredReceipts.length > 0 && (!logEdges.atBottom || unreadCount > 0);
+
   const tickCount = state.continuityTicks.length;
   const chartWidth = tickCount * 10;
 
   return (
     <div className="tab-panel-inner">
-      <section className="hero-header" aria-labelledby="cutover-hero-title">
-        <h1 id="cutover-hero-title">Zero-drop ingress for Virtax.</h1>
-        <p className="hero-lede">
-          Graceful HTTP/2, gRPC, and WebSocket draining with sub-300ms warm-point bursts.
-        </p>
+      <section className="hero-header hero-with-showcase" aria-labelledby="cutover-hero-title">
+        <div className="hero-copy-col">
+          <h1 id="cutover-hero-title">Zero-drop ingress for Virtax.</h1>
+          <p className="hero-lede">
+            Graceful HTTP/2, gRPC, and WebSocket draining with sub-300ms warm-point bursts.
+          </p>
 
-        <div className="control-strip">
-          <div
-            ref={engineTrackRef}
-            className="segmented-control capsule-track"
-            role="group"
-            aria-label="Routing engine comparison"
-          >
-            <button
-              type="button"
-              className="segment-btn btn-press-md"
-              aria-pressed={state.engine === 'stock'}
-              onClick={() => onSelectEngine('stock')}
+          <div className="control-strip">
+            <div
+              ref={engineTrackRef}
+              className="segmented-control capsule-track"
+              role="group"
+              aria-label="Routing engine comparison"
             >
-              Stock vx route
-            </button>
-            <button
-              type="button"
-              className="segment-btn btn-press-md"
-              aria-pressed={state.engine === 'sluice'}
-              onClick={() => onSelectEngine('sluice')}
-            >
-              Sluice Hitless
-            </button>
-          </div>
-
-          <span className="control-divider" aria-hidden="true" />
-
-          <div className="scenario-grid">
-            <button
-              type="button"
-              className="btn-secondary btn-press-md"
-              aria-pressed={state.scenario === 'burst_300_rps'}
-              onClick={onTriggerBurst}
-            >
-              <BurstIcon />
-              <span>300 RPS Burst</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary btn-press-md"
-              aria-pressed={state.scenario === 'canary_25_fault'}
-              onClick={onTriggerCanaryFault}
-            >
-              <CanaryIcon />
-              <span>Canary 25% Fault</span>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary btn-press-md"
-              aria-pressed={state.scenario === 'hibernate_wake'}
-              onClick={onTriggerHibernateWake}
-            >
-              <HibernateIcon />
-              <span>Hibernate &amp; Wake</span>
-            </button>
-            {state.scenario !== 'baseline' || state.engine !== 'sluice' ? (
-              <button type="button" className="btn-secondary btn-press-md" onClick={onReset}>
-                <ResetIcon />
-                <span>Reset</span>
+              <button
+                type="button"
+                className="segment-btn btn-press-md"
+                aria-pressed={state.engine === 'stock'}
+                onClick={() => onSelectEngine('stock')}
+              >
+                Stock vx route
               </button>
-            ) : null}
+              <button
+                type="button"
+                className="segment-btn btn-press-md"
+                aria-pressed={state.engine === 'sluice'}
+                onClick={() => onSelectEngine('sluice')}
+              >
+                Sluice Hitless
+              </button>
+            </div>
+
+            <span className="control-divider" aria-hidden="true" />
+
+            <div className="scenario-grid">
+              <button
+                type="button"
+                className="btn-secondary btn-press-md"
+                aria-pressed={state.scenario === 'burst_300_rps'}
+                onClick={onTriggerBurst}
+              >
+                <BurstIcon draw={state.scenario === 'burst_300_rps'} />
+                <span>300 RPS Burst</span>
+                {state.scenario === 'burst_300_rps' ? (
+                  <span className="toggle-dot" aria-hidden="true" />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-press-md"
+                aria-pressed={state.scenario === 'canary_25_fault'}
+                onClick={onTriggerCanaryFault}
+              >
+                <CanaryIcon draw={state.scenario === 'canary_25_fault'} />
+                <span>Canary 25% Fault</span>
+                {state.scenario === 'canary_25_fault' ? (
+                  <span className="toggle-dot" aria-hidden="true" />
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-press-md"
+                aria-pressed={state.scenario === 'hibernate_wake'}
+                onClick={onTriggerHibernateWake}
+              >
+                <HibernateIcon draw={state.scenario === 'hibernate_wake'} />
+                <span>Hibernate &amp; Wake</span>
+                {state.scenario === 'hibernate_wake' ? (
+                  <span className="toggle-dot" aria-hidden="true" />
+                ) : null}
+              </button>
+              {state.scenario !== 'baseline' || state.engine !== 'sluice' ? (
+                <button type="button" className="btn-secondary btn-press-md" onClick={onReset}>
+                  <ResetIcon />
+                  <span>Reset</span>
+                </button>
+              ) : null}
+            </div>
           </div>
         </div>
+
+        <figure className="hero-showcase">
+          <img
+            src="./assets/sluice-hero-flow.png"
+            alt="Sluice dual-channel ingress gate routing live traffic across warm-point replicas"
+            className="hero-showcase-img"
+            width={1344}
+            height={756}
+            decoding="async"
+          />
+        </figure>
       </section>
 
       <div className="cutover-grid">
@@ -174,36 +298,45 @@ export function LiveCutoverTab({
           className="workbench-frame"
           aria-label="Live replica draining and cutover continuity"
         >
-          <TopologyCanvas state={state} transport={transport} />
+          <TopologyCanvas
+            state={state}
+            transport={transport}
+            streamConnected={streamConnected}
+            streamPaused={streamPaused}
+            flowPaused={flowPaused}
+            dropdownOpen={dropdownOpen}
+            onToggleFlowPaused={onToggleFlowPaused}
+          />
 
           <ul className="replica-list" role="list" aria-label="Active Virtax machine replicas">
-            {state.replicas.map((replica) => (
-              <li key={replica.id} className="replica-row">
-                <code className="replica-id">{replica.id}</code>
-                <span className="phase-label">
-                  <StatusMark tone={replica.barTone} />
-                  <span>{replica.statusLabel}</span>
-                </span>
-                <code className="replica-metric tabular">{replica.metricText}</code>
-                <code className="replica-detail tabular">{replica.detailText}</code>
-                <div
-                  className="drain-meter"
-                  role="progressbar"
-                  aria-label={`${replica.id} stream load`}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(replica.barRatio * 100)}
-                >
+            {state.replicas.map((replica) => {
+              const ratio = Math.max(0.05, Math.min(1, replica.barRatio));
+              return (
+                <li key={replica.id} className="replica-row" data-tone={replica.barTone}>
+                  <code className="replica-id">{replica.id}</code>
+                  <span className="phase-label">
+                    <StatusMark tone={replica.barTone} />
+                    <span>{replica.statusLabel}</span>
+                  </span>
+                  <code className="replica-metric tabular">{replica.metricText}</code>
+                  <code className="replica-detail tabular">{replica.detailText}</code>
                   <div
-                    className="drain-meter-fill"
-                    data-tone={replica.barTone}
-                    style={{
-                      transform: `scaleX(${Math.max(0.05, Math.min(1, replica.barRatio))})`,
-                    }}
-                  />
-                </div>
-              </li>
-            ))}
+                    className="drain-meter"
+                    role="progressbar"
+                    aria-label={`${replica.id} stream load`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(replica.barRatio * 100)}
+                  >
+                    <div
+                      className="drain-meter-fill"
+                      data-tone={replica.barTone}
+                      ref={setRatioVar(ratio)}
+                    />
+                  </div>
+                </li>
+              );
+            })}
           </ul>
 
           <div className="continuity-section">
@@ -306,7 +439,7 @@ export function LiveCutoverTab({
               <div className="console-stat">
                 <span className="console-stat-key">Cutover</span>
                 <span
-                  className="console-stat-val mono"
+                  className="console-stat-val mono tabular"
                   data-tone={state.engine === 'stock' ? 'crimson' : 'primary'}
                 >
                   {state.engine === 'stock' ? 'TCP RST' : `${arcSwapLatencyMs.toFixed(1)} ms`}
@@ -315,7 +448,7 @@ export function LiveCutoverTab({
               <div className="console-stat">
                 <span className="console-stat-key">Drops</span>
                 <span
-                  className="console-stat-val mono"
+                  className="console-stat-val mono tabular"
                   data-tone={state.engine === 'stock' ? 'crimson' : 'primary'}
                 >
                   <RollingNumber
@@ -327,7 +460,7 @@ export function LiveCutoverTab({
               </div>
               <div className="console-stat">
                 <span className="console-stat-key">CoW shared</span>
-                <span className="console-stat-val mono">
+                <span className="console-stat-val mono tabular">
                   {state.engine === 'stock' ? (
                     '0.0%'
                   ) : (
@@ -351,7 +484,7 @@ export function LiveCutoverTab({
                   type="button"
                   className="console-filter-chip btn-press-sm"
                   aria-pressed={consoleFilter === f.id}
-                  onClick={() => setConsoleFilter(f.id)}
+                  onClick={() => onChangeConsoleFilter(f.id)}
                 >
                   {f.label}
                 </button>
@@ -359,39 +492,83 @@ export function LiveCutoverTab({
             </div>
           </div>
 
-          <ol
-            className="console-log tabular"
-            role="log"
-            aria-live="polite"
-            aria-label="Sluice data-plane receipt events"
-          >
-            {filteredReceipts.length > 0 ? (
-              filteredReceipts.map((entry, idx) => (
-                <li
-                  key={`${consoleFilter}-${entry.id}`}
-                  className="console-entry"
-                  data-stagger-i={Math.min(idx, 9)}
-                >
-                  <span className="console-time">{entry.time}</span>
-                  <code className="console-tag" data-tone={entry.tone}>
-                    {entry.tag}
-                  </code>
-                  <span className="console-msg">{entry.message}</span>
+          <div className="console-log-wrap">
+            <ol
+              ref={consoleLogRef}
+              className="console-log tabular"
+              role="log"
+              aria-live="polite"
+              aria-label="Sluice data-plane receipt events"
+            >
+              {filteredReceipts.length > 0 ? (
+                filteredReceipts.map((entry, idx) => {
+                  const enterMode = isInitialOrFilterSwap
+                    ? idx < MAX_STAGGER_ITEMS
+                      ? 'stagger'
+                      : undefined
+                    : newEntryIds.has(entry.id)
+                      ? 'new'
+                      : undefined;
+                  const staggerIndex =
+                    enterMode === 'stagger' ? idx : undefined;
+
+                  return (
+                    <li
+                      key={isInitialOrFilterSwap ? `${consoleFilter}-${entry.id}` : entry.id}
+                      className="console-entry"
+                      data-enter={enterMode}
+                      data-stagger-i={staggerIndex}
+                    >
+                      <span className="console-time tabular">{entry.time}</span>
+                      <code className="console-tag" data-tone={entry.tone}>
+                        {entry.tag}
+                      </code>
+                      <span className="console-msg">{entry.message}</span>
+                    </li>
+                  );
+                })
+              ) : (
+                <li className="console-empty">
+                  <div className="console-empty-state">
+                    <CalmFilterEmptyIcon />
+                    <p className="console-empty-title">No {consoleFilter} events in this window</p>
+                    <p className="console-empty-hint">
+                      Trigger a routing scenario or return to the full receipt stream.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-console btn-empty-reset btn-press-sm"
+                      onClick={() => onChangeConsoleFilter('all')}
+                    >
+                      Show all
+                    </button>
+                  </div>
                 </li>
-              ))
-            ) : (
-              <li className="console-empty">
-                No {consoleFilter} events in current window. Trigger a scenario or switch to All.
-              </li>
-            )}
-          </ol>
+              )}
+            </ol>
+
+            {showJumpLatest ? (
+              <button
+                type="button"
+                className="jump-latest-pill btn-press-sm"
+                onClick={handleJumpToLatest}
+              >
+                <span>Jump to latest</span>
+                {unreadCount > 0 ? (
+                  <span className="jump-latest-count tabular">{unreadCount}</span>
+                ) : null}
+              </button>
+            ) : null}
+          </div>
 
           <div className="console-cli">
             <code className="console-cli-text">$ {state.cliCommand}</code>
             <CopyButton
               text={state.cliCommand}
               label="Copy Sluice CLI command"
+              copiedMessage="Copied CLI command to clipboard."
               variant="console"
+              onNotify={onNotify}
             />
           </div>
         </aside>

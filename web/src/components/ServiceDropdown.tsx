@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { getExitDurationMs } from '../lib/motion';
 import { CheckIcon, ChevronDownIcon, ServiceNodeIcon } from './Icons';
 
 export interface DropdownOption {
@@ -12,18 +13,20 @@ interface ServiceDropdownProps {
   version: string;
   options: DropdownOption[];
   onChange: (value: string) => void;
+  onOpenChange?: (open: boolean) => void;
   ariaLabel?: string;
 }
 
 /**
  * Custom matte service selector replacing native OS <select> with accessible ARIA listbox,
- * external matte elevation, and animated checkmark stroke-draw.
+ * pointerdown dismissal/selection, aria-activedescendant, viewport clamp, and reduced-motion exit sync.
  */
 export function ServiceDropdown({
   value,
   version,
   options,
   onChange,
+  onOpenChange,
   ariaLabel = 'Active Virtax service',
 }: ServiceDropdownProps) {
   const [open, setOpen] = useState(false);
@@ -31,7 +34,10 @@ export function ServiceDropdown({
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<(HTMLLIElement | null)[]>([]);
   const closeTimerRef = useRef<number | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   const listboxId = useId();
 
   const selectedIndex = Math.max(
@@ -40,23 +46,28 @@ export function ServiceDropdown({
   );
   const selectedOption = options[selectedIndex] ?? options[0];
 
-  const closeMenu = (restoreFocus = false) => {
-    if (!open && !closing) return;
-    setClosing(true);
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-    }
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setOpen(false);
-      setClosing(false);
-    }, 130);
-    if (restoreFocus) {
-      triggerRef.current?.focus();
-    }
-  };
+  const closeMenu = useCallback(
+    (restoreFocus = false) => {
+      if (!open && !closing) return;
+      setClosing(true);
+      onOpenChangeRef.current?.(false);
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+      const exitMs = getExitDurationMs();
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        setOpen(false);
+        setClosing(false);
+      }, exitMs);
+      if (restoreFocus) {
+        triggerRef.current?.focus();
+      }
+    },
+    [open, closing],
+  );
 
-  const openMenu = () => {
+  const openMenu = useCallback(() => {
     if (closeTimerRef.current !== null) {
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -64,20 +75,22 @@ export function ServiceDropdown({
     setClosing(false);
     setHighlightedIndex(selectedIndex);
     setOpen(true);
-  };
+    onOpenChangeRef.current?.(true);
+  }, [selectedIndex]);
 
   useEffect(() => {
     return () => {
       if (closeTimerRef.current !== null) {
         window.clearTimeout(closeTimerRef.current);
       }
+      onOpenChangeRef.current?.(false);
     };
   }, []);
 
   useEffect(() => {
     if (!open) return;
 
-    function handlePointerDown(e: MouseEvent) {
+    function handlePointerDown(e: PointerEvent) {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         closeMenu(false);
       }
@@ -90,13 +103,19 @@ export function ServiceDropdown({
       }
     }
 
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, closeMenu]);
+
+  useEffect(() => {
+    if (!open || closing) return;
+    const activeOpt = optionRefs.current[highlightedIndex];
+    activeOpt?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, closing, highlightedIndex]);
 
   function commitSelection(index: number) {
     const chosen = options[index];
@@ -107,7 +126,7 @@ export function ServiceDropdown({
   }
 
   function handleTriggerKeyDown(e: React.KeyboardEvent<HTMLButtonElement>) {
-    if (!open) {
+    if (!open || closing) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         openMenu();
@@ -135,6 +154,8 @@ export function ServiceDropdown({
     }
   }
 
+  const activeOptionId = open && !closing ? `${listboxId}-opt-${highlightedIndex}` : undefined;
+
   return (
     <div className="matte-dropdown" ref={rootRef} data-open={open && !closing ? 'true' : 'false'}>
       <button
@@ -145,13 +166,14 @@ export function ServiceDropdown({
         aria-haspopup="listbox"
         aria-expanded={open && !closing}
         aria-controls={listboxId}
+        aria-activedescendant={activeOptionId}
         onClick={() => (open && !closing ? closeMenu(false) : openMenu())}
         onKeyDown={handleTriggerKeyDown}
       >
         <span className="service-trigger-leading">
           <ServiceNodeIcon />
           <span className="service-trigger-name">{selectedOption?.label}</span>
-          <span className="service-trigger-ver mono">{version}</span>
+          <span className="service-trigger-ver mono tabular">{version}</span>
         </span>
         <ChevronDownIcon />
       </button>
@@ -167,14 +189,20 @@ export function ServiceDropdown({
           {options.map((opt, idx) => {
             const isSelected = opt.value === value;
             const isHighlighted = idx === highlightedIndex;
+            const optId = `${listboxId}-opt-${idx}`;
             return (
               <li
                 key={opt.value}
+                id={optId}
+                ref={(el) => {
+                  optionRefs.current[idx] = el;
+                }}
                 role="option"
                 aria-selected={isSelected}
-                className={`matte-dropdown-option${isHighlighted ? ' is-highlighted' : ''}`}
-                onMouseEnter={() => setHighlightedIndex(idx)}
-                onMouseDown={(e) => {
+                className={`matte-dropdown-option btn-press-md${isHighlighted ? ' is-highlighted' : ''}`}
+                onPointerMove={() => setHighlightedIndex(idx)}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
                   e.preventDefault();
                   commitSelection(idx);
                 }}
@@ -200,19 +228,32 @@ interface MatteSelectProps {
   labelId: string;
   value: string;
   options: DropdownOption[];
+  disabled?: boolean;
   onChange: (value: string) => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
  * Custom matte form field selector matching ServiceDropdown tactile craft for Zero-Trust & Spec.
  */
-export function MatteSelect({ id, labelId, value, options, onChange }: MatteSelectProps) {
+export function MatteSelect({
+  id,
+  labelId,
+  value,
+  options,
+  disabled = false,
+  onChange,
+  onOpenChange,
+}: MatteSelectProps) {
   const [open, setOpen] = useState(false);
   const [closing, setClosing] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<(HTMLLIElement | null)[]>([]);
   const closeTimerRef = useRef<number | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   const listboxId = `${id}-listbox`;
 
   const selectedIndex = Math.max(
@@ -221,23 +262,29 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
   );
   const selectedOption = options[selectedIndex] ?? options[0];
 
-  const closeMenu = (restoreFocus = false) => {
-    if (!open && !closing) return;
-    setClosing(true);
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-    }
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setOpen(false);
-      setClosing(false);
-    }, 130);
-    if (restoreFocus) {
-      triggerRef.current?.focus();
-    }
-  };
+  const closeMenu = useCallback(
+    (restoreFocus = false) => {
+      if (!open && !closing) return;
+      setClosing(true);
+      onOpenChangeRef.current?.(false);
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+      const exitMs = getExitDurationMs();
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        setOpen(false);
+        setClosing(false);
+      }, exitMs);
+      if (restoreFocus) {
+        triggerRef.current?.focus();
+      }
+    },
+    [open, closing],
+  );
 
-  const openMenu = () => {
+  const openMenu = useCallback(() => {
+    if (disabled) return;
     if (closeTimerRef.current !== null) {
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
@@ -245,19 +292,27 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
     setClosing(false);
     setHighlightedIndex(selectedIndex);
     setOpen(true);
-  };
+    onOpenChangeRef.current?.(true);
+  }, [disabled, selectedIndex]);
+
+  useEffect(() => {
+    if (disabled && open) {
+      closeMenu(false);
+    }
+  }, [disabled, open, closeMenu]);
 
   useEffect(() => {
     return () => {
       if (closeTimerRef.current !== null) {
         window.clearTimeout(closeTimerRef.current);
       }
+      onOpenChangeRef.current?.(false);
     };
   }, []);
 
   useEffect(() => {
     if (!open) return;
-    function handleOutside(e: MouseEvent) {
+    function handleOutside(e: PointerEvent) {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         closeMenu(false);
       }
@@ -268,13 +323,19 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
         closeMenu(true);
       }
     }
-    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('pointerdown', handleOutside);
     document.addEventListener('keydown', handleEsc);
     return () => {
-      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('pointerdown', handleOutside);
       document.removeEventListener('keydown', handleEsc);
     };
-  }, [open]);
+  }, [open, closeMenu]);
+
+  useEffect(() => {
+    if (!open || closing) return;
+    const activeOpt = optionRefs.current[highlightedIndex];
+    activeOpt?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, closing, highlightedIndex]);
 
   function commitSelection(index: number) {
     const chosen = options[index];
@@ -285,7 +346,8 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLButtonElement>) {
-    if (!open) {
+    if (disabled) return;
+    if (!open || closing) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         openMenu();
@@ -312,21 +374,26 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
     }
   }
 
+  const activeOptionId = open && !closing ? `${listboxId}-opt-${highlightedIndex}` : undefined;
+
   return (
     <div
       className="matte-dropdown matte-select-field"
       ref={rootRef}
       data-open={open && !closing ? 'true' : 'false'}
+      data-disabled={disabled ? 'true' : undefined}
     >
       <button
         ref={triggerRef}
         id={id}
         type="button"
+        disabled={disabled}
         className="matte-select-trigger btn-press-md"
         aria-labelledby={`${labelId} ${id}`}
         aria-haspopup="listbox"
         aria-expanded={open && !closing}
         aria-controls={listboxId}
+        aria-activedescendant={activeOptionId}
         onClick={() => (open && !closing ? closeMenu(false) : openMenu())}
         onKeyDown={handleKeyDown}
       >
@@ -344,14 +411,20 @@ export function MatteSelect({ id, labelId, value, options, onChange }: MatteSele
         >
           {options.map((opt, idx) => {
             const isSelected = opt.value === value;
+            const optId = `${listboxId}-opt-${idx}`;
             return (
               <li
                 key={opt.value}
+                id={optId}
+                ref={(el) => {
+                  optionRefs.current[idx] = el;
+                }}
                 role="option"
                 aria-selected={isSelected}
-                className={`matte-dropdown-option${idx === highlightedIndex ? ' is-highlighted' : ''}`}
-                onMouseEnter={() => setHighlightedIndex(idx)}
-                onMouseDown={(e) => {
+                className={`matte-dropdown-option btn-press-md${idx === highlightedIndex ? ' is-highlighted' : ''}`}
+                onPointerMove={() => setHighlightedIndex(idx)}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
                   e.preventDefault();
                   commitSelection(idx);
                 }}

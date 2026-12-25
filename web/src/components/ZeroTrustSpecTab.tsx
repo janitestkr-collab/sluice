@@ -8,6 +8,7 @@ import type { ProvenanceKind, ServiceSpec, WorkbenchBundle } from '../types/slui
 import { CopyButton } from './CopyButton';
 import { UploadIcon } from './Icons';
 import { MatteSelect, type DropdownOption } from './ServiceDropdown';
+import type { ToastTone } from './Toast';
 
 export interface ClusterConnectionState {
   status: 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -23,10 +24,15 @@ export interface SpecActionNote {
 
 interface ZeroTrustSpecTabProps {
   bundle: WorkbenchBundle;
+  activeSpec: ServiceSpec;
   specText: string;
   specValidation: SpecValidationResult;
   specActionNote: SpecActionNote | null;
   clusterState: ClusterConnectionState;
+  urlInput: string;
+  tokenInput: string;
+  onChangeUrlInput: (next: string) => void;
+  onChangeTokenInput: (next: string) => void;
   onChangeSpecText: (next: string) => void;
   onSetSpecActionNote: (note: SpecActionNote | null) => void;
   onConnectCluster: (url: string, token: string) => void;
@@ -34,6 +40,8 @@ interface ZeroTrustSpecTabProps {
   onPushSpecToCluster: (spec: ServiceSpec) => Promise<{ ok: boolean; error?: string }>;
   onLoadReceiptBundle: (bundle: WorkbenchBundle) => void;
   onRestoreFixture: () => void;
+  onDropdownOpenChange: (open: boolean) => void;
+  onNotify: (tone: ToastTone, message: string) => void;
 }
 
 const PROTOCOL_OPTIONS: DropdownOption[] = [
@@ -61,10 +69,15 @@ function formatProvenanceLabel(kind: ProvenanceKind): string {
 
 export function ZeroTrustSpecTab({
   bundle,
+  activeSpec,
   specText,
   specValidation,
   specActionNote,
   clusterState,
+  urlInput,
+  tokenInput,
+  onChangeUrlInput,
+  onChangeTokenInput,
   onChangeSpecText,
   onSetSpecActionNote,
   onConnectCluster,
@@ -72,17 +85,23 @@ export function ZeroTrustSpecTab({
   onPushSpecToCluster,
   onLoadReceiptBundle,
   onRestoreFixture,
+  onDropdownOpenChange,
+  onNotify,
 }: ZeroTrustSpecTabProps) {
-  const [urlInput, setUrlInput] = useState(clusterState.url);
-  const [tokenInput, setTokenInput] = useState('');
   const [receiptFeedback, setReceiptFeedback] = useState<{
     tone: 'neutral' | 'primary' | 'crimson';
     text: string;
   } | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastValidSpecRef = useRef<ServiceSpec>(activeSpec);
 
   const parsedSpec = specValidation.parsed;
+  if (parsedSpec) {
+    lastValidSpecRef.current = parsedSpec;
+  }
+  const quickSpec = parsedSpec ?? lastValidSpecRef.current;
+  const quickFieldsDisabled = !parsedSpec;
 
   function updateSpecField(mutator: (draft: ServiceSpec) => void) {
     const current = specValidation.parsed;
@@ -97,17 +116,21 @@ export function ZeroTrustSpecTab({
     const text = await file.text();
     const result = parseReceiptJson(text);
     if (!result.ok || !result.bundle) {
+      const errorText = result.error ?? 'Failed to parse JSON receipt.';
       setReceiptFeedback({
         tone: 'crimson',
-        text: result.error ?? 'Failed to parse JSON receipt.',
+        text: errorText,
       });
+      onNotify('warn', errorText);
       return;
     }
     onLoadReceiptBundle(result.bundle);
+    const loadedMsg = `Loaded ${file.name} (${formatProvenanceLabel(result.bundle.provenance)}, ${result.bundle.schema_version}).`;
     setReceiptFeedback({
       tone: 'primary',
-      text: `Loaded ${file.name} (${formatProvenanceLabel(result.bundle.provenance)}, ${result.bundle.schema_version}).`,
+      text: loadedMsg,
     });
+    onNotify('success', `Loaded receipt ${file.name}.`);
   }
 
   function handleExportReceipt() {
@@ -119,6 +142,7 @@ export function ZeroTrustSpecTab({
     a.download = `sluice-receipt-${bundle.service}.json`;
     a.click();
     URL.revokeObjectURL(href);
+    onNotify('default', `Exported sluice-receipt-${bundle.service}.json.`);
   }
 
   async function handlePushCluster() {
@@ -128,6 +152,7 @@ export function ZeroTrustSpecTab({
         tone: 'crimson',
         text: 'Fix ServiceSpec contract validation issues before pushing to sluiced.',
       });
+      onNotify('warn', 'Resolve ServiceSpec validation errors before pushing.');
       return;
     }
     const res = await onPushSpecToCluster(check.parsed);
@@ -136,22 +161,39 @@ export function ZeroTrustSpecTab({
         tone: 'primary',
         text: `Applied ServiceSpec "${check.parsed.name}" to ${clusterState.url}.`,
       });
+      onNotify('success', `Pushed "${check.parsed.name}" to sluiced.`);
     } else {
       onSetSpecActionNote({
         tone: 'crimson',
         text: res.error ?? 'Cluster rejected ServiceSpec.',
       });
+      onNotify('warn', res.error ?? 'Cluster rejected ServiceSpec.');
     }
   }
 
+  const clusterUrlInvalid = clusterState.status === 'error';
+
   return (
     <div className="tab-panel-inner">
-      <section className="hero-header" aria-labelledby="spec-tab-heading">
-        <h1 id="spec-tab-heading">Zero-trust connector and ServiceSpec.</h1>
-        <p className="hero-lede">
-          Connect a live sluiced daemon over REST and SSE /v1/stream, drop in verbatim KVM proof
-          JSON, or validate declarative ServiceSpec contracts.
-        </p>
+      <section className="hero-header hero-with-showcase hero-with-showcase-compact" aria-labelledby="spec-tab-heading">
+        <div className="hero-copy-col">
+          <h1 id="spec-tab-heading">Zero-trust connector and ServiceSpec.</h1>
+          <p className="hero-lede">
+            Connect a live sluiced daemon over REST and SSE /v1/stream, drop in verbatim KVM proof
+            JSON, or validate declarative ServiceSpec contracts.
+          </p>
+        </div>
+
+        <figure className="hero-showcase hero-showcase-compact">
+          <img
+            src="./assets/zero-trust-airlock.png"
+            alt="Sealed zero-egress microVM airlock with verified DirectOverlay inbound conduit"
+            className="hero-showcase-img"
+            width={1344}
+            height={756}
+            decoding="async"
+          />
+        </figure>
       </section>
 
       <div className="spec-grid">
@@ -183,8 +225,13 @@ export function ZeroTrustSpecTab({
                     type="url"
                     className="text-input mono"
                     value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
-                    aria-describedby="cluster-url-hint"
+                    onChange={(e) => onChangeUrlInput(e.target.value)}
+                    aria-describedby={
+                      clusterUrlInvalid
+                        ? 'cluster-url-hint cluster-status-feedback'
+                        : 'cluster-url-hint'
+                    }
+                    aria-invalid={clusterUrlInvalid ? 'true' : undefined}
                     placeholder="http://127.0.0.1:9480"
                     required
                   />
@@ -202,7 +249,7 @@ export function ZeroTrustSpecTab({
                     type="password"
                     className="text-input mono"
                     value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value)}
+                    onChange={(e) => onChangeTokenInput(e.target.value)}
                     aria-describedby="cluster-token-hint"
                     autoComplete="off"
                   />
@@ -225,6 +272,7 @@ export function ZeroTrustSpecTab({
             </form>
 
             <div
+              id="cluster-status-feedback"
               className="inline-feedback"
               role={clusterState.status === 'error' ? 'alert' : 'status'}
               data-tone={
@@ -307,6 +355,7 @@ export function ZeroTrustSpecTab({
                         tone: 'neutral',
                         text: 'Restored bundled pre-KVM fixture receipt.',
                       });
+                      onNotify('default', 'Restored bundled pre-KVM fixture.');
                     }}
                   >
                     Restore pre-KVM fixture
@@ -336,19 +385,19 @@ export function ZeroTrustSpecTab({
               </div>
               <div className="meta-item">
                 <span className="meta-key">Virtax version</span>
-                <span className="meta-val">{bundle.environment.virtax_version}</span>
+                <span className="meta-val tabular">{bundle.environment.virtax_version}</span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">Kernel release</span>
-                <span className="meta-val">{bundle.environment.kernel_release}</span>
+                <span className="meta-val tabular">{bundle.environment.kernel_release}</span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">Commit SHA</span>
-                <span className="meta-val">{bundle.environment.commit_sha}</span>
+                <span className="meta-val tabular">{bundle.environment.commit_sha}</span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">CI run ID</span>
-                <span className="meta-val">
+                <span className="meta-val tabular">
                   {bundle.environment.gha_run_id ?? 'pending live KVM run'}
                 </span>
               </div>
@@ -359,78 +408,92 @@ export function ZeroTrustSpecTab({
         <section className="panel-surface" aria-labelledby="spec-editor-heading">
           <div className="proof-cell-heading">
             <h2 id="spec-editor-heading">ServiceSpec editor and validator</h2>
-            <CopyButton text={specText} label="Copy ServiceSpec JSON" variant="secondary" />
+            <CopyButton
+              text={specText}
+              label="Copy ServiceSpec JSON"
+              copiedMessage="Copied ServiceSpec JSON to clipboard."
+              variant="secondary"
+              onNotify={onNotify}
+            />
           </div>
 
-          {parsedSpec ? (
-            <div className="quick-fields">
-              <div className="field-group">
-                <span className="field-label" id="spec-protocol-label">
-                  Protocol
-                </span>
-                <MatteSelect
-                  id="spec-protocol"
-                  labelId="spec-protocol-label"
-                  value={parsedSpec.protocol}
-                  options={PROTOCOL_OPTIONS}
-                  onChange={(val) =>
-                    updateSpecField((draft) => {
-                      draft.protocol = val as ServiceSpec['protocol'];
-                    })
-                  }
-                />
-              </div>
-
-              <div className="field-group">
-                <span className="field-label" id="spec-transport-label">
-                  Transport
-                </span>
-                <MatteSelect
-                  id="spec-transport"
-                  labelId="spec-transport-label"
-                  value={parsedSpec.transport}
-                  options={TRANSPORT_OPTIONS}
-                  onChange={(val) =>
-                    updateSpecField((draft) => {
-                      draft.transport = val as ServiceSpec['transport'];
-                    })
-                  }
-                />
-              </div>
-
-              <div className="field-group">
-                <span className="field-label" id="spec-egress-label">
-                  Egress policy
-                </span>
-                <MatteSelect
-                  id="spec-egress"
-                  labelId="spec-egress-label"
-                  value={parsedSpec.egress_mode.mode}
-                  options={EGRESS_OPTIONS}
-                  onChange={(mode) =>
-                    updateSpecField((draft) => {
-                      if (mode === 'none') draft.egress_mode = { mode: 'none' };
-                      else if (mode === 'all') draft.egress_mode = { mode: 'all' };
-                      else {
-                        draft.egress_mode = {
-                          mode: 'rules',
-                          rules: [
-                            {
-                              cidr: '10.64.0.0/16',
-                              protocol: 'tcp',
-                              port_start: 443,
-                              port_end: 443,
-                              allow: true,
-                            },
-                          ],
-                        };
-                      }
-                    })
-                  }
-                />
-              </div>
+          <div
+            className="quick-fields"
+            data-disabled={quickFieldsDisabled ? 'true' : undefined}
+            aria-disabled={quickFieldsDisabled ? 'true' : undefined}
+          >
+            <div className="field-group">
+              <span className="field-label" id="spec-protocol-label">
+                Protocol
+              </span>
+              <MatteSelect
+                id="spec-protocol"
+                labelId="spec-protocol-label"
+                value={quickSpec.protocol}
+                options={PROTOCOL_OPTIONS}
+                disabled={quickFieldsDisabled}
+                onOpenChange={onDropdownOpenChange}
+                onChange={(val) =>
+                  updateSpecField((draft) => {
+                    draft.protocol = val as ServiceSpec['protocol'];
+                  })
+                }
+              />
             </div>
-          ) : null}
+
+            <div className="field-group">
+              <span className="field-label" id="spec-transport-label">
+                Transport
+              </span>
+              <MatteSelect
+                id="spec-transport"
+                labelId="spec-transport-label"
+                value={quickSpec.transport}
+                options={TRANSPORT_OPTIONS}
+                disabled={quickFieldsDisabled}
+                onOpenChange={onDropdownOpenChange}
+                onChange={(val) =>
+                  updateSpecField((draft) => {
+                    draft.transport = val as ServiceSpec['transport'];
+                  })
+                }
+              />
+            </div>
+
+            <div className="field-group">
+              <span className="field-label" id="spec-egress-label">
+                Egress policy
+              </span>
+              <MatteSelect
+                id="spec-egress"
+                labelId="spec-egress-label"
+                value={quickSpec.egress_mode.mode}
+                options={EGRESS_OPTIONS}
+                disabled={quickFieldsDisabled}
+                onOpenChange={onDropdownOpenChange}
+                onChange={(mode) =>
+                  updateSpecField((draft) => {
+                    if (mode === 'none') draft.egress_mode = { mode: 'none' };
+                    else if (mode === 'all') draft.egress_mode = { mode: 'all' };
+                    else {
+                      draft.egress_mode = {
+                        mode: 'rules',
+                        rules: [
+                          {
+                            cidr: '10.64.0.0/16',
+                            protocol: 'tcp',
+                            port_start: 443,
+                            port_end: 443,
+                            allow: true,
+                          },
+                        ],
+                      };
+                    }
+                  })
+                }
+              />
+            </div>
+          </div>
 
           <div className="field-group">
             <label className="field-label" htmlFor="service-spec-json">
@@ -447,13 +510,18 @@ export function ZeroTrustSpecTab({
                 onChangeSpecText(e.target.value);
                 onSetSpecActionNote(null);
               }}
-              aria-describedby="service-spec-hint"
-              aria-invalid={!specValidation.valid}
+              aria-describedby={
+                specValidation.valid
+                  ? 'service-spec-hint'
+                  : 'service-spec-hint service-spec-validation'
+              }
+              aria-invalid={!specValidation.valid ? 'true' : undefined}
               spellCheck={false}
             />
           </div>
 
           <div
+            id="service-spec-validation"
             className="inline-feedback"
             role={specValidation.valid ? 'status' : 'alert'}
             data-tone={specValidation.valid ? 'primary' : 'crimson'}

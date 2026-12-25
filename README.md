@@ -2,6 +2,8 @@
 
 **Zero-downtime L7/gRPC production ingress, hitless connection draining, and warm-Point copy-on-write burst autoscaling for stock `boxd-sh/virtax` `v0.1.20`.**
 
+![Sluice zero-drop ingress gate and warm-point burst flow](web/public/assets/sluice-hero-flow.png)
+
 ---
 
 ## What It Does
@@ -17,6 +19,10 @@
 ### Architecture
 
 ![Sluice Architecture on Stock Virtax v0.1.20](docs/architecture.svg)
+
+| Warm-Point CoW Memory Layers (`/dev/virtax-control` ABI v2) | Zero-Egress Airlock (`--egress=none` + `WhoIs`) |
+|---|---|
+| ![Shared base slab with five CoW replica delta layers](web/public/assets/cow-memory-layers.png) | ![Sealed microVM airlock with verified inbound conduit](web/public/assets/zero-trust-airlock.png) |
 
 - **Architecture diagram:** [docs/architecture.svg](docs/architecture.svg) ([PNG preview](docs/architecture.png))
 - **Upstream engineering RFC for Boxd maintainers:** [docs/UPSTREAM_RFC.md](docs/UPSTREAM_RFC.md)
