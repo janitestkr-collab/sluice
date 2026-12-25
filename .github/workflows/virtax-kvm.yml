@@ -30,7 +30,7 @@ jobs:
   kvm-proofs:
     name: Real-KVM 5-Proof Harness (Stock Virtax v0.1.20)
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository

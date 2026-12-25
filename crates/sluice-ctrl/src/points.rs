@@ -14,7 +14,7 @@ use serde_json::json;
 use sluice_proto::pb::virtax::cluster::Placed;
 use sluice_proto::pb::virtax::machine::{Phase, Point};
 use sluice_proto::{ProbeKind, ProbeSpec, ReceiptEventKind, ServiceSpec, TransportMode};
-use sluice_proxy::InsideTunnelDialer;
+use sluice_proxy::{BoxedIo, InsideTunnelDialer};
 use tokio::net::TcpStream;
 
 use crate::backend::{
@@ -156,6 +156,51 @@ impl DrillReadinessProbe for L7HealthDrillProbe {
     }
 }
 
+async fn open_probe_stream(
+    addr: SocketAddr,
+    transport: TransportMode,
+    tunnel_dialer: Option<&Arc<dyn InsideTunnelDialer>>,
+    machine_id: &str,
+    per_attempt_timeout: Duration,
+) -> Result<BoxedIo, String> {
+    if transport == TransportMode::InsideTunnel
+        && let Some(dialer) = tunnel_dialer
+    {
+        return dialer
+            .open_tunnel(machine_id, addr.port())
+            .await
+            .map_err(|e| format!("tunnel connect failed: {e}"));
+    }
+
+    let direct_attempt = if tunnel_dialer.is_some() {
+        let direct_budget = (per_attempt_timeout / 2).max(Duration::from_millis(100));
+        match tokio::time::timeout(direct_budget, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!("timed out after {}ms", direct_budget.as_millis())),
+        }
+    } else {
+        TcpStream::connect(addr).await.map_err(|e| e.to_string())
+    };
+
+    match direct_attempt {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            Ok(Box::pin(stream))
+        }
+        Err(err) => {
+            if let Some(dialer) = tunnel_dialer {
+                dialer
+                    .open_tunnel(machine_id, addr.port())
+                    .await
+                    .map_err(|te| format!("tcp connect {addr} failed ({err}); tunnel failed ({te})"))
+            } else {
+                Err(format!("tcp connect {addr} failed: {err}"))
+            }
+        }
+    }
+}
+
 /// Executes a single L7/L4 health probe (`ProbeKind::Http`, `ProbeKind::Grpc`, or `ProbeKind::Tcp`).
 pub async fn execute_l7_health_probe(
     addr: SocketAddr,
@@ -168,32 +213,15 @@ pub async fn execute_l7_health_probe(
     match &probe.probe {
         ProbeKind::Tcp => {
             let fut = async move {
-                if transport == TransportMode::InsideTunnel
-                    && let Some(dialer) = tunnel_dialer
-                {
-                    dialer
-                        .open_tunnel(machine_id, addr.port())
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| format!("tunnel connect failed: {e}"))
-                } else {
-                    match TcpStream::connect(addr).await {
-                        Ok(_) => Ok(()),
-                        Err(err) => {
-                            if let Some(dialer) = tunnel_dialer {
-                                dialer
-                                    .open_tunnel(machine_id, addr.port())
-                                    .await
-                                    .map(|_| ())
-                                    .map_err(|te| {
-                                        format!("tcp connect failed ({err}); tunnel failed ({te})")
-                                    })
-                            } else {
-                                Err(format!("tcp connect failed: {err}"))
-                            }
-                        }
-                    }
-                }
+                open_probe_stream(
+                    addr,
+                    transport,
+                    tunnel_dialer,
+                    machine_id,
+                    per_attempt_timeout,
+                )
+                .await
+                .map(|_| ())
             };
             tokio::time::timeout(per_attempt_timeout, fut)
                 .await
@@ -206,10 +234,15 @@ pub async fn execute_l7_health_probe(
                 format!("/{path}")
             };
             let fut = async move {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| format!("http connect {addr}: {e}"))?;
-                let _ = stream.set_nodelay(true);
+                let stream = open_probe_stream(
+                    addr,
+                    transport,
+                    tunnel_dialer,
+                    machine_id,
+                    per_attempt_timeout,
+                )
+                .await
+                .map_err(|e| format!("http connect {addr}: {e}"))?;
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
                     .await
                     .map_err(|e| format!("http1 handshake {addr}: {e}"))?;
@@ -250,10 +283,15 @@ pub async fn execute_l7_health_probe(
                 "/grpc.health.v1.Health/Check".to_owned()
             };
             let fut = async move {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .map_err(|e| format!("grpc h2c connect {addr}: {e}"))?;
-                let _ = stream.set_nodelay(true);
+                let stream = open_probe_stream(
+                    addr,
+                    transport,
+                    tunnel_dialer,
+                    machine_id,
+                    per_attempt_timeout,
+                )
+                .await
+                .map_err(|e| format!("grpc h2c connect {addr}: {e}"))?;
                 let (mut sender, conn) =
                     hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                         .await

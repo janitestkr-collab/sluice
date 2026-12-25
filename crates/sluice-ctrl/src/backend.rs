@@ -528,6 +528,39 @@ fn build_described(
     }
 }
 
+fn map_machine_rpc_err(op: &'static str, machine_id: &str, status: tonic::Status) -> CtrlError {
+    if status.code() == tonic::Code::NotFound {
+        CtrlError::MachineNotFound(machine_id.to_owned())
+    } else {
+        CtrlError::BackendRpc {
+            op,
+            detail: status.to_string(),
+        }
+    }
+}
+
+fn map_point_rpc_err(op: &'static str, point_id: &str, status: tonic::Status) -> CtrlError {
+    if status.code() == tonic::Code::NotFound {
+        CtrlError::PointNotFound(point_id.to_owned())
+    } else {
+        CtrlError::BackendRpc {
+            op,
+            detail: status.to_string(),
+        }
+    }
+}
+
+fn map_disk_rpc_err(op: &'static str, disk_id: &str, status: tonic::Status) -> CtrlError {
+    if status.code() == tonic::Code::NotFound {
+        CtrlError::DiskNotFound(disk_id.to_owned())
+    } else {
+        CtrlError::BackendRpc {
+            op,
+            detail: status.to_string(),
+        }
+    }
+}
+
 /// Real gRPC Virtax control backend speaking portless `:7400` / `https://` via `VirtaxClient`.
 #[derive(Clone)]
 pub struct GrpcVirtaxBackend {
@@ -704,35 +737,31 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         labels: BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Disk, CtrlError>> {
         let mut client = self.client.disk();
+        let source_id = source_disk_id.to_owned();
         let req = CopyRequest {
-            disk: source_disk_id.to_owned(),
+            disk: source_id.clone(),
             described: Some(build_described(name, labels, Vec::new())),
         };
         Box::pin(async move {
             Ok(client
                 .copy(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Disk.Copy",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_disk_rpc_err("Disk.Copy", &source_id, s))?
                 .into_inner())
         })
     }
 
     fn wait_disk_ready(&self, disk_id: &str) -> BoxFuture<'_, Result<Disk, CtrlError>> {
         let mut client = self.client.disk();
+        let target_id = disk_id.to_owned();
         let req = DiskReadyRequest {
-            disk: disk_id.to_owned(),
+            disk: target_id.clone(),
         };
         Box::pin(async move {
             Ok(client
                 .ready(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Disk.Ready",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_disk_rpc_err("Disk.Ready", &target_id, s))?
                 .into_inner())
         })
     }
@@ -767,24 +796,22 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
 
     fn remove_disk(&self, disk_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.disk();
+        let target_id = disk_id.to_owned();
         let req = DiskRemoveRequest {
-            disk: disk_id.to_owned(),
+            disk: target_id.clone(),
         };
         Box::pin(async move {
             client
                 .remove(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Disk.Remove",
-                    detail: s.to_string(),
-                })?;
+                .map_err(|s| map_disk_rpc_err("Disk.Remove", &target_id, s))?;
             Ok(())
         })
     }
 
     fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>> {
         let mut client = self.client.machine();
-        let start_from = match spec.source {
+        let (start_from, src_point_id, src_disk_id) = match spec.source {
             MachineSource::OciDisk {
                 disk_id,
                 cpus,
@@ -792,20 +819,28 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
                 command,
                 args,
                 guest_services,
-            } => start::From::Oci(FromOci {
-                disk: disk_id,
-                size: Some(Size {
-                    cpus,
-                    memory: memory_bytes,
-                    most: None,
+            } => (
+                start::From::Oci(FromOci {
+                    disk: disk_id.clone(),
+                    size: Some(Size {
+                        cpus,
+                        memory: memory_bytes,
+                        most: None,
+                    }),
+                    inside: build_inside_oci(command, args, guest_services),
+                    interrupt_controller: None,
                 }),
-                inside: build_inside_oci(command, args, guest_services),
-                interrupt_controller: None,
-            }),
-            MachineSource::FromPoint { point_id, disk_id } => start::From::Point(FromPoint {
-                point: point_id,
-                disk: disk_id,
-            }),
+                None,
+                Some(disk_id),
+            ),
+            MachineSource::FromPoint { point_id, disk_id } => (
+                start::From::Point(FromPoint {
+                    point: point_id.clone(),
+                    disk: disk_id.clone(),
+                }),
+                Some(point_id),
+                Some(disk_id),
+            ),
         };
 
         let net_device = Device {
@@ -832,9 +867,24 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
             Ok(client
                 .create(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Create",
-                    detail: s.to_string(),
+                .map_err(|s| {
+                    if s.code() == tonic::Code::NotFound {
+                        let msg = s.message().to_ascii_lowercase();
+                        if let Some(ref pt) = src_point_id
+                            && msg.contains("point")
+                        {
+                            return CtrlError::PointNotFound(pt.clone());
+                        }
+                        if let Some(ref dsk) = src_disk_id
+                            && msg.contains("disk")
+                        {
+                            return CtrlError::DiskNotFound(dsk.clone());
+                        }
+                    }
+                    CtrlError::BackendRpc {
+                        op: "Machine.Create",
+                        detail: s.to_string(),
+                    }
                 })?
                 .into_inner())
         })
@@ -842,17 +892,15 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
 
     fn get_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Placed, CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = MachineGetRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
         };
         Box::pin(async move {
             Ok(client
                 .get(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Get",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_machine_rpc_err("Machine.Get", &target_id, s))?
                 .into_inner())
         })
     }
@@ -889,14 +937,15 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
 
     fn start_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = StartRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
         };
         Box::pin(async move {
-            client.start(req).await.map_err(|s| CtrlError::BackendRpc {
-                op: "Machine.Start",
-                detail: s.to_string(),
-            })?;
+            client
+                .start(req)
+                .await
+                .map_err(|s| map_machine_rpc_err("Machine.Start", &target_id, s))?;
             Ok(())
         })
     }
@@ -908,64 +957,62 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         grace_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = StopRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
             force: Some(force),
             grace: stop_grace_ms_to_secs(force, grace_ms),
         };
         Box::pin(async move {
-            client.stop(req).await.map_err(|s| CtrlError::BackendRpc {
-                op: "Machine.Stop",
-                detail: s.to_string(),
-            })?;
+            client
+                .stop(req)
+                .await
+                .map_err(|s| map_machine_rpc_err("Machine.Stop", &target_id, s))?;
             Ok(())
         })
     }
 
     fn hibernate_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = HibernateRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
         };
         Box::pin(async move {
             client
                 .hibernate(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Hibernate",
-                    detail: s.to_string(),
-                })?;
+                .map_err(|s| map_machine_rpc_err("Machine.Hibernate", &target_id, s))?;
             Ok(())
         })
     }
 
     fn wake_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = WakeRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
         };
         Box::pin(async move {
-            client.wake(req).await.map_err(|s| CtrlError::BackendRpc {
-                op: "Machine.Wake",
-                detail: s.to_string(),
-            })?;
+            client
+                .wake(req)
+                .await
+                .map_err(|s| map_machine_rpc_err("Machine.Wake", &target_id, s))?;
             Ok(())
         })
     }
 
     fn remove_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<Vec<String>, CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = MachineRemoveRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
         };
         Box::pin(async move {
             Ok(client
                 .remove(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Remove",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_machine_rpc_err("Machine.Remove", &target_id, s))?
                 .into_inner()
                 .left)
         })
@@ -978,8 +1025,9 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         memory_bytes: Option<u64>,
     ) -> BoxFuture<'_, Result<Placed, CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = ResizeRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
             cpus,
             memory: memory_bytes,
         };
@@ -987,10 +1035,7 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
             Ok(client
                 .resize(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Resize",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_machine_rpc_err("Machine.Resize", &target_id, s))?
                 .into_inner())
         })
     }
@@ -1002,35 +1047,31 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         labels: BTreeMap<String, String>,
     ) -> BoxFuture<'_, Result<Point, CtrlError>> {
         let mut client = self.client.machine();
+        let target_id = machine_id.to_owned();
         let req = CaptureRequest {
-            machine: machine_id.to_owned(),
+            machine: target_id.clone(),
             described: Some(build_described(name, labels, Vec::new())),
         };
         Box::pin(async move {
             Ok(client
                 .capture(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Machine.Capture",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_machine_rpc_err("Machine.Capture", &target_id, s))?
                 .into_inner())
         })
     }
 
     fn wait_point_ready(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
         let mut client = self.client.point();
+        let target_id = point_id.to_owned();
         let req = PointReadyRequest {
-            point: point_id.to_owned(),
+            point: target_id.clone(),
         };
         Box::pin(async move {
             Ok(client
                 .ready(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Point.Ready",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_point_rpc_err("Point.Ready", &target_id, s))?
                 .into_inner())
         })
     }
@@ -1041,47 +1082,47 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
         workers: Vec<String>,
     ) -> BoxFuture<'_, Result<Point, CtrlError>> {
         let mut client = self.client.point();
+        let target_id = point_id.to_owned();
         let req = PinRequest {
-            point: point_id.to_owned(),
+            point: target_id.clone(),
             on: workers,
         };
         Box::pin(async move {
-            Ok(client.pin(req).await.map_err(|s| CtrlError::BackendRpc {
-                op: "Point.Pin",
-                detail: s.to_string(),
-            })?
-            .into_inner())
+            Ok(client
+                .pin(req)
+                .await
+                .map_err(|s| map_point_rpc_err("Point.Pin", &target_id, s))?
+                .into_inner())
         })
     }
 
     fn unpin_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
         let mut client = self.client.point();
+        let target_id = point_id.to_owned();
         let req = UnpinRequest {
-            point: point_id.to_owned(),
+            point: target_id.clone(),
         };
         Box::pin(async move {
             Ok(client
                 .unpin(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Point.Unpin",
-                    detail: s.to_string(),
-                })?
+                .map_err(|s| map_point_rpc_err("Point.Unpin", &target_id, s))?
                 .into_inner())
         })
     }
 
     fn get_point(&self, point_id: &str) -> BoxFuture<'_, Result<Point, CtrlError>> {
         let mut client = self.client.point();
+        let target_id = point_id.to_owned();
         let req = PointGetRequest {
-            point: point_id.to_owned(),
+            point: target_id.clone(),
         };
         Box::pin(async move {
-            Ok(client.get(req).await.map_err(|s| CtrlError::BackendRpc {
-                op: "Point.Get",
-                detail: s.to_string(),
-            })?
-            .into_inner())
+            Ok(client
+                .get(req)
+                .await
+                .map_err(|s| map_point_rpc_err("Point.Get", &target_id, s))?
+                .into_inner())
         })
     }
 
@@ -1113,17 +1154,15 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
 
     fn remove_point(&self, point_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
         let mut client = self.client.point();
+        let target_id = point_id.to_owned();
         let req = PointRemoveRequest {
-            point: point_id.to_owned(),
+            point: target_id.clone(),
         };
         Box::pin(async move {
             client
                 .remove(req)
                 .await
-                .map_err(|s| CtrlError::BackendRpc {
-                    op: "Point.Remove",
-                    detail: s.to_string(),
-                })?;
+                .map_err(|s| map_point_rpc_err("Point.Remove", &target_id, s))?;
             Ok(())
         })
     }
@@ -1227,6 +1266,8 @@ struct InMemoryState {
     fail_drill_points: HashMap<String, String>,
     fail_all_restore_drills: Option<String>,
     fail_pre_copied_from_point: bool,
+    fail_hibernate_error: Option<String>,
+    fail_wake_error: Option<String>,
     written_files: HashMap<(String, String), Vec<u8>>,
     metrics: BackendMetrics,
     tunnel_dialer: Option<Arc<dyn InsideTunnelDialer>>,
@@ -1280,6 +1321,8 @@ impl InMemoryVirtaxBackend {
                 fail_drill_points: HashMap::new(),
                 fail_all_restore_drills: None,
                 fail_pre_copied_from_point: false,
+                fail_hibernate_error: None,
+                fail_wake_error: None,
                 written_files: HashMap::new(),
                 metrics: BackendMetrics::default(),
                 tunnel_dialer: None,
@@ -1320,6 +1363,14 @@ impl InMemoryVirtaxBackend {
 
     pub fn set_fail_pre_copied_from_point(&self, fail: bool) {
         self.lock().fail_pre_copied_from_point = fail;
+    }
+
+    pub fn set_fail_hibernate(&self, reason: Option<String>) {
+        self.lock().fail_hibernate_error = reason;
+    }
+
+    pub fn set_fail_wake(&self, reason: Option<String>) {
+        self.lock().fail_wake_error = reason;
     }
 
     pub fn set_inside_tunnel_dialer(&self, dialer: Option<Arc<dyn InsideTunnelDialer>>) {
@@ -1881,65 +1932,139 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     }
 
     fn hibernate_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let state_arc = Arc::clone(&self.state);
         let res = {
             let mut st = self.lock();
-            let Some(m) = st.machines.get_mut(machine_id) else {
-                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
-            };
-            // Match upstream Virtax v0.1.20 `apply.rs:908`: must be settled `Phase::Running`.
-            if !is_machine_settled(m, Phase::Running) {
+            if let Some(reason) = st.fail_hibernate_error.clone() {
                 return ready_err(CtrlError::BackendRpc {
                     op: "Machine.Hibernate",
-                    detail: format!(
-                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
-                        m.phase(),
-                        m.wanted()
-                    ),
+                    detail: reason,
                 });
             }
-            let from = m.phase();
-            m.phase = Phase::Hibernated as i32;
-            m.wanted = Phase::Hibernated as i32;
+            let delay = st.async_phase_delay;
+            let from = {
+                let Some(m) = st.machines.get(machine_id) else {
+                    return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+                };
+                // Match upstream Virtax v0.1.20 `apply.rs:908`: must be settled `Phase::Running`.
+                if !is_machine_settled(m, Phase::Running) {
+                    return ready_err(CtrlError::BackendRpc {
+                        op: "Machine.Hibernate",
+                        detail: format!(
+                            "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                            m.phase(),
+                            m.wanted()
+                        ),
+                    });
+                }
+                m.phase()
+            };
             st.metrics.hibernate_calls += 1;
-            let at = st.next_event_seq();
-            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
-                at,
-                machine: machine_id.to_owned(),
-                from,
-                to: Phase::Hibernated,
-            });
+            if delay.is_zero() {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.phase = Phase::Hibernated as i32;
+                    m.wanted = Phase::Hibernated as i32;
+                }
+                let at = st.next_event_seq();
+                let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                    at,
+                    machine: machine_id.to_owned(),
+                    from,
+                    to: Phase::Hibernated,
+                });
+            } else {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.wanted = Phase::Hibernated as i32;
+                }
+                let machine_owned = machine_id.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = st.machines.get_mut(&machine_owned)
+                        && entry.wanted() == Phase::Hibernated
+                        && entry.phase() != Phase::Hibernated
+                    {
+                        let prev = entry.phase();
+                        entry.phase = Phase::Hibernated as i32;
+                        let at = st.next_event_seq();
+                        let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                            at,
+                            machine: machine_owned,
+                            from: prev,
+                            to: Phase::Hibernated,
+                        });
+                    }
+                });
+            }
             Ok(())
         };
         Box::pin(async move { res })
     }
 
     fn wake_machine(&self, machine_id: &str) -> BoxFuture<'_, Result<(), CtrlError>> {
+        let state_arc = Arc::clone(&self.state);
         let res = {
             let mut st = self.lock();
-            let Some(m) = st.machines.get_mut(machine_id) else {
-                return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
-            };
-            if !is_machine_settled(m, Phase::Hibernated) {
+            if let Some(reason) = st.fail_wake_error.clone() {
                 return ready_err(CtrlError::BackendRpc {
                     op: "Machine.Wake",
-                    detail: format!(
-                        "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
-                        m.phase(),
-                        m.wanted()
-                    ),
+                    detail: reason,
                 });
             }
-            let from = m.phase();
-            m.phase = Phase::Running as i32;
-            m.wanted = Phase::Running as i32;
+            let delay = st.async_phase_delay;
+            let from = {
+                let Some(m) = st.machines.get(machine_id) else {
+                    return ready_err(CtrlError::MachineNotFound(machine_id.to_owned()));
+                };
+                if !is_machine_settled(m, Phase::Hibernated) {
+                    return ready_err(CtrlError::BackendRpc {
+                        op: "Machine.Wake",
+                        detail: format!(
+                            "virtax.machine.WrongPhase: phase={:?} wanted={:?}",
+                            m.phase(),
+                            m.wanted()
+                        ),
+                    });
+                }
+                m.phase()
+            };
             st.metrics.wake_calls += 1;
-            let at = st.next_event_seq();
-            let _ = st.event_tx.send(ClusterEvent::MachinePhase {
-                at,
-                machine: machine_id.to_owned(),
-                from,
-                to: Phase::Running,
-            });
+            if delay.is_zero() {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.phase = Phase::Running as i32;
+                    m.wanted = Phase::Running as i32;
+                }
+                let at = st.next_event_seq();
+                let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                    at,
+                    machine: machine_id.to_owned(),
+                    from,
+                    to: Phase::Running,
+                });
+            } else {
+                if let Some(m) = st.machines.get_mut(machine_id) {
+                    m.wanted = Phase::Running as i32;
+                }
+                let machine_owned = machine_id.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let mut st = state_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = st.machines.get_mut(&machine_owned)
+                        && entry.wanted() == Phase::Running
+                        && entry.phase() != Phase::Running
+                    {
+                        let prev = entry.phase();
+                        entry.phase = Phase::Running as i32;
+                        let at = st.next_event_seq();
+                        let _ = st.event_tx.send(ClusterEvent::MachinePhase {
+                            at,
+                            machine: machine_owned,
+                            from: prev,
+                            to: Phase::Running,
+                        });
+                    }
+                });
+            }
             Ok(())
         };
         Box::pin(async move { res })

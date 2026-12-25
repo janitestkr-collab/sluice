@@ -205,7 +205,10 @@ impl KvmHarness {
                 credential: config.registry_cred.clone(),
                 described: Some(described(
                     &format!("sluice-demo-base-{run_tag}"),
-                    [("sluice.managed", "true"), ("sluice.bench", &run_tag)],
+                    [
+                        ("sluice.bench", &run_tag),
+                        ("sluice.bench.template", "true"),
+                    ],
                 )),
                 architecture: None,
             })
@@ -1924,7 +1927,8 @@ async fn run_kvm_p2_burst_cow(
             name: "warm_point_diskbank_faster_than_cold_oci".to_owned(),
             passed: warm_stats.count == 4
                 && cold_stats.count == 3
-                && warm_stats.p50_ms < cold_stats.p50_ms,
+                && warm_stats.p50_ms < cold_stats.p50_ms
+                && guestd_hooks_verified == 4,
             observed: json!({
                 "warm_fork_ms": warm_stats,
                 "cold_oci_ms": cold_stats,
@@ -1932,9 +1936,13 @@ async fn run_kvm_p2_burst_cow(
                 "attach_guestd": true,
                 "guestd_hooks_verified": guestd_hooks_verified,
             }),
-            expected: json!({ "warm_p50_ms": "< cold_p50_ms", "attach_guestd": true }),
+            expected: json!({
+                "warm_p50_ms": "< cold_p50_ms",
+                "attach_guestd": true,
+                "guestd_hooks_verified": 4,
+            }),
             notes: Some(
-                "Honest nested-KVM p50/p95/p99 comparison of pre-copied DiskBank FromPoint vs Cold FromOci with sluice-guestd attached."
+                "Honest nested-KVM p50/p95/p99 comparison of pre-copied DiskBank FromPoint vs Cold FromOci with sluice-guestd attached and hooks verified across all 4 forks."
                     .to_owned(),
             ),
         },
@@ -2977,8 +2985,11 @@ async fn run_kvm_p5_zero_trust(
     .await?;
     let prior_golden_preserved =
         st_after_abort["service"]["golden_point_id"].as_str() == Some(pt_v1.as_str());
-    let drill_2058_ok =
-        !pt_v1.is_empty() && v1_drill_passed && broken_drill_aborted && prior_golden_preserved;
+    let drill_2058_ok = !pt_v1.is_empty()
+        && v1_drill_passed
+        && burst_promoted_via_beacon
+        && broken_drill_aborted
+        && prior_golden_preserved;
 
     seq += 1;
     events.push(ReceiptEvent {
@@ -3221,11 +3232,12 @@ async fn run_kvm_p5_zero_trust(
             }),
             expected: json!({
                 "valid_drill_passed": true,
+                "burst_promoted_via_beacon": true,
                 "broken_drill_aborted": true,
                 "prior_golden_preserved": true,
             }),
             notes: Some(
-                "Real sluiced + sluice CLI lifecycle: healthy v1 Point passed L7 HTTP drill; broken :9999 Point failed L7 drill and preserved v1 golden Point."
+                "Real sluiced + sluice CLI lifecycle: healthy v1 Point passed L7 HTTP drill, burst fork promoted via real beacon, and broken :9999 Point failed L7 drill while preserving v1 golden Point."
                     .to_owned(),
             ),
         },

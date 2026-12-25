@@ -8,18 +8,35 @@ use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sluice_ctrl::{
-    FS_WRITE_CHUNK_BYTES, GrpcVirtaxBackend, InMemoryTelemetryProvider, InMemoryVirtaxBackend,
-    Orchestrator, OrchestratorConfig, StateStore, VirtaxControlBackend, build_router,
-    start_api_server,
+    CtrlError, FS_WRITE_CHUNK_BYTES, GrpcVirtaxBackend, InMemoryTelemetryProvider,
+    InMemoryVirtaxBackend, Orchestrator, OrchestratorConfig, StateStore, VirtaxControlBackend,
+    build_router, start_api_server,
 };
-use sluice_proto::pb::virtax::cluster::Control;
+use sluice_proto::pb::virtax::cluster::{Control, Placed, Wanted};
 use sluice_proto::pb::virtax::control::cluster::cluster_server::{Cluster, ClusterServer};
 use sluice_proto::pb::virtax::control::cluster::{
     Event, EventsRequest, LeadershipAnswer, LeadershipRequest, MachineCreated, PoolAnswer,
     PoolRequest, PoolVolumeSeen, VersionAnswer, VersionRequest, event,
 };
+use sluice_proto::pb::virtax::control::disk::disk_server::{Disk as DiskRpc, DiskServer};
+use sluice_proto::pb::virtax::control::disk::{
+    CopyRequest as DiskCopyRequest, ReadyRequest as DiskReadyRequest,
+    RemoveAnswer as DiskRemoveAnswer, RemoveRequest as DiskRemoveRequest,
+};
 use sluice_proto::pb::virtax::control::fs::fs_server::{Fs, FsServer};
 use sluice_proto::pb::virtax::control::fs::{Entry, WriteRequest, write_request};
+use sluice_proto::pb::virtax::control::machine::machine_server::{Machine as MachineRpc, MachineServer};
+use sluice_proto::pb::virtax::control::machine::{
+    CaptureRequest as MachineCaptureRequest, GetRequest as MachineGetRequest, HibernateRequest,
+    RemoveAnswer as MachineRemoveAnswer, RemoveRequest as MachineRemoveRequest, ResizeRequest,
+    StartRequest, StopRequest, WakeRequest,
+};
+use sluice_proto::pb::virtax::control::point::point_server::{Point as PointRpc, PointServer};
+use sluice_proto::pb::virtax::control::point::{
+    GetRequest as PointGetRequest, PinRequest, ReadyRequest as PointReadyRequest,
+    RemoveAnswer as PointRemoveAnswer, RemoveRequest as PointRemoveRequest, UnpinRequest,
+};
+use sluice_proto::pb::virtax::machine::{Disk as MachineDisk, Point as MachinePoint};
 use sluice_proto::{
     AuthProof, CowRegionEntry, CowSnapshot, DrainPolicy, DropsSnapshot, EgressPolicy, MatchRule,
     ProbeKind, ProbeSpec, ReceiptEvent, ReceiptEventKind, ScalePolicy, ServiceSpec, SloPolicy,
@@ -605,6 +622,257 @@ async fn grpc_virtax_backend_speaks_cluster_version_pool_events_and_chunked_fs_w
         seen_chunks.lock().unwrap().as_slice(),
         &[FS_WRITE_CHUNK_BYTES, FS_WRITE_CHUNK_BYTES, 123]
     );
+
+    srv_handle.abort();
+}
+
+#[derive(Clone)]
+struct NotFoundVirtaxGrpc {
+    leader: Control,
+}
+
+#[tonic::async_trait]
+impl Cluster for NotFoundVirtaxGrpc {
+    async fn leadership(
+        &self,
+        _request: TonicRequest<LeadershipRequest>,
+    ) -> Result<TonicResponse<BoxStream<LeadershipAnswer>>, Status> {
+        use tokio_stream::StreamExt as _;
+        let leader = self.leader.clone();
+        let initial = tokio_stream::iter(vec![Ok(LeadershipAnswer {
+            leader: Some(leader),
+        })]);
+        let keep_open = tokio_stream::pending();
+        Ok(TonicResponse::new(Box::pin(initial.chain(keep_open))))
+    }
+}
+
+#[tonic::async_trait]
+impl MachineRpc for NotFoundVirtaxGrpc {
+    async fn get(
+        &self,
+        request: TonicRequest<MachineGetRequest>,
+    ) -> Result<TonicResponse<Placed>, Status> {
+        let id = request.into_inner().machine;
+        if id == "mch_precond" {
+            return Err(Status::failed_precondition("wrong phase"));
+        }
+        Err(Status::not_found(format!("NoSuchMachine: {id}")))
+    }
+
+    async fn start(
+        &self,
+        request: TonicRequest<StartRequest>,
+    ) -> Result<TonicResponse<Wanted>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn stop(
+        &self,
+        request: TonicRequest<StopRequest>,
+    ) -> Result<TonicResponse<Wanted>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn hibernate(
+        &self,
+        request: TonicRequest<HibernateRequest>,
+    ) -> Result<TonicResponse<Wanted>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn wake(
+        &self,
+        request: TonicRequest<WakeRequest>,
+    ) -> Result<TonicResponse<Wanted>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn remove(
+        &self,
+        request: TonicRequest<MachineRemoveRequest>,
+    ) -> Result<TonicResponse<MachineRemoveAnswer>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn resize(
+        &self,
+        request: TonicRequest<ResizeRequest>,
+    ) -> Result<TonicResponse<Placed>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+
+    async fn capture(
+        &self,
+        request: TonicRequest<MachineCaptureRequest>,
+    ) -> Result<TonicResponse<MachinePoint>, Status> {
+        Err(Status::not_found(request.into_inner().machine))
+    }
+}
+
+#[tonic::async_trait]
+impl PointRpc for NotFoundVirtaxGrpc {
+    async fn get(
+        &self,
+        request: TonicRequest<PointGetRequest>,
+    ) -> Result<TonicResponse<MachinePoint>, Status> {
+        Err(Status::not_found(request.into_inner().point))
+    }
+
+    async fn ready(
+        &self,
+        request: TonicRequest<PointReadyRequest>,
+    ) -> Result<TonicResponse<MachinePoint>, Status> {
+        Err(Status::not_found(request.into_inner().point))
+    }
+
+    async fn pin(
+        &self,
+        request: TonicRequest<PinRequest>,
+    ) -> Result<TonicResponse<MachinePoint>, Status> {
+        Err(Status::not_found(request.into_inner().point))
+    }
+
+    async fn unpin(
+        &self,
+        request: TonicRequest<UnpinRequest>,
+    ) -> Result<TonicResponse<MachinePoint>, Status> {
+        Err(Status::not_found(request.into_inner().point))
+    }
+
+    async fn remove(
+        &self,
+        request: TonicRequest<PointRemoveRequest>,
+    ) -> Result<TonicResponse<PointRemoveAnswer>, Status> {
+        Err(Status::not_found(request.into_inner().point))
+    }
+}
+
+#[tonic::async_trait]
+impl DiskRpc for NotFoundVirtaxGrpc {
+    async fn copy(
+        &self,
+        request: TonicRequest<DiskCopyRequest>,
+    ) -> Result<TonicResponse<MachineDisk>, Status> {
+        Err(Status::not_found(request.into_inner().disk))
+    }
+
+    async fn ready(
+        &self,
+        request: TonicRequest<DiskReadyRequest>,
+    ) -> Result<TonicResponse<MachineDisk>, Status> {
+        Err(Status::not_found(request.into_inner().disk))
+    }
+
+    async fn remove(
+        &self,
+        request: TonicRequest<DiskRemoveRequest>,
+    ) -> Result<TonicResponse<DiskRemoveAnswer>, Status> {
+        Err(Status::not_found(request.into_inner().disk))
+    }
+}
+
+#[tokio::test]
+async fn grpc_virtax_backend_maps_not_found_to_typed_ctrl_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+
+    let mock = NotFoundVirtaxGrpc {
+        leader: Control {
+            name: "ctl-nf".to_owned(),
+            at: "127.0.0.1".to_owned(),
+            ..Default::default()
+        },
+    };
+
+    let srv_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(ClusterServer::new(mock.clone()))
+            .add_service(MachineServer::new(mock.clone()))
+            .add_service(PointServer::new(mock.clone()))
+            .add_service(DiskServer::new(mock))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let proof: AuthProof = "grpc-nf-token".parse().unwrap();
+    let client = VirtaxClient::connect_addresses_with_port(vec![addr], Some(proof), addr.port());
+    assert!(client.wait_for_leader(Duration::from_secs(3)).await.is_some());
+    let backend = GrpcVirtaxBackend::new(client);
+
+    // Machine RPCs: Code::NotFound -> CtrlError::MachineNotFound; other codes -> BackendRpc.
+    assert!(matches!(
+        backend.get_machine("mch_missing").await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.start_machine("mch_missing").await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.stop_machine("mch_missing", true, None).await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.hibernate_machine("mch_missing").await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.wake_machine("mch_missing").await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.remove_machine("mch_missing").await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.resize_machine("mch_missing", Some(2), None).await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.capture_point("mch_missing", None, BTreeMap::new()).await,
+        Err(CtrlError::MachineNotFound(ref id)) if id == "mch_missing"
+    ));
+    assert!(matches!(
+        backend.get_machine("mch_precond").await,
+        Err(CtrlError::BackendRpc { op: "Machine.Get", .. })
+    ));
+
+    // Point RPCs: Code::NotFound -> CtrlError::PointNotFound.
+    assert!(matches!(
+        backend.get_point("pnt_missing").await,
+        Err(CtrlError::PointNotFound(ref id)) if id == "pnt_missing"
+    ));
+    assert!(matches!(
+        backend.wait_point_ready("pnt_missing").await,
+        Err(CtrlError::PointNotFound(ref id)) if id == "pnt_missing"
+    ));
+    assert!(matches!(
+        backend.pin_point("pnt_missing", vec![]).await,
+        Err(CtrlError::PointNotFound(ref id)) if id == "pnt_missing"
+    ));
+    assert!(matches!(
+        backend.unpin_point("pnt_missing").await,
+        Err(CtrlError::PointNotFound(ref id)) if id == "pnt_missing"
+    ));
+    assert!(matches!(
+        backend.remove_point("pnt_missing").await,
+        Err(CtrlError::PointNotFound(ref id)) if id == "pnt_missing"
+    ));
+
+    // Disk RPCs: Code::NotFound -> CtrlError::DiskNotFound.
+    assert!(matches!(
+        backend.copy_disk("dsk_missing", None, BTreeMap::new()).await,
+        Err(CtrlError::DiskNotFound(ref id)) if id == "dsk_missing"
+    ));
+    assert!(matches!(
+        backend.wait_disk_ready("dsk_missing").await,
+        Err(CtrlError::DiskNotFound(ref id)) if id == "dsk_missing"
+    ));
+    assert!(matches!(
+        backend.remove_disk("dsk_missing").await,
+        Err(CtrlError::DiskNotFound(ref id)) if id == "dsk_missing"
+    ));
 
     srv_handle.abort();
 }

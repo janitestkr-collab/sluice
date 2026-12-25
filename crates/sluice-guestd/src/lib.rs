@@ -39,7 +39,8 @@ pub const DEFAULT_BEACON_TIMEOUT_MS: u64 = 110;
 pub const MAX_HOOK_BUDGET_MS: u64 = 180;
 
 const FOLLOWUP_PROBE_INTERVAL: Duration = Duration::from_millis(25);
-const FOLLOWUP_PROBE_WINDOW: Duration = Duration::from_secs(3);
+const FOLLOWUP_PROBE_MAX_INTERVAL: Duration = Duration::from_millis(250);
+const FOLLOWUP_PROBE_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GuestdError {
@@ -470,6 +471,7 @@ impl GuestService {
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             let deadline = Instant::now() + FOLLOWUP_PROBE_WINDOW;
+            let mut interval = FOLLOWUP_PROBE_INTERVAL;
             while Instant::now() < deadline {
                 if state.quiescing.load(Ordering::Acquire)
                     || state.followup_gen.load(Ordering::Acquire) != generation
@@ -481,6 +483,11 @@ impl GuestService {
                     return;
                 }
                 if check_local_app_ready(rt.app_port, rt.probe_timeout).await {
+                    if state.quiescing.load(Ordering::Acquire)
+                        || state.followup_gen.load(Ordering::Acquire) != generation
+                    {
+                        return;
+                    }
                     let restored = read_restored_file(&rt.restored_path);
                     let (claimed_machine, restored_why) = if from_point {
                         (String::new(), "carried".to_owned())
@@ -494,14 +501,42 @@ impl GuestService {
                         app_port: rt.app_port,
                         app_ready: true,
                     };
-                    if let Ok((_res, Some(auth_id))) =
-                        push_readiness_beacon_inner(&rt.hostd_url, &beacon, rt.beacon_timeout).await
+                    match push_readiness_beacon_inner(&rt.hostd_url, &beacon, rt.beacon_timeout)
+                        .await
                     {
-                        state.write_runtime(|w| w.machine_id = auth_id);
+                        Ok((res, auth_id)) if res.accepted => {
+                            if let Some(auth_id) = auth_id {
+                                state.write_runtime(|w| w.machine_id = auth_id);
+                            }
+                            return;
+                        }
+                        Ok((res, _)) if res.status_code < 500 => {
+                            tracing::warn!(
+                                status = res.status_code,
+                                "follow-up readiness beacon rejected by hostd"
+                            );
+                            return;
+                        }
+                        Ok((res, _)) => {
+                            tracing::debug!(
+                                status = res.status_code,
+                                "follow-up readiness beacon received server error; retrying"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                %err,
+                                "follow-up readiness beacon push failed; retrying"
+                            );
+                        }
                     }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return;
                 }
-                tokio::time::sleep(FOLLOWUP_PROBE_INTERVAL).await;
+                tokio::time::sleep(interval.min(remaining)).await;
+                interval = (interval * 2).min(FOLLOWUP_PROBE_MAX_INTERVAL);
             }
         });
     }
@@ -551,6 +586,9 @@ impl Guest for GuestService {
         });
 
         tracing::info!(machine = %req.machine, why = req.why, "configured sluice-guestd");
+        if !req.machine.is_empty() && !self.state.quiescing.load(Ordering::Acquire) {
+            self.spawn_followup_readiness_beacon(false);
+        }
         Ok(Response::new(ConfigureAnswer { configured: true }))
     }
 
@@ -566,6 +604,7 @@ impl Guest for GuestService {
         match moment {
             Hook::BeforeCapture => {
                 self.state.quiescing.store(true, Ordering::Release);
+                self.state.followup_gen.fetch_add(1, Ordering::AcqRel);
                 tracing::info!(hook_count = seq_count, "HOOK_BEFORE_CAPTURE quiesced");
             }
             Hook::AfterStartFromPoint | Hook::AfterWake => {
@@ -667,6 +706,7 @@ impl Probe for GuestService {
     ) -> Result<Response<QuiesceReply>, Status> {
         let _timeout_ms = request.into_inner().timeout_ms;
         self.state.quiescing.store(true, Ordering::Release);
+        self.state.followup_gen.fetch_add(1, Ordering::AcqRel);
         Ok(Response::new(QuiesceReply {
             ready_for_capture: true,
         }))
