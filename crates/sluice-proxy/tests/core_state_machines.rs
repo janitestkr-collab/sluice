@@ -17,9 +17,10 @@ use sluice_proto::{
 use tokio::sync::Mutex;
 
 use sluice_proxy::{
-    BackendEndpoint, DrainOutcome, HoldError, HoldGate, ReplicaState, RevisionPool,
-    RouteResolution, RoutingSnapshot, RoutingTable, ServiceRoute, SloTracker, SloTripReason,
-    StickyAffinity, StickyMode, StreamOutcome, TrackedBody,
+    BackendEndpoint, DrainOutcome, ExactRevisionPolicy, HoldError, HoldGate, ReplicaState,
+    RevisionPool, RouteResolution, RoutingSnapshot, RoutingTable, ServiceRoute, SloTracker,
+    SloTripReason, StickyAffinity, StickyMode, StreamOutcome, TrackedBody,
+    sign_exact_revision_token,
 };
 
 fn test_endpoint(id: &str, port: u16) -> BackendEndpoint {
@@ -360,7 +361,44 @@ async fn routing_table_supports_weighted_canary_sticky_headers_and_sub_5ms_atomi
     assert_eq!(v1.in_flight(), 0);
     assert_eq!(v2.in_flight(), 0);
 
-    // Sticky exact-revision header pins 100% to v2.
+    // By default (fail-closed), an untrusted raw `x-sluice-revision: v2` header must NOT pin
+    // 100% of traffic to the canary pool.
+    headers.insert(
+        HeaderName::from_static("x-sluice-revision"),
+        HeaderValue::from_static("v2"),
+    );
+    let mut untrusted_v1 = 0usize;
+    let mut untrusted_v2 = 0usize;
+    for _ in 0..40 {
+        let RouteResolution::Selected(dec) = table.resolve(8080, &uri, &headers) else {
+            panic!("expected selected route");
+        };
+        if dec.revision_id == "v1" {
+            untrusted_v1 += 1;
+        } else {
+            untrusted_v2 += 1;
+        }
+    }
+    assert_eq!(untrusted_v1, 30);
+    assert_eq!(untrusted_v2, 10);
+
+    // With HMAC-SHA256 verification enabled, a signed token pins 100% to v2 while unsigned fails closed.
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    table.set_exact_revision_policy(ExactRevisionPolicy::hmac_sha256(secret.clone()).unwrap());
+    let signed = sign_exact_revision_token(&secret, "api", "v2");
+    headers.insert(
+        HeaderName::from_static("x-sluice-revision"),
+        HeaderValue::from_str(&signed).unwrap(),
+    );
+    for _ in 0..20 {
+        let RouteResolution::Selected(dec) = table.resolve(8080, &uri, &headers) else {
+            panic!("expected selected route");
+        };
+        assert_eq!(dec.revision_id, "v2");
+    }
+
+    // With TrustedInternal explicitly opted in, raw exact-revision header also pins 100% to v2.
+    table.set_exact_revision_policy(ExactRevisionPolicy::TrustedInternal);
     headers.insert(
         HeaderName::from_static("x-sluice-revision"),
         HeaderValue::from_static("v2"),

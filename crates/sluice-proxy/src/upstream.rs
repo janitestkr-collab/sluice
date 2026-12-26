@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,6 +17,9 @@ use crate::drain::ReplicaState;
 use crate::error::ProxyError;
 
 pub type UpstreamBody = BoxBody<Bytes, ProxyError>;
+
+/// Default upper bound for waiting on upstream response headers before returning `504`.
+pub const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_IDLE_H1_PER_REPLICA: usize = 32;
 
@@ -36,6 +40,7 @@ pub struct UpstreamPool {
     h2_keepalive_interval: Duration,
     h2_keepalive_timeout: Duration,
     h2_keepalive_while_idle: bool,
+    response_header_timeout_ms: AtomicU64,
     next_h2_conn_id: AtomicU64,
     h2_pool: H2PoolMap,
     h2_dial_locks: H2DialLocks,
@@ -54,11 +59,23 @@ impl UpstreamPool {
             h2_keepalive_interval,
             h2_keepalive_timeout,
             h2_keepalive_while_idle,
+            response_header_timeout_ms: AtomicU64::new(
+                DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT.as_millis() as u64,
+            ),
             next_h2_conn_id: AtomicU64::new(1),
             h2_pool: Arc::new(Mutex::new(HashMap::new())),
             h2_dial_locks: Arc::new(Mutex::new(HashMap::new())),
             h1_pool: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn set_response_header_timeout(&self, timeout: Duration) {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.response_header_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn response_header_timeout(&self) -> Duration {
+        Duration::from_millis(self.response_header_timeout_ms.load(Ordering::Acquire))
     }
 
     /// Removes cached idle/multiplexed senders for a draining replica while allowing all
@@ -130,8 +147,25 @@ impl UpstreamPool {
     }
 
     /// Sends an HTTP/2 (`h2c`) or gRPC request over a pooled multiplexed connection configured
-    /// with periodic keepalive pings (`10s` default) and per-replica single-flight dial coalescing.
+    /// with periodic keepalive pings (`10s` default), per-replica single-flight dial coalescing,
+    /// and a bounded upstream response-header timeout.
     pub async fn send_h2(
+        &self,
+        replica: &Arc<ReplicaState>,
+        req: Request<UpstreamBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        let timeout = self.response_header_timeout();
+        tokio::time::timeout(timeout, self.send_h2_inner(replica, req))
+            .await
+            .map_err(|_| {
+                ProxyError::Connect(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream HTTP/2 response headers timed out",
+                ))
+            })?
+    }
+
+    async fn send_h2_inner(
         &self,
         replica: &Arc<ReplicaState>,
         mut req: Request<UpstreamBody>,
@@ -225,9 +259,26 @@ impl UpstreamPool {
         ))
     }
 
-    /// Sends an HTTP/1.1 request, reusing an idle keep-alive connection when available and
-    /// returning a handle that recycles the connection once the response body finishes cleanly.
+    /// Sends an HTTP/1.1 request, reusing an idle keep-alive connection when available, enforcing
+    /// the upstream response-header timeout, and returning a handle that recycles the connection
+    /// once the response body finishes cleanly.
     pub async fn send_h1(
+        &self,
+        replica: &Arc<ReplicaState>,
+        req: Request<UpstreamBody>,
+    ) -> Result<(Response<Incoming>, Option<H1ReturnHandle>), ProxyError> {
+        let timeout = self.response_header_timeout();
+        tokio::time::timeout(timeout, self.send_h1_inner(replica, req))
+            .await
+            .map_err(|_| {
+                ProxyError::Connect(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream HTTP/1.1 response headers timed out",
+                ))
+            })?
+    }
+
+    async fn send_h1_inner(
         &self,
         replica: &Arc<ReplicaState>,
         mut req: Request<UpstreamBody>,
@@ -283,8 +334,24 @@ impl UpstreamPool {
     }
 
     /// Dials a dedicated upgrade-capable HTTP/1.1 connection (`with_upgrades()`) for WebSocket
-    /// `101 Switching Protocols` handoffs.
+    /// `101 Switching Protocols` handoffs under the upstream response-header timeout.
     pub async fn send_h1_upgrade(
+        &self,
+        replica: &Arc<ReplicaState>,
+        req: Request<UpstreamBody>,
+    ) -> Result<Response<Incoming>, ProxyError> {
+        let timeout = self.response_header_timeout();
+        tokio::time::timeout(timeout, self.send_h1_upgrade_inner(replica, req))
+            .await
+            .map_err(|_| {
+                ProxyError::Connect(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream WebSocket upgrade response headers timed out",
+                ))
+            })?
+    }
+
+    async fn send_h1_upgrade_inner(
         &self,
         replica: &Arc<ReplicaState>,
         req: Request<UpstreamBody>,

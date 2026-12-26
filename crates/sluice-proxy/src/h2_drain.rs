@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,9 +11,50 @@ use h2::server::SendResponse;
 use http::Request;
 use sluice_proto::DrainPolicy;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::error::ProxyError;
+
+/// Default maximum concurrent HTTP/2 streams per downstream connection.
+pub const DEFAULT_H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+/// Default maximum uncompressed HTTP/2 header list size (64 KiB).
+pub const DEFAULT_H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+/// Default maximum HTTP/2 frame payload size (16 KiB).
+pub const DEFAULT_H2_MAX_FRAME_SIZE: u32 = 16_384;
+/// Default maximum concurrent locally reset HTTP/2 streams tracked per connection.
+pub const DEFAULT_H2_MAX_CONCURRENT_RESET_STREAMS: usize = 64;
+/// Default duration to retain locally reset stream state.
+pub const DEFAULT_H2_RESET_STREAM_DURATION: Duration = Duration::from_secs(10);
+/// Default maximum remotely reset streams queued pending accept (CVE-2023-44487 defense).
+pub const DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+/// Default timeout for completing the HTTP/2 connection handshake.
+pub const DEFAULT_H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hardened per-connection HTTP/2 server limits applied to `h2::server::Builder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2ServerLimits {
+    pub max_concurrent_streams: u32,
+    pub max_header_list_size: u32,
+    pub max_frame_size: u32,
+    pub max_concurrent_reset_streams: usize,
+    pub reset_stream_duration: Duration,
+    pub max_pending_accept_reset_streams: usize,
+    pub handshake_timeout: Duration,
+}
+
+impl Default for H2ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+            max_header_list_size: DEFAULT_H2_MAX_HEADER_LIST_SIZE,
+            max_frame_size: DEFAULT_H2_MAX_FRAME_SIZE,
+            max_concurrent_reset_streams: DEFAULT_H2_MAX_CONCURRENT_RESET_STREAMS,
+            reset_stream_duration: DEFAULT_H2_RESET_STREAM_DURATION,
+            max_pending_accept_reset_streams: DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+            handshake_timeout: DEFAULT_H2_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
 
 /// Summary returned after an HTTP/2 connection finishes RFC 9113 §6.8 two-step GOAWAY draining.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +116,8 @@ where
         }
     });
 
-    let (res, _timed_out_streams) = serve_h2_with_policy_watch(io, policy_rx, None, handler).await?;
+    let (res, _timed_out_streams) =
+        serve_h2_with_policy_watch(io, policy_rx, None, H2ServerLimits::default(), handler).await?;
     forwarder.abort();
     Ok(res)
 }
@@ -85,6 +128,7 @@ pub(crate) async fn serve_h2_with_policy_watch<IO, F, Fut>(
     io: IO,
     mut shutdown_rx: watch::Receiver<Option<DrainPolicy>>,
     global_active: Option<Arc<AtomicUsize>>,
+    limits: H2ServerLimits,
     handler: F,
 ) -> Result<(H2DrainReport, usize), ProxyError>
 where
@@ -92,15 +136,36 @@ where
     F: Fn(Request<RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut conn = h2::server::Builder::new()
+    let max_streams = limits.max_concurrent_streams.max(1);
+    let max_frame_size = limits.max_frame_size.clamp(16_384, 16_777_215);
+    let mut builder = h2::server::Builder::new();
+    builder
         .initial_window_size(2 * 1024 * 1024)
         .initial_connection_window_size(4 * 1024 * 1024)
-        .handshake::<IO, Bytes>(io)
-        .await?;
+        .max_concurrent_streams(max_streams)
+        .max_header_list_size(limits.max_header_list_size)
+        .max_frame_size(max_frame_size)
+        .max_concurrent_reset_streams(limits.max_concurrent_reset_streams)
+        .reset_stream_duration(limits.reset_stream_duration)
+        .max_pending_accept_reset_streams(limits.max_pending_accept_reset_streams)
+        .max_local_error_reset_streams(Some(limits.max_concurrent_reset_streams.max(64)));
+
+    let mut conn = tokio::time::timeout(
+        limits.handshake_timeout,
+        builder.handshake::<IO, Bytes>(io),
+    )
+    .await
+    .map_err(|_| {
+        ProxyError::Connect(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HTTP/2 handshake timed out",
+        ))
+    })??;
 
     let handler = Arc::new(handler);
     let active = Arc::new(AtomicUsize::new(0));
     let done_notify = Arc::new(Notify::new());
+    let stream_semaphore = Arc::new(Semaphore::new(max_streams as usize));
     let mut accepted_streams = 0usize;
     let mut graceful_triggered = false;
     let mut timed_out = false;
@@ -122,7 +187,11 @@ where
             biased;
             next = conn.accept() => {
                 match next {
-                    Some(Ok((req, respond))) => {
+                    Some(Ok((req, mut respond))) => {
+                        let Ok(stream_permit) = stream_semaphore.clone().try_acquire_owned() else {
+                            respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            continue;
+                        };
                         accepted_streams += 1;
                         active.fetch_add(1, Ordering::SeqCst);
                         if let Some(ref global) = global_active {
@@ -135,6 +204,7 @@ where
                             done_notify: Arc::clone(&done_notify),
                         };
                         tokio::spawn(async move {
+                            let _stream_permit = stream_permit;
                             let _guard = guard;
                             h(req, respond).await;
                         });

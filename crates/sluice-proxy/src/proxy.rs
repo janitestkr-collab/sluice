@@ -1,27 +1,58 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
-use http::{HeaderMap, Request, Response, StatusCode, Uri, Version};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use sluice_proto::{DrainPolicy, UpstreamProtocol};
-use tokio::sync::{Notify, broadcast};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Notify, Semaphore, broadcast};
 
 use crate::body::{TrackedBody, TrackedRequestBody, parse_grpc_status};
 use crate::connector::{BackendConnector, DirectOverlayConfig};
+use crate::crypto::{is_valid_websocket_key, websocket_accept_key};
 use crate::drain::{DrainOutcome, ReplicaState};
 use crate::error::ProxyError;
-use crate::routing::{RevisionPool, RouteDecision, RouteResolution, RoutingTable};
+use crate::routing::{
+    RevisionPool, RouteDecision, RouteResolution, RoutingTable, validate_and_normalize_path,
+    validate_request_host_and_authority,
+};
 use crate::slo::{SloSnapshot, SloTracker, SloTripEvent, SloTripReason, now_unix_ms};
-use crate::upstream::{UpstreamBody, UpstreamPool};
+use crate::upstream::{DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT, UpstreamBody, UpstreamPool};
 
 pub type ProxyBody = BoxBody<Bytes, ProxyError>;
+
+/// Default maximum concurrent active upgraded WebSocket tunnels per `SluiceProxy`.
+pub const DEFAULT_MAX_ACTIVE_WS: usize = 1024;
+/// Default bidirectional idle timeout before closing a silent WebSocket tunnel.
+pub const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Hardening limits and timeouts applied to a `SluiceProxy` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub upstream_response_header_timeout: Duration,
+    pub max_active_ws: usize,
+    pub ws_idle_timeout: Duration,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            upstream_response_header_timeout: DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
+            max_active_ws: DEFAULT_MAX_ACTIVE_WS,
+            ws_idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
+        }
+    }
+}
 
 /// Summary of a hitless blue/green service cutover.
 #[derive(Debug, Clone)]
@@ -39,6 +70,8 @@ struct ProxyInner {
     active_streams: AtomicUsize,
     active_ws: AtomicUsize,
     ws_drained_notify: Notify,
+    ws_semaphore: Arc<Semaphore>,
+    ws_idle_timeout_ms: AtomicU64,
 }
 
 struct ProxyStreamCounterGuard {
@@ -81,51 +114,69 @@ impl Drop for ProxyWsCounterGuard {
     }
 }
 
-/// Records a timeout/cancellation SLO error if a client aborts a canary request before
-/// upstream response headers arrive (preventing blackhole canaries from escaping rollback).
-struct PendingSloGuard {
-    proxy: SluiceProxy,
-    service_name: String,
-    revision_id: String,
-    is_canary: bool,
-    slo: Arc<SloTracker>,
-    started_at: Instant,
-    armed: bool,
+/// Async I/O wrapper recording the monotonic microsecond timestamp of the last non-zero
+/// read or write so silent WebSocket tunnels are reaped once `ws_idle_timeout` elapses.
+struct ActivityIo<IO> {
+    inner: IO,
+    started: Instant,
+    last_activity_us: Arc<AtomicU64>,
 }
 
-impl PendingSloGuard {
-    fn new(proxy: SluiceProxy, decision: &RouteDecision, started_at: Instant) -> Self {
+impl<IO> ActivityIo<IO> {
+    fn new(inner: IO, started: Instant, last_activity_us: Arc<AtomicU64>) -> Self {
         Self {
-            proxy,
-            service_name: decision.service_name.clone(),
-            revision_id: decision.revision_id.clone(),
-            is_canary: decision.is_canary,
-            slo: Arc::clone(&decision.slo),
-            started_at,
-            armed: true,
+            inner,
+            started,
+            last_activity_us,
         }
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn mark_activity(&self) {
+        let elapsed_us = self
+            .started
+            .elapsed()
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_us.store(elapsed_us, Ordering::Release);
     }
 }
 
-impl Drop for PendingSloGuard {
-    fn drop(&mut self) {
-        if self.armed && self.is_canary {
-            let latency_us = self.started_at.elapsed().as_micros() as u64;
-            self.proxy.record_slo_and_maybe_rollback(
-                &self.service_name,
-                &self.revision_id,
-                true,
-                &self.slo,
-                StatusCode::GATEWAY_TIMEOUT.as_u16(),
-                None,
-                latency_us,
-                true,
-            );
+impl<IO: AsyncRead + Unpin> AsyncRead for ActivityIo<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.mark_activity();
         }
+        res
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for ActivityIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.mark_activity();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -141,13 +192,27 @@ impl SluiceProxy {
         connector: Arc<dyn BackendConnector>,
         overlay_config: DirectOverlayConfig,
     ) -> Self {
+        Self::with_config(routing, connector, overlay_config, ProxyConfig::default())
+    }
+
+    pub fn with_config(
+        routing: Arc<RoutingTable>,
+        connector: Arc<dyn BackendConnector>,
+        overlay_config: DirectOverlayConfig,
+        config: ProxyConfig,
+    ) -> Self {
         let upstream_pool = UpstreamPool::new(
             connector,
             overlay_config.h2_keepalive_interval,
             overlay_config.h2_keepalive_timeout,
             overlay_config.h2_keepalive_while_idle,
         );
+        upstream_pool.set_response_header_timeout(config.upstream_response_header_timeout);
         let (slo_events_tx, _) = broadcast::channel(128);
+        let ws_idle_ms = config
+            .ws_idle_timeout
+            .as_millis()
+            .clamp(1, u64::MAX as u128) as u64;
         Self {
             inner: Arc::new(ProxyInner {
                 routing,
@@ -156,8 +221,35 @@ impl SluiceProxy {
                 active_streams: AtomicUsize::new(0),
                 active_ws: AtomicUsize::new(0),
                 ws_drained_notify: Notify::new(),
+                ws_semaphore: Arc::new(Semaphore::new(config.max_active_ws.max(1))),
+                ws_idle_timeout_ms: AtomicU64::new(ws_idle_ms),
             }),
         }
+    }
+
+    pub fn set_upstream_response_header_timeout(&self, timeout: Duration) {
+        self.inner
+            .upstream_pool
+            .set_response_header_timeout(timeout);
+    }
+
+    pub fn with_upstream_response_header_timeout(self, timeout: Duration) -> Self {
+        self.set_upstream_response_header_timeout(timeout);
+        self
+    }
+
+    pub fn set_ws_idle_timeout(&self, timeout: Duration) {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.inner.ws_idle_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn with_ws_idle_timeout(self, timeout: Duration) -> Self {
+        self.set_ws_idle_timeout(timeout);
+        self
+    }
+
+    pub fn ws_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.inner.ws_idle_timeout_ms.load(Ordering::Acquire))
     }
 
     pub fn routing(&self) -> &Arc<RoutingTable> {
@@ -337,8 +429,17 @@ impl SluiceProxy {
         req: Request<Incoming>,
         listen_port: u16,
     ) -> Result<Response<ProxyBody>, Infallible> {
-        let is_upgrade = is_upgrade_request(req.headers());
-        if is_upgrade {
+        let (mut parts, incoming_body) = req.into_parts();
+        if let Err(resp) = validate_and_canonicalize_request(&mut parts) {
+            return Ok(resp);
+        }
+        let req = Request::from_parts(parts, incoming_body);
+
+        if has_upgrade_intent(req.headers()) {
+            let ws_key = match validate_websocket_upgrade_request(&req) {
+                Ok(key) => key,
+                Err(msg) => return Ok(simple_response(StatusCode::BAD_REQUEST, msg, None)),
+            };
             let decision = match self
                 .resolve_with_hold_gate(listen_port, req.uri(), req.headers())
                 .await
@@ -348,7 +449,7 @@ impl SluiceProxy {
             };
             let started_at = Instant::now();
             return Ok(self
-                .handle_upgrade_request(req, decision, started_at)
+                .handle_upgrade_request(req, ws_key, decision, started_at)
                 .await);
         }
 
@@ -365,9 +466,21 @@ impl SluiceProxy {
         req: Request<UpstreamBody>,
         listen_port: u16,
     ) -> Result<Response<ProxyBody>, Infallible> {
-        let client_version = req.version();
+        let (mut parts, incoming_body) = req.into_parts();
+        if let Err(resp) = validate_and_canonicalize_request(&mut parts) {
+            return Ok(resp);
+        }
+        if has_upgrade_intent(&parts.headers) {
+            return Ok(simple_response(
+                StatusCode::BAD_REQUEST,
+                "protocol upgrade is not supported on this transport",
+                None,
+            ));
+        }
+
+        let client_version = parts.version;
         let decision = match self
-            .resolve_with_hold_gate(listen_port, req.uri(), req.headers())
+            .resolve_with_hold_gate(listen_port, &parts.uri, &parts.headers)
             .await
         {
             Ok(dec) => dec,
@@ -383,7 +496,6 @@ impl SluiceProxy {
         };
 
         let shared_guard = Arc::new((decision.guard, stream_counter));
-        let (parts, incoming_body) = req.into_parts();
         let tracked_req_body: UpstreamBody =
             BoxBody::new(TrackedRequestBody::new(incoming_body, Arc::clone(&shared_guard)));
 
@@ -405,16 +517,6 @@ impl SluiceProxy {
             }
         };
 
-        let mut pending_slo = PendingSloGuard {
-            proxy: self.clone(),
-            service_name: decision.service_name.clone(),
-            revision_id: decision.revision_id.clone(),
-            is_canary: decision.is_canary,
-            slo: Arc::clone(&decision.slo),
-            started_at,
-            armed: true,
-        };
-
         let upstream_result = if use_h2 {
             self.inner
                 .upstream_pool
@@ -427,7 +529,6 @@ impl SluiceProxy {
                 .send_h1(&decision.replica, upstream_req)
                 .await
         };
-        pending_slo.disarm();
 
         let (up_res, h1_return_handle) = match upstream_result {
             Ok(pair) => pair,
@@ -438,22 +539,27 @@ impl SluiceProxy {
                     error = %err,
                     "upstream request failed"
                 );
+                let is_timeout = matches!(
+                    &err,
+                    ProxyError::Connect(io_err) if io_err.kind() == io::ErrorKind::TimedOut
+                );
+                let (status, message) = if is_timeout {
+                    (StatusCode::GATEWAY_TIMEOUT, "upstream response timed out")
+                } else {
+                    (StatusCode::BAD_GATEWAY, "upstream connection error")
+                };
                 let latency_us = started_at.elapsed().as_micros() as u64;
                 self.record_slo_and_maybe_rollback(
                     &decision.service_name,
                     &decision.revision_id,
                     decision.is_canary,
                     &decision.slo,
-                    StatusCode::BAD_GATEWAY.as_u16(),
+                    status.as_u16(),
                     None,
                     latency_us,
                     true,
                 );
-                return Ok(simple_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream connection error",
-                    None,
-                ));
+                return Ok(simple_response(status, message, None));
             }
         };
 
@@ -473,8 +579,10 @@ impl SluiceProxy {
             if let Some(handle) = h1_return_handle {
                 handle.return_if_healthy(!outcome.cancelled && !outcome.stream_error);
             }
-            if !outcome.cancelled || is_canary {
-                let effective_error = outcome.stream_error || (is_canary && outcome.cancelled);
+            // Never attribute client-initiated disconnects (`outcome.cancelled`) to canary 5xx
+            // SLO errors; only real upstream outcomes (completed responses, upstream stream
+            // errors, or upstream 5xx headers) count toward SLO rollback decisions.
+            if !outcome.cancelled || outcome.stream_error || outcome.status_code >= 500 {
                 proxy_for_cb.record_slo_and_maybe_rollback(
                     &service_name,
                     &revision_id,
@@ -483,7 +591,7 @@ impl SluiceProxy {
                     outcome.status_code,
                     outcome.grpc_status,
                     outcome.latency_us,
-                    effective_error,
+                    outcome.stream_error,
                 );
             }
         });
@@ -503,9 +611,17 @@ impl SluiceProxy {
     async fn handle_upgrade_request(
         &self,
         mut req: Request<Incoming>,
+        ws_key: String,
         decision: RouteDecision,
         started_at: Instant,
     ) -> Response<ProxyBody> {
+        let Ok(ws_permit) = self.inner.ws_semaphore.clone().try_acquire_owned() else {
+            return simple_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "active websocket tunnel limit exceeded",
+                Some("1"),
+            );
+        };
         let stream_counter = ProxyStreamCounterGuard::acquire(&self.inner);
         let client_upgrade = hyper::upgrade::on(&mut req);
         let (parts, incoming_body) = req.into_parts();
@@ -528,18 +644,47 @@ impl SluiceProxy {
             }
         };
 
-        let mut pending_slo = PendingSloGuard::new(self.clone(), &decision, started_at);
         let up_res_result = self
             .inner
             .upstream_pool
             .send_h1_upgrade(&decision.replica, upstream_req)
             .await;
-        pending_slo.disarm();
 
         let mut up_res = match up_res_result {
             Ok(res) => res,
             Err(err) => {
                 tracing::debug!(error = %err, "upstream upgrade connect failed");
+                let is_timeout = matches!(
+                    &err,
+                    ProxyError::Connect(io_err) if io_err.kind() == io::ErrorKind::TimedOut
+                );
+                let (status, message) = if is_timeout {
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream upgrade response timed out",
+                    )
+                } else {
+                    (StatusCode::BAD_GATEWAY, "upstream upgrade failed")
+                };
+                let latency_us = started_at.elapsed().as_micros() as u64;
+                self.record_slo_and_maybe_rollback(
+                    &decision.service_name,
+                    &decision.revision_id,
+                    decision.is_canary,
+                    &decision.slo,
+                    status.as_u16(),
+                    None,
+                    latency_us,
+                    true,
+                );
+                return simple_response(status, message, None);
+            }
+        };
+
+        if up_res.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let expected_accept = websocket_accept_key(&ws_key);
+            if !validate_websocket_upgrade_response(up_res.headers(), &expected_accept) {
+                tracing::debug!("upstream 101 response failed RFC 6455 WebSocket validation");
                 let latency_us = started_at.elapsed().as_micros() as u64;
                 self.record_slo_and_maybe_rollback(
                     &decision.service_name,
@@ -553,27 +698,63 @@ impl SluiceProxy {
                 );
                 return simple_response(
                     StatusCode::BAD_GATEWAY,
-                    "upstream upgrade failed",
+                    "invalid upstream websocket upgrade response",
                     None,
                 );
             }
-        };
 
-        if up_res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let upstream_upgrade = hyper::upgrade::on(&mut up_res);
             // Atomic handoff: acquire WsGuard BEFORE StreamGuard drops so in_flight + active_ws
             // never transiently drops to zero.
             let ws_guard = decision.guard.promote_to_ws();
             let ws_counter = ProxyWsCounterGuard::acquire(&self.inner);
+            let idle_timeout = self.ws_idle_timeout();
 
             tokio::spawn(async move {
+                let _ws_permit = ws_permit;
                 let _ws_guard = ws_guard;
                 let _ws_counter = ws_counter;
                 match tokio::try_join!(client_upgrade, upstream_upgrade) {
                     Ok((client_io, upstream_io)) => {
-                        let mut client_io = TokioIo::new(client_io);
-                        let mut upstream_io = TokioIo::new(upstream_io);
-                        let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                        let started = Instant::now();
+                        let last_activity_us = Arc::new(AtomicU64::new(0));
+                        let mut client_io = ActivityIo::new(
+                            TokioIo::new(client_io),
+                            started,
+                            Arc::clone(&last_activity_us),
+                        );
+                        let mut upstream_io = ActivityIo::new(
+                            TokioIo::new(upstream_io),
+                            started,
+                            Arc::clone(&last_activity_us),
+                        );
+
+                        let idle_watchdog = async {
+                            loop {
+                                let last_us = last_activity_us.load(Ordering::Acquire);
+                                let deadline =
+                                    started + Duration::from_micros(last_us) + idle_timeout;
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                    .await;
+                            }
+                        };
+
+                        tokio::select! {
+                            res = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io) => {
+                                if let Err(err) = res {
+                                    tracing::debug!(error = %err, "websocket tunnel closed");
+                                }
+                            }
+                            _ = idle_watchdog => {
+                                tracing::debug!(
+                                    idle_timeout_ms = idle_timeout.as_millis() as u64,
+                                    "closing idle websocket tunnel"
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "websocket upgrade tunnel terminated early");
@@ -593,11 +774,14 @@ impl SluiceProxy {
                 false,
             );
 
-            let (res_parts, _body) = up_res.into_parts();
+            let (mut res_parts, _body) = up_res.into_parts();
+            strip_hop_by_hop_headers(&mut res_parts.headers, false, true);
             let empty_body: ProxyBody =
                 BoxBody::new(Empty::<Bytes>::new().map_err(|never| match never {}));
             return Response::from_parts(res_parts, empty_body);
         }
+
+        drop(ws_permit);
 
         // Upstream declined upgrade (non-101): stream normal response under StreamGuard
         // and record its outcome in SloTracker so 5xx/failed WS upgrades trip canary rollback.
@@ -611,8 +795,7 @@ impl SluiceProxy {
         let is_canary = decision.is_canary;
         let slo = decision.slo;
         let completion = Box::new(move |outcome: crate::body::StreamOutcome| {
-            if !outcome.cancelled || is_canary {
-                let effective_error = outcome.stream_error || (is_canary && outcome.cancelled);
+            if !outcome.cancelled || outcome.stream_error || outcome.status_code >= 500 {
                 proxy_for_cb.record_slo_and_maybe_rollback(
                     &service_name,
                     &revision_id,
@@ -621,7 +804,7 @@ impl SluiceProxy {
                     outcome.status_code,
                     outcome.grpc_status,
                     outcome.latency_us,
-                    effective_error,
+                    outcome.stream_error,
                 );
             }
         });
@@ -708,16 +891,138 @@ impl SluiceProxy {
     }
 }
 
-fn is_upgrade_request(headers: &HeaderMap) -> bool {
-    if !headers.contains_key(header::UPGRADE) {
-        return false;
+fn validate_and_canonicalize_request(
+    parts: &mut http::request::Parts,
+) -> Result<(), Response<ProxyBody>> {
+    if let Err(err) = validate_request_host_and_authority(parts.version, &parts.uri, &parts.headers)
+    {
+        tracing::debug!(error = %err, "rejected invalid Host/:authority request");
+        return Err(simple_response(
+            StatusCode::BAD_REQUEST,
+            "invalid Host or :authority header",
+            None,
+        ));
     }
+
+    let normalized_path = match validate_and_normalize_path(parts.uri.path()) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::debug!(error = %err, "rejected invalid request path");
+            return Err(simple_response(
+                StatusCode::BAD_REQUEST,
+                "invalid or non-normalized request path",
+                None,
+            ));
+        }
+    };
+
+    if normalized_path != parts.uri.path() {
+        let mut uri_parts = parts.uri.clone().into_parts();
+        let new_pq = match parts.uri.query() {
+            Some(q) => format!("{normalized_path}?{q}"),
+            None => normalized_path,
+        };
+        let parsed_pq = match new_pq.parse::<http::uri::PathAndQuery>() {
+            Ok(pq) => pq,
+            Err(_) => {
+                return Err(simple_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid normalized request path",
+                    None,
+                ));
+            }
+        };
+        uri_parts.path_and_query = Some(parsed_pq);
+        parts.uri = match Uri::from_parts(uri_parts) {
+            Ok(u) => u,
+            Err(_) => {
+                return Err(simple_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid normalized request URI",
+                    None,
+                ));
+            }
+        };
+    }
+
+    Ok(())
+}
+
+fn connection_has_token(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        .any(|token| token.trim().eq_ignore_ascii_case(expected))
+}
+
+fn has_upgrade_intent(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE) || connection_has_token(headers, "upgrade")
+}
+
+fn has_exact_single_upgrade_websocket(headers: &HeaderMap) -> bool {
+    let mut found = false;
+    for val in headers.get_all(header::UPGRADE) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        for token in s.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !trimmed.eq_ignore_ascii_case("websocket") || found {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut iter = headers.get_all(name).iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    first.to_str().ok().map(str::trim)
+}
+
+fn validate_websocket_upgrade_request<B>(req: &Request<B>) -> Result<String, &'static str> {
+    if req.method() != Method::GET {
+        return Err("WebSocket upgrade requires GET method");
+    }
+    if req.version() != Version::HTTP_11 {
+        return Err("WebSocket upgrade requires HTTP/1.1");
+    }
+    if !connection_has_token(req.headers(), "upgrade") {
+        return Err("WebSocket upgrade requires Connection: Upgrade");
+    }
+    if !has_exact_single_upgrade_websocket(req.headers()) {
+        return Err("only Upgrade: websocket is permitted");
+    }
+    if single_header_str(req.headers(), "sec-websocket-version") != Some("13") {
+        return Err("WebSocket upgrade requires Sec-WebSocket-Version: 13");
+    }
+    let Some(key) = single_header_str(req.headers(), "sec-websocket-key") else {
+        return Err("WebSocket upgrade requires Sec-WebSocket-Key");
+    };
+    if !is_valid_websocket_key(key) {
+        return Err("invalid Sec-WebSocket-Key");
+    }
+    Ok(key.to_owned())
+}
+
+fn validate_websocket_upgrade_response(headers: &HeaderMap, expected_accept: &str) -> bool {
+    if !connection_has_token(headers, "upgrade") {
+        return false;
+    }
+    if !has_exact_single_upgrade_websocket(headers) {
+        return false;
+    }
+    single_header_str(headers, "sec-websocket-accept") == Some(expected_accept)
 }
 
 fn build_upstream_request(
@@ -728,11 +1033,16 @@ fn build_upstream_request(
     preserve_upgrade: bool,
 ) -> Result<Request<UpstreamBody>, ProxyError> {
     let authority = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned)
-        .or_else(|| parts.uri.authority().map(|a| a.as_str().to_owned()))
+        .uri
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            parts
+                .headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_else(|| backend_addr.to_string());
 
     let path_and_query = parts
@@ -767,19 +1077,48 @@ fn build_upstream_request(
     Ok(Request::from_parts(parts, body))
 }
 
+fn is_protected_end_to_end_header(name: &HeaderName, preserve_upgrade: bool) -> bool {
+    let s = name.as_str();
+    if matches!(
+        *name,
+        header::CONTENT_LENGTH
+            | header::HOST
+            | header::AUTHORIZATION
+            | header::PROXY_AUTHORIZATION
+            | header::COOKIE
+            | header::SET_COOKIE
+            | header::WWW_AUTHENTICATE
+            | header::CONTENT_TYPE
+            | header::ORIGIN
+            | header::FORWARDED
+            | header::TE
+    ) || s.starts_with("x-forwarded-")
+        || s.starts_with("x-auth-")
+        || s.starts_with("x-sluice-")
+        || s == "x-real-ip"
+    {
+        return true;
+    }
+    if preserve_upgrade
+        && (matches!(*name, header::UPGRADE | header::CONNECTION)
+            || s.starts_with("sec-websocket-"))
+    {
+        return true;
+    }
+    false
+}
+
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap, target_h2: bool, preserve_upgrade: bool) {
     let mut dynamic_hop_headers: Vec<HeaderName> = Vec::new();
-    if !preserve_upgrade {
-        for val in headers.get_all(header::CONNECTION) {
-            if let Ok(s) = val.to_str() {
-                for token in s.split(',') {
-                    let trimmed = token.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("te")
-                        && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
-                    {
-                        dynamic_hop_headers.push(name);
-                    }
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty()
+                    && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
+                    && !is_protected_end_to_end_header(&name, preserve_upgrade)
+                {
+                    dynamic_hop_headers.push(name);
                 }
             }
         }
@@ -789,7 +1128,10 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap, target_h2: bool, preserve_u
         headers.remove(name);
     }
 
-    if !preserve_upgrade {
+    if preserve_upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    } else {
         headers.remove(header::CONNECTION);
         headers.remove(header::UPGRADE);
     }
