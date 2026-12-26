@@ -231,11 +231,11 @@ pub struct DeployArgs {
     pub memory_mib: Option<u64>,
 
     /// Optional entrypoint command override for FromOci machines (repeatable).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub command: Vec<String>,
 
     /// Optional workload argument override for FromOci machines (repeatable).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub args: Vec<String>,
 
     /// Optional Virtax guest service name attached to FromOci machines (e.g. sluice-guestd).
@@ -277,11 +277,11 @@ pub struct CutoverArgs {
     pub keep_old: bool,
 
     /// Optional entrypoint command override when provisioning target replicas.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub command: Vec<String>,
 
     /// Optional workload argument override when provisioning target replicas.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub args: Vec<String>,
 
     /// Optional Virtax guest service name attached when provisioning target replicas.
@@ -333,11 +333,11 @@ pub struct CanaryArgs {
     pub point: Option<String>,
 
     /// Optional entrypoint command override for canary replicas.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub command: Vec<String>,
 
     /// Optional workload argument override for canary replicas.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub args: Vec<String>,
 
     /// Optional Virtax guest service name attached to canary replicas.

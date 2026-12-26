@@ -1236,3 +1236,131 @@ async fn concurrent_three_service_heterogeneous_batch_cutover_zero_drops_and_iso
     ws_v1.shutdown();
     ws_v2.shutdown();
 }
+
+#[test]
+fn otlp_config_appends_signal_paths_before_query_string_and_strips_fragment() {
+    let cases = [
+        (
+            "http://127.0.0.1:4318",
+            "http://127.0.0.1:4318/v1/traces",
+            "http://127.0.0.1:4318/v1/metrics",
+        ),
+        (
+            "http://127.0.0.1:4318/",
+            "http://127.0.0.1:4318/v1/traces",
+            "http://127.0.0.1:4318/v1/metrics",
+        ),
+        (
+            "http://127.0.0.1:4318?api_key=secret&env=prod",
+            "http://127.0.0.1:4318/v1/traces?api_key=secret&env=prod",
+            "http://127.0.0.1:4318/v1/metrics?api_key=secret&env=prod",
+        ),
+        (
+            "http://127.0.0.1:4318/otlp/?api_key=secret#section",
+            "http://127.0.0.1:4318/otlp/v1/traces?api_key=secret",
+            "http://127.0.0.1:4318/otlp/v1/metrics?api_key=secret",
+        ),
+        (
+            "https://collector.example.com/v1/traces?tenant=ops#frag",
+            "https://collector.example.com/v1/traces?tenant=ops",
+            "https://collector.example.com/v1/metrics?tenant=ops",
+        ),
+        (
+            "https://collector.example.com/v1/metrics/?tenant=ops#frag",
+            "https://collector.example.com/v1/traces?tenant=ops",
+            "https://collector.example.com/v1/metrics?tenant=ops",
+        ),
+        (
+            "http://127.0.0.1:4318#only-fragment",
+            "http://127.0.0.1:4318/v1/traces",
+            "http://127.0.0.1:4318/v1/metrics",
+        ),
+    ];
+
+    for (endpoint, expected_traces, expected_metrics) in cases {
+        let cfg = OtlpConfig::new(endpoint);
+        let traces = cfg.traces_url();
+        let metrics = cfg.metrics_url();
+        assert_eq!(traces, expected_traces, "traces_url for {endpoint:?}");
+        assert_eq!(metrics, expected_metrics, "metrics_url for {endpoint:?}");
+        traces
+            .parse::<http::Uri>()
+            .unwrap_or_else(|e| panic!("traces_url {traces:?} must be valid http::Uri: {e}"));
+        metrics
+            .parse::<http::Uri>()
+            .unwrap_or_else(|e| panic!("metrics_url {metrics:?} must be valid http::Uri: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn otlp_exporter_preserves_query_string_on_wire_for_traces_and_metrics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let targets_srv = Arc::clone(&targets);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let targets_conn = Arc::clone(&targets_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let targets_req = Arc::clone(&targets_conn);
+                    async move {
+                        let pq = req
+                            .uri()
+                            .path_and_query()
+                            .map(|v| v.as_str().to_owned())
+                            .unwrap_or_default();
+                        targets_req.lock().unwrap().push(pq);
+                        let _ = req.into_body().collect().await;
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let metrics = Arc::new(MetricsRegistry::new());
+    let mut cfg = OtlpConfig::new(format!("http://{addr}/ingest/?api_key=demo&tenant=ops#frag"));
+    cfg.flush_interval = Duration::from_millis(10);
+    let exporter = OtlpExporter::start(cfg, Arc::clone(&metrics));
+
+    let now = now_unix_nanos();
+    assert!(exporter.emit_span(OtlpSpan::finished(
+        "cutover",
+        now,
+        now,
+        Vec::new(),
+        OtlpSpanStatus::Ok,
+    )));
+    exporter.flush().await;
+    exporter
+        .export_metrics_snapshot(&sluice_ctrl::MetricsRenderInput::default())
+        .await
+        .expect("metrics export with query string must succeed");
+
+    let recorded = targets.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|t| t == "/ingest/v1/traces?api_key=demo&tenant=ops"),
+        "expected traces target with query string, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|t| t == "/ingest/v1/metrics?api_key=demo&tenant=ops"),
+        "expected metrics target with query string, got {recorded:?}"
+    );
+
+    drop(exporter);
+    srv.abort();
+}
