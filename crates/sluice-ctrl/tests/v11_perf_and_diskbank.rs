@@ -71,7 +71,6 @@ impl DelayedCopyBackend {
         self.gate_copies.store(enabled, Ordering::SeqCst);
         if !enabled {
             self.release_copy.notify_waiters();
-            self.release_copy.notify_one();
         }
     }
 
@@ -86,7 +85,6 @@ impl DelayedCopyBackend {
         self.gate_create_machine.store(enabled, Ordering::SeqCst);
         if !enabled {
             self.release_create_machine.notify_waiters();
-            self.release_create_machine.notify_one();
         }
     }
 
@@ -769,7 +767,7 @@ async fn v11_disk_bank_concurrent_burst_claim_at_replenish_exit_f2() {
         // Park the replenisher inside `wait_disk_ready`, immediately before SQLite persist +
         // slots push (len -> 2) + atomic exit. Keep the gate armed until both tasks meet at
         // the Barrier so `wait_disk_ready` releases synchronously with the racing claim and
-        // leaves zero stale `Notify` permits for subsequent iterations (F-7).
+        // leaves zero stale `Notify` permits for subsequent iterations.
         backend.wait_disk_ready_entered().await;
 
         let barrier = Arc::new(Barrier::new(2));
