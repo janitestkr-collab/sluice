@@ -45,6 +45,82 @@ const SLO_KEYS = new Set([
   'auto_rollback',
 ]);
 const PROBE_SPEC_KEYS = new Set(['probe', 'interval_ms', 'timeout_ms']);
+const EGRESS_RULE_KEYS = new Set(['cidr', 'protocol', 'port_start', 'port_end', 'allow']);
+const VALID_EGRESS_PROTOCOLS = new Set(['', 'any', 'tcp', 'udp', 'icmp']);
+
+const DECIMAL_UINT_RE = /^(0|[1-9][0-9]*)$/;
+const HEX_H16_RE = /^[0-9a-fA-F]{1,4}$/;
+
+function isValidIpv4(addr: string): boolean {
+  const octets = addr.split('.');
+  if (octets.length !== 4) return false;
+  for (const part of octets) {
+    if (!DECIMAL_UINT_RE.test(part)) return false;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isValidIpv6(addr: string): boolean {
+  if (!addr || addr.includes(':::')) return false;
+  const halves = addr.split('::');
+  if (halves.length > 2) return false;
+
+  const parseGroups = (segment: string, allowIpv4Tail: boolean): number | null => {
+    if (segment === '') return 0;
+    const tokens = segment.split(':');
+    let count = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes('.')) {
+        if (!isValidIpv4(tok)) return null;
+        count += 2;
+      } else {
+        if (!HEX_H16_RE.test(tok)) return null;
+        count += 1;
+      }
+    }
+    return count;
+  };
+
+  if (halves.length === 1) {
+    const groups = parseGroups(halves[0], true);
+    return groups === 8;
+  }
+
+  const left = parseGroups(halves[0], false);
+  const right = parseGroups(halves[1], true);
+  if (left === null || right === null) return false;
+  return left + right < 8;
+}
+
+export function isValidCidr(raw: string): boolean {
+  if (typeof raw !== 'string' || raw.length === 0 || raw !== raw.trim()) {
+    return false;
+  }
+  const slashIdx = raw.indexOf('/');
+  if (slashIdx <= 0 || raw.indexOf('/', slashIdx + 1) !== -1) {
+    return false;
+  }
+  const addr = raw.slice(0, slashIdx);
+  const prefixStr = raw.slice(slashIdx + 1);
+  if (!DECIMAL_UINT_RE.test(prefixStr)) {
+    return false;
+  }
+  const prefix = Number(prefixStr);
+  if (!Number.isInteger(prefix) || prefix < 0) {
+    return false;
+  }
+  if (isValidIpv4(addr)) {
+    return prefix <= 32;
+  }
+  if (isValidIpv6(addr)) {
+    return prefix <= 128;
+  }
+  return false;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -179,13 +255,74 @@ export function validateServiceSpecObject(data: unknown): SpecValidationResult {
     if (!isRecord(data.egress_mode)) {
       issues.push({ field: 'egress_mode', message: 'egress_mode must be an object' });
     } else if (data.egress_mode.mode === 'rules') {
+      checkUnknownKeys(data.egress_mode, new Set(['mode', 'rules']), 'egress_mode', issues);
       if (!Array.isArray(data.egress_mode.rules)) {
         issues.push({
           field: 'egress_mode.rules',
           message: 'rules mode requires an egress rules array',
         });
+      } else if (data.egress_mode.rules.length === 0) {
+        issues.push({
+          field: 'egress_mode.rules',
+          message:
+            'egress_mode "rules" must not be empty (Virtax eBPF treats empty Rules as allow-all; use mode "none" for deny-all)',
+        });
+      } else {
+        data.egress_mode.rules.forEach((rawRule, idx) => {
+          const rulePrefix = `egress_mode.rules[${idx}]`;
+          if (!isRecord(rawRule)) {
+            issues.push({
+              field: rulePrefix,
+              message: 'egress rule must be an object',
+            });
+            return;
+          }
+          checkUnknownKeys(rawRule, EGRESS_RULE_KEYS, rulePrefix, issues);
+          if (typeof rawRule.cidr !== 'string' || !isValidCidr(rawRule.cidr)) {
+            issues.push({
+              field: `${rulePrefix}.cidr`,
+              message: 'cidr must be a valid IPv4 or IPv6 CIDR prefix (e.g. "10.64.0.0/16")',
+            });
+          }
+          if (
+            typeof rawRule.protocol !== 'string' ||
+            !VALID_EGRESS_PROTOCOLS.has(rawRule.protocol)
+          ) {
+            issues.push({
+              field: `${rulePrefix}.protocol`,
+              message: 'protocol must be one of "", "any", "tcp", "udp", or "icmp"',
+            });
+          }
+          const ps = rawRule.port_start;
+          const pe = rawRule.port_end;
+          const portsAreInts =
+            typeof ps === 'number' &&
+            typeof pe === 'number' &&
+            Number.isInteger(ps) &&
+            Number.isInteger(pe) &&
+            ps >= 0 &&
+            ps <= 65535 &&
+            pe >= 0 &&
+            pe <= 65535;
+          const allPorts = portsAreInts && ps === 0 && pe === 0;
+          const validRange = portsAreInts && ps > 0 && pe > 0 && ps <= pe;
+          if (!allPorts && !validRange) {
+            issues.push({
+              field: `${rulePrefix}.port_start`,
+              message: 'port_start/port_end must both be 0 (any) or 1..=65535 with port_start <= port_end',
+            });
+          }
+          if (typeof rawRule.allow !== 'boolean') {
+            issues.push({
+              field: `${rulePrefix}.allow`,
+              message: 'allow must be a boolean',
+            });
+          }
+        });
       }
-    } else if (data.egress_mode.mode !== 'none' && data.egress_mode.mode !== 'all') {
+    } else if (data.egress_mode.mode === 'none' || data.egress_mode.mode === 'all') {
+      checkUnknownKeys(data.egress_mode, new Set(['mode']), 'egress_mode', issues);
+    } else {
       issues.push({
         field: 'egress_mode.mode',
         message: 'egress_mode.mode must be "none", "all", or "rules"',

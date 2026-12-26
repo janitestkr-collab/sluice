@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sluice_proto::BeaconEvent;
 use sluice_sys::SysError;
 use sluice_sys::abi::{
-    ABI_VERSION, Held, Holds, IOCTL_HELD, IOCTL_REGIONS, Layer, Listed, Open, PAGE_SIZE, Pages,
-    Region, Regions, Release, Runs, Take, Written, build_cow_snapshot, c_name_to_string,
-    cow_physical_delta, extract_machine_id, name_from_str, parse_abi_version,
+    ABI_VERSION, Held, Holds, IOCTL_HELD, IOCTL_REGIONS, Layer, Listed, MAX_REGION_PAGES, Open,
+    PAGE_SIZE, Pages, Region, Regions, Release, Runs, Take, Written, build_cow_snapshot,
+    c_name_to_string, collect_region_pages, cow_physical_delta, extract_machine_id, name_from_str,
+    parse_abi_version,
 };
 use sluice_sys::beacon::{
-    DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer, PeerUidPolicy,
-    send_loopback_beacon, send_signed_loopback_frame,
+    DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer, MIN_HMAC_SECRET_BYTES,
+    PeerUidPolicy, send_loopback_beacon, send_signed_loopback_frame,
 };
 use sluice_sys::ebpf::{
     BPF_MAP_TYPE_PERCPU_ARRAY, BpfAttrGetId, BpfAttrGetInfo, BpfAttrLookup, BpfMapInfo,
@@ -293,6 +294,7 @@ fn peer_uid_policy_with_usernames_dynamically_reresolves_on_miss() {
     // At startup, `virtax-sluice-hostd` does not exist yet (returns None).
     let policy = PeerUidPolicy::from_uids([0])
         .with_usernames(["virtax-sluice-hostd"])
+        .with_refresh_cooldown(Duration::ZERO)
         .with_resolver(move |name| {
             lookup_count.fetch_add(1, Ordering::SeqCst);
             if name == "virtax-sluice-hostd" && created_flag.load(Ordering::Acquire) {
@@ -449,4 +451,169 @@ fn ebpf_uapi_layouts_and_per_cpu_error_guards() {
     raw[..6].copy_from_slice(b"mch_01");
     raw[6] = 0;
     assert_eq!(c_name_to_string(&raw), "mch_01");
+}
+
+#[test]
+fn hmac_beacon_rejects_clock_skew_replay_across_entire_validity_window() {
+    let auth = HmacBeaconAuth::new(b"clock-skew-replay-guard-key-32b!").unwrap();
+    let ev = sample_beacon();
+    let base_ts = 1_800_000_000_000u64;
+    let skew_ms = DEFAULT_MAX_CLOCK_SKEW_MS; // 60_000ms
+
+    // Frame timestamp skewed +50s ahead of verifier clock (still within +-60s skew window).
+    let frame_ts = base_ts + 50_000;
+    let frame = auth.sign(&ev, frame_ts).expect("sign future-skewed frame");
+
+    // 1. Accepted on first delivery at base_ts.
+    assert_eq!(auth.verify(&frame, base_ts, skew_ms).unwrap(), ev);
+
+    // 2. Also insert a past-skewed frame to exercise out-of-order ReplayCache expiry heap.
+    let past_frame = auth.sign(&ev, base_ts - 40_000).expect("sign past frame");
+    assert_eq!(auth.verify(&past_frame, base_ts, skew_ms).unwrap(), ev);
+
+    // 3. At base_ts + 65_000 (past old 60s TTL, still within frame_ts + 60s), replay MUST fail!
+    assert!(matches!(
+        auth.verify(&frame, base_ts + 65_000, skew_ms),
+        Err(SysError::ReplayDetected)
+    ));
+
+    // 4. At the exact final millisecond of the skew window (frame_ts + 60_000 = base_ts + 110_000),
+    // replay MUST STILL be rejected by ReplayCache!
+    assert!(matches!(
+        auth.verify(&frame, frame_ts + (skew_ms as u64), skew_ms),
+        Err(SysError::ReplayDetected)
+    ));
+
+    // 5. One millisecond past the skew window, timestamp check rejects it cleanly.
+    assert!(matches!(
+        auth.verify(&frame, frame_ts + (skew_ms as u64) + 1, skew_ms),
+        Err(SysError::TimestampOutOfWindow { .. })
+    ));
+}
+
+#[test]
+fn hmac_beacon_enforces_32_byte_minimum_key_and_csprng_nonces() {
+    assert_eq!(MIN_HMAC_SECRET_BYTES, 32);
+    assert!(HmacBeaconAuth::new(b"".as_slice()).is_err());
+    assert!(HmacBeaconAuth::new(b"x".as_slice()).is_err());
+    assert!(HmacBeaconAuth::new(vec![b'k'; 31]).is_err());
+
+    let auth = HmacBeaconAuth::new(vec![b'k'; 32]).expect("32-byte key must be accepted");
+    let _auth64 = HmacBeaconAuth::new(vec![b'k'; 64]).expect("64-byte key must be accepted");
+
+    let ev = sample_beacon();
+    let mut nonces = std::collections::HashSet::new();
+    for i in 0..64u64 {
+        let frame = auth.sign(&ev, 1_800_000_000_000 + i).expect("sign");
+        assert_eq!(frame.nonce.len(), 32, "16-byte CSPRNG nonce encodes to 32 hex chars");
+        assert!(frame.nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(nonces.insert(frame.nonce), "CSPRNG nonces must be unique");
+    }
+}
+
+#[tokio::test]
+async fn loopback_beacon_server_rejects_non_loopback_bind_addresses() {
+    let auth = HmacBeaconAuth::new(b"loopback-bind-guard-key-32-byte!").unwrap();
+
+    for non_loopback in ["0.0.0.0:0", "192.0.2.10:9481", "[::]:0"] {
+        let addr: SocketAddr = non_loopback.parse().unwrap();
+        let err = match LoopbackBeaconServer::bind(addr, auth.clone(), DEFAULT_MAX_CLOCK_SKEW_MS)
+            .await
+        {
+            Ok(_) => panic!("non-loopback bind {non_loopback} must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, SysError::Io { .. }),
+            "expected SysError::Io for non-loopback bind {non_loopback}, got {err:?}"
+        );
+    }
+
+    let (srv, _rx) = LoopbackBeaconServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        auth,
+        DEFAULT_MAX_CLOCK_SKEW_MS,
+    )
+    .await
+    .expect("127.0.0.1 loopback bind must succeed");
+    assert!(srv.local_addr().ip().is_loopback());
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn peer_uid_policy_enforces_refresh_cooldown_and_async_spawn_blocking() {
+    let user_created = Arc::new(AtomicBool::new(false));
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let created_flag = Arc::clone(&user_created);
+    let lookup_count = Arc::clone(&lookups);
+
+    let policy = PeerUidPolicy::from_uids([0])
+        .with_usernames(["virtax-sluice-hostd"])
+        .with_refresh_cooldown(Duration::from_millis(120))
+        .with_resolver(move |name| {
+            lookup_count.fetch_add(1, Ordering::SeqCst);
+            if name == "virtax-sluice-hostd" && created_flag.load(Ordering::Acquire) {
+                Some(998)
+            } else {
+                None
+            }
+        });
+
+    let baseline_lookups = lookups.load(Ordering::SeqCst);
+
+    // Rapid unauthorized misses inside the cooldown window must trigger at most 1 refresh.
+    for _ in 0..10 {
+        assert!(policy.verify_async(12345).await.is_err());
+    }
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        baseline_lookups + 1,
+        "cooldown must rate-limit miss-triggered getpwnam_r refreshes"
+    );
+
+    // Wait for cooldown to expire, then verify newly created account resolves via spawn_blocking.
+    user_created.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        policy.verify_async(998).await.is_ok(),
+        "post-cooldown async verify must resolve newly created UID"
+    );
+}
+
+#[test]
+fn collect_region_pages_enforces_max_region_pages_cap() {
+    assert_eq!(MAX_REGION_PAGES, 1024);
+
+    // Normal 2-page pagination succeeds.
+    let mut calls = 0usize;
+    let ok = collect_region_pages(|from, page| {
+        calls += 1;
+        if from == 0 {
+            page[0].size = 4096;
+            page[1].size = 8192;
+            Ok((2, 3))
+        } else {
+            page[0].size = 16384;
+            Ok((1, 3))
+        }
+    })
+    .expect("bounded 2-page snapshot succeeds");
+    assert_eq!(calls, 2);
+    assert_eq!(ok.len(), 3);
+
+    // Anomalous kernel response where `total` keeps growing terminates at MAX_REGION_PAGES.
+    let mut rogue_calls = 0usize;
+    let err = collect_region_pages(|from, _page| {
+        rogue_calls += 1;
+        Ok((1, from.saturating_add(100)))
+    })
+    .expect_err("unbounded pagination must fail closed at MAX_REGION_PAGES");
+    assert_eq!(rogue_calls, MAX_REGION_PAGES);
+    assert!(matches!(
+        err,
+        SysError::IoctlFailed {
+            name: "VIRTAX_CONTROL_REGIONS",
+            ..
+        }
+    ));
 }

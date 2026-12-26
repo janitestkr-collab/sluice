@@ -143,6 +143,13 @@ append_iface_unique() {
   ifaces+=("${candidate}")
 }
 
+validate_ebpf_dirs() {
+  [[ "${PIN_DIR}" == /sys/fs/bpf/* && "${PIN_DIR}" != *..* && "${PIN_DIR}" != "/sys/fs/bpf/" ]] \
+    || die "Refusing unsafe PIN_DIR outside /sys/fs/bpf/*: ${PIN_DIR}"
+  [[ "${RUN_DIR}" == /run/* && "${RUN_DIR}" != *..* && "${RUN_DIR}" != "/run/" ]] \
+    || die "Refusing unsafe RUN_DIR outside /run/*: ${RUN_DIR}"
+}
+
 cmd_detach() {
   require_linux
   while (( $# > 0 )); do
@@ -164,26 +171,29 @@ cmd_detach() {
     shift
   done
 
+  validate_ebpf_dirs
+
   local mode_file="${RUN_DIR}/attach-mode"
   local ifaces_file="${RUN_DIR}/attach-ifaces"
   local mode=""
-  if [[ -f "${mode_file}" ]]; then
-    mode="$(cat "${mode_file}" 2>/dev/null || true)"
+  if sudo test -f "${mode_file}"; then
+    mode="$(sudo cat "${mode_file}" 2>/dev/null || true)"
   fi
 
-  if [[ "${mode}" == "bpftool_tcx" ]] && [[ -f "${ifaces_file}" ]]; then
+  if [[ "${mode}" == "bpftool_tcx" ]] && sudo test -f "${ifaces_file}"; then
     while IFS= read -r dev; do
       [[ -n "${dev}" ]] || continue
       sudo bpftool net detach tcx_ingress dev "${dev}" 2>/dev/null || true
       sudo bpftool net detach tcx_egress dev "${dev}" 2>/dev/null || true
-    done < "${ifaces_file}"
+    done < <(sudo cat "${ifaces_file}" 2>/dev/null || true)
   fi
 
   if [[ -x "${LOADER_BIN}" ]]; then
     sudo "${LOADER_BIN}" detach --pin-dir "${PIN_DIR}" >/dev/null 2>&1 || true
   fi
   sudo rm -rf "${PIN_DIR}" "${RUN_DIR}"
-  printf '{"detached":true,"pin_dir":"%s","run_dir":"%s"}\n' "${PIN_DIR}" "${RUN_DIR}"
+  jq -n --arg pin_dir "${PIN_DIR}" --arg run_dir "${RUN_DIR}" \
+    '{detached: true, pin_dir: $pin_dir, run_dir: $run_dir}'
 }
 
 cmd_attach() {
@@ -221,6 +231,8 @@ cmd_attach() {
     esac
     shift
   done
+
+  validate_ebpf_dirs
 
   if [[ ! -f "${BPF_OBJ}" ]]; then
     cmd_build
@@ -418,7 +430,7 @@ cmd_read() {
     shift
   done
 
-  if [[ -x "${LOADER_BIN}" ]] && [[ -e "${PIN_DIR}/sluice_rst_stats" ]]; then
+  if [[ -x "${LOADER_BIN}" ]] && sudo test -e "${PIN_DIR}/sluice_rst_stats"; then
     local args=(read --pin-dir "${PIN_DIR}")
     for p in "${ports[@]}"; do
       args+=(--port "${p}")
@@ -428,7 +440,7 @@ cmd_read() {
   fi
 
   command -v bpftool >/dev/null 2>&1 || die "Need sluice-ebpf or bpftool to read ${PIN_DIR}/sluice_rst_stats"
-  [[ -e "${PIN_DIR}/sluice_rst_stats" ]] || die "Pinned map missing at ${PIN_DIR}/sluice_rst_stats"
+  sudo test -e "${PIN_DIR}/sluice_rst_stats" || die "Pinned map missing at ${PIN_DIR}/sluice_rst_stats"
 
   local g_in g_eg ports_json="{}"
   g_in="$(bpftool_sum_global_slot 0)"
@@ -1422,7 +1434,7 @@ EOF
     }' > "${out_file}"
 
   # Verify zero operator secret leakage into ebpf-rst-proof.json.
-  if grep -Fq "${VIRTAX_API_KEY}" "${out_file}"; then
+  if grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") "${out_file}"; then
     rm -f "${out_file}"
     die "VIRTAX_API_KEY leaked into ${out_file}"
   fi

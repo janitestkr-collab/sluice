@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { getDefaultFixtureBundle, parseReceiptJson } from '../lib/receiptLoader';
+import {
+  getDefaultFixtureBundle,
+  MAX_RECEIPT_FILE_BYTES,
+  parseReceiptJson,
+  sanitizeExportFilename,
+} from '../lib/receiptLoader';
 import { PROOF_SCHEMA_VERSION, type ProofReport } from '../types/sluice';
 
 describe('receiptLoader', () => {
@@ -111,5 +116,73 @@ describe('receiptLoader', () => {
     const res = parseReceiptJson('{"foo":"bar"}');
     expect(res.ok).toBe(false);
     expect(res.error).toContain('Unrecognized receipt format');
+  });
+
+  it('round-trips a valid WorkbenchBundle and rejects malformed Path 1 and Path 2 receipts', () => {
+    const validBundle = getDefaultFixtureBundle();
+    const ok = parseReceiptJson(JSON.stringify(validBundle));
+    expect(ok.ok).toBe(true);
+    expect(ok.bundle?.service).toBe(validBundle.service);
+
+    // Exact SEC-14 PoC: sparse Path 2 bundle that previously crashed createInitialCutoverState
+    const sparsePath2 = parseReceiptJson(
+      JSON.stringify({
+        provenance: 'kvm_receipt',
+        cutover: {},
+        burst: {},
+        cow: {},
+        verification: [],
+      }),
+    );
+    expect(sparsePath2.ok).toBe(false);
+    expect(sparsePath2.error).toContain('Invalid WorkbenchBundle receipt');
+
+    // Malformed Path 1 ProofReport missing cow_snapshots / events / summary / environment fields
+    const malformedPath1 = parseReceiptJson(
+      JSON.stringify({
+        schema_version: PROOF_SCHEMA_VERSION,
+        suite: 'p1-p5-kvm',
+        passed: true,
+        generated_at_rfc3339: '2026-12-25T05:00:00Z',
+        environment: { kernel_release: '7.0.0' },
+        checks: [],
+      }),
+    );
+    expect(malformedPath1.ok).toBe(false);
+    expect(malformedPath1.error).toContain('Invalid sluice.proof.v1 receipt');
+
+    // Path 1 with non-array cow_snapshots / events
+    const badArraysPath1 = parseReceiptJson(
+      JSON.stringify({
+        schema_version: PROOF_SCHEMA_VERSION,
+        suite: 'p1-p5-kvm',
+        passed: true,
+        generated_at_rfc3339: '2026-12-25T05:00:00Z',
+        environment: {
+          virtax_version: '0.1.20',
+          kernel_release: '7.0.0',
+          cpu_count: 4,
+          memory_bytes: 1024,
+          commit_sha: 'abcdef12',
+        },
+        summary: {},
+        checks: [],
+        cow_snapshots: 'not-an-array',
+        events: [],
+      }),
+    );
+    expect(badArraysPath1.ok).toBe(false);
+    expect(badArraysPath1.error).toContain('cow_snapshots');
+  });
+
+  it('rejects receipt payloads exceeding 5 MiB and sanitizes export filenames', () => {
+    const oversized = 'a'.repeat(MAX_RECEIPT_FILE_BYTES + 1);
+    const directRes = parseReceiptJson(oversized);
+    expect(directRes.ok).toBe(false);
+    expect(directRes.error).toContain('5 MiB');
+
+    expect(sanitizeExportFilename('payments-grpc')).toBe('sluice-receipt-payments-grpc.json');
+    expect(sanitizeExportFilename('../../etc/passwd?x=1')).toBe('sluice-receipt-etc_passwd_x_1.json');
+    expect(sanitizeExportFilename('   ')).toBe('sluice-receipt-service.json');
   });
 });

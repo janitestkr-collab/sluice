@@ -9,10 +9,23 @@ import {
   type WorkbenchBundle,
 } from '../types/sluice';
 
+export const MAX_RECEIPT_FILE_BYTES = 5 * 1024 * 1024;
+
 export interface ReceiptLoadResult {
   ok: boolean;
   bundle?: WorkbenchBundle;
   error?: string;
+}
+
+export function sanitizeExportFilename(service: string): string {
+  const safeService =
+    (typeof service === 'string' ? service : '')
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .replace(/^[._-]+/, '')
+      .slice(0, 64) || 'service';
+  return `sluice-receipt-${safeService}.json`;
 }
 
 export function getDefaultFixtureBundle(): WorkbenchBundle {
@@ -206,10 +219,293 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
   };
 }
 
+const VALID_PROVENANCE = new Set(['pre_kvm_fixture', 'kvm_receipt', 'live_cluster']);
+const VALID_REPLICA_PHASES = new Set([
+  'warming',
+  'healthy',
+  'draining',
+  'quiesced',
+  'hibernated',
+  'faulted',
+]);
+const VALID_TONES = new Set(['primary', 'amber', 'crimson']);
+const VALID_BAR_TONES = new Set(['primary', 'amber', 'crimson', 'muted']);
+
+function isFiniteNum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+function validateEnvironment(env: unknown): string | null {
+  if (!isRecord(env)) return 'environment must be an object.';
+  if (!isNonEmptyString(env.virtax_version)) return 'environment.virtax_version must be a non-empty string.';
+  if (typeof env.kernel_release !== 'string') return 'environment.kernel_release must be a string.';
+  if (!isFiniteNum(env.cpu_count)) return 'environment.cpu_count must be a finite number.';
+  if (!isFiniteNum(env.memory_bytes)) return 'environment.memory_bytes must be a finite number.';
+  if (typeof env.commit_sha !== 'string') return 'environment.commit_sha must be a string.';
+  if (!isOptionalString(env.gha_run_id)) return 'environment.gha_run_id must be a string if present.';
+  return null;
+}
+
+function validateProofReport(raw: Record<string, unknown>): string | null {
+  if (raw.schema_version !== PROOF_SCHEMA_VERSION) {
+    return `schema_version must be "${PROOF_SCHEMA_VERSION}".`;
+  }
+  if (!isNonEmptyString(raw.suite)) return 'ProofReport.suite must be a non-empty string.';
+  if (typeof raw.passed !== 'boolean') return 'ProofReport.passed must be a boolean.';
+  if (typeof raw.generated_at_rfc3339 !== 'string') {
+    return 'ProofReport.generated_at_rfc3339 must be a string.';
+  }
+  const envErr = validateEnvironment(raw.environment);
+  if (envErr) return `ProofReport.${envErr}`;
+  if (!isRecord(raw.summary)) return 'ProofReport.summary must be an object.';
+
+  if (!Array.isArray(raw.checks)) return 'ProofReport.checks must be an array.';
+  for (let i = 0; i < raw.checks.length; i += 1) {
+    const chk = raw.checks[i];
+    if (!isRecord(chk) || typeof chk.name !== 'string' || typeof chk.passed !== 'boolean') {
+      return `ProofReport.checks[${i}] must contain string name and boolean passed.`;
+    }
+    if (!isOptionalString(chk.notes)) {
+      return `ProofReport.checks[${i}].notes must be a string if present.`;
+    }
+  }
+
+  if (!Array.isArray(raw.cow_snapshots)) return 'ProofReport.cow_snapshots must be an array.';
+  for (let i = 0; i < raw.cow_snapshots.length; i += 1) {
+    const snap = raw.cow_snapshots[i];
+    if (
+      !isRecord(snap) ||
+      !isFiniteNum(snap.abi_version) ||
+      !isFiniteNum(snap.in_memory_bytes) ||
+      !Array.isArray(snap.regions)
+    ) {
+      return `ProofReport.cow_snapshots[${i}] is malformed (requires abi_version, in_memory_bytes, regions[]).`;
+    }
+    for (let j = 0; j < snap.regions.length; j += 1) {
+      const reg = snap.regions[j];
+      if (
+        !isRecord(reg) ||
+        typeof reg.memory !== 'string' ||
+        !isOptionalString(reg.machine_id) ||
+        !isFiniteNum(reg.size_bytes) ||
+        !isFiniteNum(reg.held_bytes)
+      ) {
+        return `ProofReport.cow_snapshots[${i}].regions[${j}] is malformed.`;
+      }
+    }
+  }
+
+  if (raw.drops_snapshots !== undefined && !Array.isArray(raw.drops_snapshots)) {
+    return 'ProofReport.drops_snapshots must be an array if present.';
+  }
+
+  if (!Array.isArray(raw.events)) return 'ProofReport.events must be an array.';
+  for (let i = 0; i < raw.events.length; i += 1) {
+    const ev = raw.events[i];
+    if (
+      !isRecord(ev) ||
+      !isFiniteNum(ev.seq) ||
+      !isFiniteNum(ev.timestamp_ms) ||
+      typeof ev.kind !== 'string' ||
+      !isOptionalString(ev.machine_id) ||
+      !isOptionalString(ev.revision_id) ||
+      (ev.detail !== undefined && !isRecord(ev.detail))
+    ) {
+      return `ProofReport.events[${i}] is malformed.`;
+    }
+  }
+
+  return null;
+}
+
+function validateWorkbenchBundle(raw: Record<string, unknown>): string | null {
+  if (typeof raw.provenance !== 'string' || !VALID_PROVENANCE.has(raw.provenance)) {
+    return 'WorkbenchBundle.provenance must be "pre_kvm_fixture", "kvm_receipt", or "live_cluster".';
+  }
+  if (typeof raw.provenanceNote !== 'string') return 'WorkbenchBundle.provenanceNote must be a string.';
+  if (!isNonEmptyString(raw.schema_version)) return 'WorkbenchBundle.schema_version must be a non-empty string.';
+  if (!isNonEmptyString(raw.service)) return 'WorkbenchBundle.service must be a non-empty string.';
+  if (!isNonEmptyString(raw.virtaxVersion)) return 'WorkbenchBundle.virtaxVersion must be a non-empty string.';
+  const envErr = validateEnvironment(raw.environment);
+  if (envErr) return `WorkbenchBundle.${envErr}`;
+
+  if (!isRecord(raw.cutover)) return 'WorkbenchBundle.cutover must be an object.';
+  const c = raw.cutover;
+  if (
+    !isFiniteNum(c.rollingCutovers) ||
+    !isFiniteNum(c.stockTcpResets) ||
+    !isFiniteNum(c.sluiceDroppedStreams) ||
+    !isFiniteNum(c.arcSwapLatencyMs) ||
+    typeof c.cutoverCli !== 'string'
+  ) {
+    return 'WorkbenchBundle.cutover is missing required numeric counters or cutoverCli.';
+  }
+  if (!Array.isArray(c.initialReplicas)) {
+    return 'WorkbenchBundle.cutover.initialReplicas must be an array.';
+  }
+  for (let i = 0; i < c.initialReplicas.length; i += 1) {
+    const rep = c.initialReplicas[i];
+    if (
+      !isRecord(rep) ||
+      typeof rep.id !== 'string' ||
+      (rep.revision !== 'v1' && rep.revision !== 'v2') ||
+      typeof rep.phase !== 'string' ||
+      !VALID_REPLICA_PHASES.has(rep.phase) ||
+      typeof rep.statusLabel !== 'string' ||
+      !isFiniteNum(rep.inFlight) ||
+      !isFiniteNum(rep.capacity) ||
+      typeof rep.metricText !== 'string' ||
+      typeof rep.detailText !== 'string' ||
+      typeof rep.barTone !== 'string' ||
+      !VALID_BAR_TONES.has(rep.barTone) ||
+      !isFiniteNum(rep.barRatio)
+    ) {
+      return `WorkbenchBundle.cutover.initialReplicas[${i}] is malformed.`;
+    }
+  }
+  if (!Array.isArray(c.continuityTicks)) {
+    return 'WorkbenchBundle.cutover.continuityTicks must be an array.';
+  }
+  for (let i = 0; i < c.continuityTicks.length; i += 1) {
+    const tick = c.continuityTicks[i];
+    if (
+      !isRecord(tick) ||
+      !isFiniteNum(tick.index) ||
+      typeof tick.stockDropped !== 'boolean' ||
+      typeof tick.sluiceDropped !== 'boolean'
+    ) {
+      return `WorkbenchBundle.cutover.continuityTicks[${i}] is malformed.`;
+    }
+  }
+  if (!Array.isArray(c.initialReceipts)) {
+    return 'WorkbenchBundle.cutover.initialReceipts must be an array.';
+  }
+  for (let i = 0; i < c.initialReceipts.length; i += 1) {
+    const line = c.initialReceipts[i];
+    if (
+      !isRecord(line) ||
+      typeof line.id !== 'string' ||
+      typeof line.time !== 'string' ||
+      typeof line.tag !== 'string' ||
+      typeof line.tone !== 'string' ||
+      !VALID_TONES.has(line.tone) ||
+      typeof line.message !== 'string'
+    ) {
+      return `WorkbenchBundle.cutover.initialReceipts[${i}] is malformed.`;
+    }
+  }
+
+  if (!isRecord(raw.burst)) return 'WorkbenchBundle.burst must be an object.';
+  const b = raw.burst;
+  if (
+    !isFiniteNum(b.p50WarmForkMs) ||
+    !isFiniteNum(b.p50ColdOciMs) ||
+    !isFiniteNum(b.droppedRequests) ||
+    !isFiniteNum(b.speedupFactor) ||
+    !Array.isArray(b.stepSeries)
+  ) {
+    return 'WorkbenchBundle.burst is missing required metrics or stepSeries[].';
+  }
+  for (let i = 0; i < b.stepSeries.length; i += 1) {
+    const pt = b.stepSeries[i];
+    if (
+      !isRecord(pt) ||
+      !isFiniteNum(pt.timeSec) ||
+      !isFiniteNum(pt.sluiceReplicas) ||
+      !isFiniteNum(pt.coldOciReplicas)
+    ) {
+      return `WorkbenchBundle.burst.stepSeries[${i}] is malformed.`;
+    }
+  }
+
+  if (!isRecord(raw.cow)) return 'WorkbenchBundle.cow must be an object.';
+  const cow = raw.cow;
+  if (
+    !isFiniteNum(cow.abiVersion) ||
+    !isFiniteNum(cow.replicaCount) ||
+    !isFiniteNum(cow.logicalCommittedMiB) ||
+    !isFiniteNum(cow.physicalHeldMiB) ||
+    !isFiniteNum(cow.sharedPct) ||
+    !Array.isArray(cow.rows)
+  ) {
+    return 'WorkbenchBundle.cow is missing required metrics or rows[].';
+  }
+  for (let i = 0; i < cow.rows.length; i += 1) {
+    const row = cow.rows[i];
+    if (
+      !isRecord(row) ||
+      typeof row.machineId !== 'string' ||
+      !isFiniteNum(row.committedMiB) ||
+      !isFiniteNum(row.heldMiB) ||
+      !isFiniteNum(row.sharedPct)
+    ) {
+      return `WorkbenchBundle.cow.rows[${i}] is malformed.`;
+    }
+  }
+
+  if (!Array.isArray(raw.verification)) {
+    return 'WorkbenchBundle.verification must be an array.';
+  }
+  for (let i = 0; i < raw.verification.length; i += 1) {
+    const v = raw.verification[i];
+    if (
+      !isRecord(v) ||
+      typeof v.id !== 'string' ||
+      typeof v.label !== 'string' ||
+      typeof v.badgeText !== 'string' ||
+      typeof v.tone !== 'string' ||
+      !VALID_TONES.has(v.tone) ||
+      typeof v.observed !== 'string' ||
+      typeof v.expected !== 'string' ||
+      typeof v.notes !== 'string'
+    ) {
+      return `WorkbenchBundle.verification[${i}] is malformed.`;
+    }
+  }
+
+  if (
+    !isRecord(raw.reproduceCli) ||
+    typeof raw.reproduceCli.header !== 'string' ||
+    typeof raw.reproduceCli.summaryLine !== 'string' ||
+    !Array.isArray(raw.reproduceCli.commands) ||
+    !raw.reproduceCli.commands.every((cmd) => typeof cmd === 'string')
+  ) {
+    return 'WorkbenchBundle.reproduceCli must contain header, summaryLine, and string commands[].';
+  }
+
+  if (raw.rawProof !== undefined) {
+    if (!isRecord(raw.rawProof)) {
+      return 'WorkbenchBundle.rawProof must be an object if present.';
+    }
+    const rawProofErr = validateProofReport(raw.rawProof);
+    if (rawProofErr) return `WorkbenchBundle.rawProof: ${rawProofErr}`;
+  }
+
+  return null;
+}
+
 /**
  * Parses either a verbatim GHA KVM ProofReport (`sluice.proof.v1`) or a WorkbenchBundle JSON.
  */
 export function parseReceiptJson(rawText: string): ReceiptLoadResult {
+  if (
+    rawText.length > MAX_RECEIPT_FILE_BYTES ||
+    new TextEncoder().encode(rawText).byteLength > MAX_RECEIPT_FILE_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `Receipt payload exceeds the 5 MiB size limit (${MAX_RECEIPT_FILE_BYTES} bytes).`,
+    };
+  }
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -224,30 +520,27 @@ export function parseReceiptJson(rawText: string): ReceiptLoadResult {
     return { ok: false, error: 'Receipt JSON must be a top-level object.' };
   }
 
-  // Path 1: Verbatim Rust ProofReport (`sluice.proof.v1`)
-  if (
-    parsed.schema_version === PROOF_SCHEMA_VERSION &&
-    typeof parsed.suite === 'string' &&
-    isRecord(parsed.environment) &&
-    Array.isArray(parsed.checks)
-  ) {
-    return {
-      ok: true,
-      bundle: convertProofReportToBundle(parsed as unknown as ProofReport),
-    };
-  }
-
-  // Path 2: WorkbenchBundle JSON
-  if (
-    typeof parsed.provenance === 'string' &&
-    isRecord(parsed.cutover) &&
-    isRecord(parsed.burst) &&
-    isRecord(parsed.cow) &&
-    Array.isArray(parsed.verification)
-  ) {
+  // Path 2: WorkbenchBundle JSON (check before Path 1 because bundles also carry schema_version)
+  if (typeof parsed.provenance === 'string') {
+    const bundleErr = validateWorkbenchBundle(parsed);
+    if (bundleErr) {
+      return { ok: false, error: `Invalid WorkbenchBundle receipt: ${bundleErr}` };
+    }
     return {
       ok: true,
       bundle: parsed as unknown as WorkbenchBundle,
+    };
+  }
+
+  // Path 1: Verbatim Rust ProofReport (`sluice.proof.v1`)
+  if (parsed.schema_version === PROOF_SCHEMA_VERSION) {
+    const proofErr = validateProofReport(parsed);
+    if (proofErr) {
+      return { ok: false, error: `Invalid sluice.proof.v1 receipt: ${proofErr}` };
+    }
+    return {
+      ok: true,
+      bundle: convertProofReportToBundle(parsed as unknown as ProofReport),
     };
   }
 

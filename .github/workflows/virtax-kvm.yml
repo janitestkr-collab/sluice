@@ -34,15 +34,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Install Go 1.24 toolchain
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.24'
 
@@ -222,25 +222,25 @@ jobs:
           if [[ -f "${key_file}" ]]; then
             api_key="$(tr -d '\r\n' < "${key_file}")"
             [[ -n "${api_key}" ]] && echo "::add-mask::${api_key}"
-            if [[ -n "${api_key}" ]] && sudo journalctl --no-pager | grep -Fq "${api_key}"; then
+            if [[ -n "${api_key}" ]] && sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${api_key}"); then
               echo "ERROR: operator API key leaked into journalctl" >&2
               exit 1
             fi
-            if [[ -n "${api_key}" ]] && grep -RFq "${api_key}" results/; then
+            if [[ -n "${api_key}" ]] && grep -Rq -Ff <(printf '%s\n' "${api_key}") results/; then
               echo "ERROR: operator API key leaked into results/" >&2
               exit 1
             fi
           fi
           bench_env="${GITHUB_WORKSPACE}/.virtax-state-work/.bench-env"
           if [[ -f "${bench_env}" ]]; then
-            beacon_secret="$(sed -n "s/^export SLUICE_BEACON_SECRET='\\(.*\\)'$/\\1/p" "${bench_env}" | head -n 1)"
+            beacon_secret="$(bash -c 'source "$1" >/dev/null 2>&1 && printf "%s" "${SLUICE_BEACON_SECRET:-}"' _ "${bench_env}" 2>/dev/null || true)"
             if [[ -n "${beacon_secret}" ]]; then
               echo "::add-mask::${beacon_secret}"
-              if sudo journalctl --no-pager | grep -Fq "${beacon_secret}"; then
+              if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${beacon_secret}"); then
                 echo "ERROR: SLUICE_BEACON_SECRET leaked into journalctl" >&2
                 exit 1
               fi
-              if grep -RFq "${beacon_secret}" results/; then
+              if grep -Rq -Ff <(printf '%s\n' "${beacon_secret}") results/; then
                 echo "ERROR: SLUICE_BEACON_SECRET leaked into results/" >&2
                 exit 1
               fi
@@ -251,7 +251,7 @@ jobs:
 
       - name: Upload verified KVM receipts (results/ only)
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sluice-kvm-proof-results-${{ github.run_id }}
           path: results/
@@ -267,7 +267,7 @@ jobs:
           fi
           bench_env="${GITHUB_WORKSPACE}/.virtax-state-work/.bench-env"
           if [[ -f "${bench_env}" ]]; then
-            beacon_secret="$(sed -n "s/^export SLUICE_BEACON_SECRET='\\(.*\\)'$/\\1/p" "${bench_env}" | head -n 1)"
+            beacon_secret="$(bash -c 'source "$1" >/dev/null 2>&1 && printf "%s" "${SLUICE_BEACON_SECRET:-}"' _ "${bench_env}" 2>/dev/null || true)"
             [[ -n "${beacon_secret}" ]] && echo "::add-mask::${beacon_secret}"
           fi
           sluice_env="${GITHUB_WORKSPACE}/.virtax-state-work/.sluice-env"

@@ -48,4 +48,55 @@ describe('validateServiceSpecJson', () => {
     expect(res.valid).toBe(false);
     expect(res.issues[0].field).toBe('json');
   });
+
+  it('rejects empty egress_mode rules array (Virtax eBPF fail-open hazard)', () => {
+    const invalid = structuredClone(SERVICE_PRESETS['payments-grpc']);
+    invalid.egress_mode = { mode: 'rules', rules: [] };
+
+    const res = validateServiceSpecObject(invalid);
+    expect(res.valid).toBe(false);
+    expect(res.issues.some((i) => i.field === 'egress_mode.rules')).toBe(true);
+  });
+
+  it('validates egress rule protocol allowlist and IPv4/IPv6 CIDR notation strictly', () => {
+    // Valid rules covering "", "any", "tcp", "udp", "icmp" and IPv4/IPv6 CIDRs
+    const validSpec = structuredClone(SERVICE_PRESETS['payments-grpc']);
+    validSpec.egress_mode = {
+      mode: 'rules',
+      rules: [
+        { cidr: '10.64.0.0/16', protocol: 'tcp', port_start: 443, port_end: 443, allow: true },
+        { cidr: '0.0.0.0/0', protocol: 'udp', port_start: 53, port_end: 53, allow: true },
+        { cidr: '2001:db8::/32', protocol: 'icmp', port_start: 0, port_end: 0, allow: false },
+        { cidr: '::/0', protocol: 'any', port_start: 0, port_end: 0, allow: false },
+        { cidr: '192.168.1.1/32', protocol: '', port_start: 8000, port_end: 8080, allow: true },
+      ],
+    };
+    const okRes = validateServiceSpecObject(validSpec);
+    expect(okRes.valid).toBe(true);
+
+    // Invalid protocol typos ("tcp ", "http", "TCP") and malformed CIDRs must be rejected
+    const badSpec = structuredClone(SERVICE_PRESETS['payments-grpc']);
+    badSpec.egress_mode = {
+      mode: 'rules',
+      rules: [
+        { cidr: '10.64.0.0/33', protocol: 'tcp ', port_start: 443, port_end: 443, allow: true },
+        { cidr: 'not-a-cidr', protocol: 'http', port_start: 80, port_end: 80, allow: true },
+        { cidr: '2001:db8::/129', protocol: 'TCP', port_start: 443, port_end: 80, allow: true },
+        { cidr: '10.0.0.1', protocol: 'sctp', port_start: 0, port_end: 443, allow: true },
+      ],
+    };
+    const badRes = validateServiceSpecObject(badSpec);
+    expect(badRes.valid).toBe(false);
+    const fields = badRes.issues.map((i) => i.field);
+    expect(fields).toContain('egress_mode.rules[0].cidr');
+    expect(fields).toContain('egress_mode.rules[0].protocol');
+    expect(fields).toContain('egress_mode.rules[1].cidr');
+    expect(fields).toContain('egress_mode.rules[1].protocol');
+    expect(fields).toContain('egress_mode.rules[2].cidr');
+    expect(fields).toContain('egress_mode.rules[2].protocol');
+    expect(fields).toContain('egress_mode.rules[2].port_start');
+    expect(fields).toContain('egress_mode.rules[3].cidr');
+    expect(fields).toContain('egress_mode.rules[3].protocol');
+    expect(fields).toContain('egress_mode.rules[3].port_start');
+  });
 });

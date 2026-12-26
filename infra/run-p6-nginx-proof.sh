@@ -14,7 +14,7 @@ POOL_SIZE="${POOL_SIZE:-64GiB}"
 RESULTS_DIR="${RESULTS_DIR:-${REPO_ROOT}/results}"
 SLUICE_STATE_DIR="${SLUICE_STATE_DIR:-${REPO_ROOT}/.virtax-state-work}"
 SKIP_VIRTAX_UP="${SKIP_VIRTAX_UP:-0}"
-NGINX_BASE_IMAGE="${NGINX_BASE_IMAGE:-nginx:alpine}"
+NGINX_BASE_IMAGE="${NGINX_BASE_IMAGE:-nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8}"
 P6_SERVICE="${P6_SERVICE:-nginx-edge}"
 P6_CUTOVERS="${P6_CUTOVERS:-9}"
 P6_BURST_COUNT="${P6_BURST_COUNT:-3}"
@@ -955,7 +955,7 @@ main() {
     }' > "${out_file}"
 
   # Verify zero operator secret leakage into proof-p6.json.
-  if grep -Fq "${VIRTAX_API_KEY}" "${out_file}"; then
+  if grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") "${out_file}"; then
     rm -f "${out_file}"
     die "VIRTAX_API_KEY leaked into ${out_file}"
   fi
