@@ -222,7 +222,7 @@ jobs:
           if [[ -f "${key_file}" ]]; then
             api_key="$(tr -d '\r\n' < "${key_file}")"
             [[ -n "${api_key}" ]] && echo "::add-mask::${api_key}"
-            if [[ -n "${api_key}" ]] && sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${api_key}"); then
+            if [[ -n "${api_key}" ]] && sudo journalctl --no-pager | grep -Ff <(printf '%s\n' "${api_key}") >/dev/null; then
               echo "ERROR: operator API key leaked into journalctl" >&2
               exit 1
             fi
@@ -236,7 +236,7 @@ jobs:
             beacon_secret="$(bash -c 'source "$1" >/dev/null 2>&1 && printf "%s" "${SLUICE_BEACON_SECRET:-}"' _ "${bench_env}" 2>/dev/null || true)"
             if [[ -n "${beacon_secret}" ]]; then
               echo "::add-mask::${beacon_secret}"
-              if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${beacon_secret}"); then
+              if sudo journalctl --no-pager | grep -Ff <(printf '%s\n' "${beacon_secret}") >/dev/null; then
                 echo "ERROR: SLUICE_BEACON_SECRET leaked into journalctl" >&2
                 exit 1
               fi

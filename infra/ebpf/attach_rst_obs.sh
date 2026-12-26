@@ -144,9 +144,9 @@ append_iface_unique() {
 }
 
 validate_ebpf_dirs() {
-  [[ "${PIN_DIR}" == /sys/fs/bpf/* && "${PIN_DIR}" != *..* && "${PIN_DIR}" != "/sys/fs/bpf/" ]] \
+  [[ "${PIN_DIR}" =~ ^/sys/fs/bpf/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && "${PIN_DIR}" != */. && "${PIN_DIR}" != */.. && "${PIN_DIR}" != */./* && "${PIN_DIR}" != */../* ]] \
     || die "Refusing unsafe PIN_DIR outside /sys/fs/bpf/*: ${PIN_DIR}"
-  [[ "${RUN_DIR}" == /run/* && "${RUN_DIR}" != *..* && "${RUN_DIR}" != "/run/" ]] \
+  [[ "${RUN_DIR}" =~ ^/run/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && "${RUN_DIR}" != */. && "${RUN_DIR}" != */.. && "${RUN_DIR}" != */./* && "${RUN_DIR}" != */../* ]] \
     || die "Refusing unsafe RUN_DIR outside /run/*: ${RUN_DIR}"
 }
 

@@ -1046,7 +1046,6 @@ pub mod uds {
     mod tests {
         use std::collections::BTreeMap;
         use std::net::Ipv4Addr;
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         use std::time::Duration;
 
         use super::*;

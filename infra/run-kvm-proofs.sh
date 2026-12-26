@@ -205,14 +205,14 @@ verify_receipts_and_secret_hygiene() {
   )
 
   log "Checking systemd journal and results/ for zero secret leakage"
-  if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}"); then
+  if sudo journalctl --no-pager | grep -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") >/dev/null; then
     die "VIRTAX_API_KEY leaked into systemd journal"
   fi
   if grep -Rq -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") "${RESULTS_DIR}"; then
     die "VIRTAX_API_KEY leaked into ${RESULTS_DIR}"
   fi
   if [[ -n "${SLUICE_BEACON_SECRET:-}" ]]; then
-    if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${SLUICE_BEACON_SECRET}"); then
+    if sudo journalctl --no-pager | grep -Ff <(printf '%s\n' "${SLUICE_BEACON_SECRET}") >/dev/null; then
       die "SLUICE_BEACON_SECRET leaked into systemd journal"
     fi
     if grep -Rq -Ff <(printf '%s\n' "${SLUICE_BEACON_SECRET}") "${RESULTS_DIR}"; then

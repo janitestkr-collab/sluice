@@ -54,7 +54,7 @@ jobs:
 
       - name: Verify zero API key leakage in journalctl and results
         run: |
-          if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}"); then
+          if sudo journalctl --no-pager | grep -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") >/dev/null; then
             echo "ERROR: VIRTAX_API_KEY leaked into systemd journal" >&2
             exit 1
           fi
