@@ -3598,13 +3598,13 @@ impl Orchestrator {
 
                 let vm_name = format!("{}-burst-{}-{idx}", spec.name, now_unix_ms() % 100_000);
                 let fork = disk_bank
-                    .create_from_point_with_fallback(
+                    .create_from_point_with_background_replenish(
                         &spec,
                         &point,
                         &active_revision,
                         "burst",
                         vm_name,
-                        backend.as_ref(),
+                        Arc::clone(&backend),
                     )
                     .await?;
                 // Virtax Machine.Create(FromPoint) auto-starts with wanted=Running; await settled Running.
@@ -3820,16 +3820,16 @@ impl Orchestrator {
             }
         }
 
-        // Eagerly top up DiskBank after burst consumption so the next burst hits warm disks.
-        let _ = self
-            .disk_bank
-            .replenish_for_point(
+        // Schedule non-blocking single-flight background DiskBank top-up so live burst
+        // API calls return immediately without stalling on replacement disk copies.
+        if spec.scale.disk_bank_size > 0 {
+            let _ = self.disk_bank.spawn_replenish_for_point(
                 service_name,
-                &point,
+                point.clone(),
                 spec.scale.disk_bank_size,
-                self.backend.as_ref(),
-            )
-            .await;
+                Arc::clone(&self.backend),
+            );
+        }
 
         let disk_bank_remaining = self
             .disk_bank

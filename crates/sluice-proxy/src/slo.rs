@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,6 +8,9 @@ use crate::drain::CachePadded;
 
 /// Number of 1-second rolling buckets tracked by `SloTracker`.
 pub const SLO_BUCKETS: usize = 10;
+
+/// Sentinel stored in `SloTracker::last_violation_epoch` when no violation has been recorded yet.
+const NO_VIOLATION_EPOCH: u64 = u64::MAX;
 
 /// Fixed microsecond upper bounds for p99 latency estimation.
 const LATENCY_BOUNDS_US: [u64; 36] = [
@@ -161,7 +164,7 @@ pub struct SloTracker {
     origin: Instant,
     buckets: [SloBucket; SLO_BUCKETS],
     tripped: CachePadded<AtomicBool>,
-    has_violation: CachePadded<AtomicBool>,
+    last_violation_epoch: CachePadded<AtomicU64>,
 }
 
 impl SloTracker {
@@ -171,7 +174,7 @@ impl SloTracker {
             origin: Instant::now(),
             buckets: std::array::from_fn(|_| SloBucket::new()),
             tripped: CachePadded::new(AtomicBool::new(false)),
-            has_violation: CachePadded::new(AtomicBool::new(false)),
+            last_violation_epoch: CachePadded::new(AtomicU64::new(NO_VIOLATION_EPOCH)),
         })
     }
 
@@ -181,6 +184,43 @@ impl SloTracker {
 
     pub fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when no recorded error or above-budget latency lies within the active
+    /// rolling `window_s` ending at `epoch_sec`, allowing clean samples to skip scanning all
+    /// 10 rolling buckets. Automatically re-engages once transient violations age out.
+    pub fn is_clean_fast_path_at(&self, epoch_sec: u64) -> bool {
+        if self.policy.max_5xx_ratio.is_nan()
+            || self.policy.max_5xx_ratio < 0.0
+            || epoch_sec == NO_VIOLATION_EPOCH
+        {
+            return false;
+        }
+        let last_viol = self.last_violation_epoch.load(Ordering::SeqCst);
+        if last_viol == NO_VIOLATION_EPOCH {
+            return true;
+        }
+        let window = self.policy.window_s.clamp(1, SLO_BUCKETS as u64);
+        epoch_sec.saturating_sub(last_viol) >= window
+    }
+
+    fn record_violation_epoch(&self, epoch_sec: u64) {
+        let clamped = epoch_sec.min(NO_VIOLATION_EPOCH - 1);
+        let mut cur = self.last_violation_epoch.load(Ordering::SeqCst);
+        loop {
+            if cur != NO_VIOLATION_EPOCH && cur >= clamped {
+                return;
+            }
+            match self.last_violation_epoch.compare_exchange_weak(
+                cur,
+                clamped,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn current_epoch_sec(&self) -> u64 {
@@ -214,9 +254,6 @@ impl SloTracker {
         let is_err = stream_error || status_code >= 500 || grpc_status.is_some_and(|c| c != 0);
         let max_p99_us = self.policy.max_p99_ms.saturating_mul(1_000);
         let is_slow = max_p99_us > 0 && latency_us > max_p99_us;
-        if is_err || is_slow {
-            self.has_violation.store(true, Ordering::Release);
-        }
 
         let idx = (epoch_sec as usize) % SLO_BUCKETS;
         self.buckets[idx].record_for_epoch(
@@ -227,17 +264,20 @@ impl SloTracker {
             stream_error,
         );
 
+        // Publish the violation epoch AFTER updating the bucket with SeqCst ordering so any
+        // concurrent clean sample in a disjoint bucket either observes the violation (and its
+        // committed bucket write via happens-before) or completes before this store.
+        if is_err || is_slow {
+            self.record_violation_epoch(epoch_sec);
+        }
+
         if !self.policy.auto_rollback || self.is_tripped() {
             return None;
         }
 
-        // Exact mathematical fast path: if no bucket has ever recorded an error or above-budget
-        // latency and `max_5xx_ratio >= 0`, neither error_ratio nor p99 can exceed thresholds.
-        if !is_err
-            && !is_slow
-            && self.policy.max_5xx_ratio >= 0.0
-            && !self.has_violation.load(Ordering::Acquire)
-        {
+        // Exact mathematical fast path: if no error or above-budget latency exists inside the
+        // active rolling window and `max_5xx_ratio >= 0`, neither error_ratio nor p99 can trip.
+        if !is_err && !is_slow && self.is_clean_fast_path_at(epoch_sec) {
             return None;
         }
 
@@ -352,4 +392,51 @@ pub(crate) fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slo_tracker_hot_fields_and_buckets_lie_on_distinct_cache_lines() {
+        assert!(std::mem::align_of::<SloBucket>() >= 64);
+        assert!(std::mem::align_of::<SloTracker>() >= 64);
+
+        let tracker = SloTracker::new(SloPolicy::default());
+        let tripped_addr = std::ptr::from_ref(&tracker.tripped) as usize;
+        let last_viol_addr = std::ptr::from_ref(&tracker.last_violation_epoch) as usize;
+        assert_eq!(tripped_addr % 64, 0);
+        assert_eq!(last_viol_addr % 64, 0);
+        assert!(tripped_addr.abs_diff(last_viol_addr) >= 64);
+
+        for i in 0..(SLO_BUCKETS - 1) {
+            let a = std::ptr::from_ref(&tracker.buckets[i]) as usize;
+            let b = std::ptr::from_ref(&tracker.buckets[i + 1]) as usize;
+            assert_eq!(a % 64, 0);
+            assert!(a.abs_diff(b) >= 64);
+        }
+    }
+
+    #[test]
+    fn slo_tracker_monotonic_violation_epoch_ignores_older_out_of_order_samples() {
+        let tracker = SloTracker::new(SloPolicy {
+            window_s: 10,
+            min_samples: 100,
+            max_5xx_ratio: 0.5,
+            max_p99_ms: 100,
+            auto_rollback: true,
+        });
+        assert!(tracker.is_clean_fast_path_at(0));
+
+        // Violation at t = 10, followed by an out-of-order violation at t = 5.
+        tracker.record_outcome_at(10, 500, None, 1_000, false);
+        tracker.record_outcome_at(5, 500, None, 1_000, false);
+
+        // Must preserve max epoch (10), so t = 19 is still active and t = 20 re-engages fast path.
+        assert!(!tracker.is_clean_fast_path_at(19));
+        assert!(tracker.is_clean_fast_path_at(20));
+        // Delayed probe at t = 6 (< last_violation_epoch 10) must NOT take fast path.
+        assert!(!tracker.is_clean_fast_path_at(6));
+    }
 }

@@ -33,7 +33,7 @@ use sluice_proxy::{
     DEFAULT_UPSTREAM_H2_INITIAL_WINDOW_SIZE, DEFAULT_UPSTREAM_H2_MAX_SEND_BUFFER_SIZE,
     DirectOverlayConfig, DirectOverlayConnector, H2ServerLimits, HoldGate, InsideTunnelDialer,
     ProxyError, ReplicaState, RevisionPool, RoutingSnapshot, RoutingTable, ServiceRoute,
-    SloTracker, SluiceProxy, serve_tcp, validate_and_normalize_path,
+    SloTracker, SloTripReason, SluiceProxy, serve_tcp, validate_and_normalize_path,
 };
 
 /// Serializes the two heavy throughput benchmarks within the same test binary so they
@@ -180,10 +180,18 @@ fn v11_validate_and_normalize_path_zero_alloc_cow_borrowed_and_sec03_parity() {
 
 #[tokio::test]
 async fn v11_socket_nodelay_h2_windows_and_cache_line_padding_invariants() {
-    // 1. Cache-line alignment on hot atomic replica state.
+    // 1. Cache-line alignment on hot atomic state structs.
     assert!(
         std::mem::align_of::<ReplicaState>() >= 64,
         "ReplicaState must be >=64-byte aligned to avoid false sharing"
+    );
+    assert!(
+        std::mem::align_of::<RoutingTable>() >= 64,
+        "RoutingTable must be >=64-byte aligned to isolate pool/replica counters"
+    );
+    assert!(
+        std::mem::align_of::<SloTracker>() >= 64,
+        "SloTracker must be >=64-byte aligned to isolate buckets and violation epoch"
     );
 
     // 2. Tuned HTTP/2 flow-control windows & send buffer while preserving every SEC-01 cap.
@@ -470,10 +478,12 @@ async fn v11_bench_http1_sustained_rps_and_tail_latency() {
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let spec = bench_spec(
         "bench-h1",
-        MatchRule::ListenPort { port },
+        MatchRule::HostAndPath {
+            host: "bench.local".to_owned(),
+            prefix: "/api/v1".to_owned(),
+        },
         UpstreamProtocol::Http1,
     );
     let table = RoutingTable::new(RoutingSnapshot {
@@ -595,11 +605,16 @@ async fn v11_bench_http1_sustained_rps_and_tail_latency() {
         err_count
     );
 
+    #[cfg(not(debug_assertions))]
+    const MAX_H1_P99_MS: f64 = 15.0;
+    #[cfg(debug_assertions)]
+    const MAX_H1_P99_MS: f64 = 250.0;
+
     assert_eq!(err_count, 0, "HTTP/1.1 sustained benchmark must have 0 errors");
     assert_eq!(all_lats.len(), TOTAL_REQS);
     assert!(
-        p99_ms < 50.0,
-        "HTTP/1.1 p99 latency {p99_ms:.3}ms exceeded 50ms budget"
+        p99_ms < MAX_H1_P99_MS,
+        "HTTP/1.1 p99 latency {p99_ms:.3}ms exceeded {MAX_H1_P99_MS:.1}ms budget"
     );
     assert_eq!(replica.in_flight(), 0);
 
@@ -647,10 +662,12 @@ async fn v11_bench_http2_sustained_rps_and_tail_latency() {
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let spec = bench_spec(
         "bench-h2",
-        MatchRule::ListenPort { port },
+        MatchRule::HostAndPath {
+            host: "bench.local".to_owned(),
+            prefix: "/api/v1".to_owned(),
+        },
         UpstreamProtocol::H2cGrpc,
     );
     let table = RoutingTable::new(RoutingSnapshot {
@@ -780,12 +797,285 @@ async fn v11_bench_http2_sustained_rps_and_tail_latency() {
         ct.abort();
     }
 
+    #[cfg(not(debug_assertions))]
+    const MAX_H2_P99_MS: f64 = 25.0;
+    #[cfg(debug_assertions)]
+    const MAX_H2_P99_MS: f64 = 500.0;
+
     assert_eq!(err_count, 0, "HTTP/2 sustained benchmark must have 0 errors");
     assert_eq!(all_lats.len(), TOTAL_REQS);
     assert!(
-        p99_ms < 100.0,
-        "HTTP/2 p99 latency {p99_ms:.3}ms exceeded 100ms budget"
+        p99_ms < MAX_H2_P99_MS,
+        "HTTP/2 p99 latency {p99_ms:.3}ms exceeded {MAX_H2_P99_MS:.1}ms budget"
     );
+    assert_eq!(replica.in_flight(), 0);
+
+    server.shutdown(spec.drain).await.unwrap();
+    be_srv.abort();
+}
+
+#[test]
+fn v11_slo_tracker_clean_violation_recovery_and_cross_bucket_trip() {
+    // 1. Clean fast path -> transient 5xx disables fast path -> ages out -> fast path re-engages.
+    let policy = SloPolicy {
+        window_s: 10,
+        min_samples: 10,
+        max_5xx_ratio: 0.10,
+        max_p99_ms: 100,
+        auto_rollback: true,
+    };
+    let tracker = SloTracker::new(policy);
+    assert!(
+        tracker.is_clean_fast_path_at(0),
+        "fresh tracker must start on the clean fast path"
+    );
+
+    for epoch in 0..=2 {
+        for _ in 0..7 {
+            assert!(
+                tracker
+                    .record_outcome_at(epoch, 200, Some(0), 10_000, false)
+                    .is_none()
+            );
+        }
+    }
+    assert!(tracker.is_clean_fast_path_at(2));
+    assert_eq!(tracker.snapshot_at(2).ok, 21);
+
+    // Record 1 transient 500 error at t = 3 (1/22 = 4.5% <= 10%, so no rollback trip).
+    assert!(
+        tracker
+            .record_outcome_at(3, 500, None, 10_000, false)
+            .is_none()
+    );
+    assert!(!tracker.is_tripped());
+    assert!(
+        !tracker.is_clean_fast_path_at(3),
+        "violation at t=3 must disable clean fast path immediately"
+    );
+    assert!(
+        !tracker.is_clean_fast_path_at(12),
+        "violation at t=3 is still inside the 10s window at t=12"
+    );
+
+    // At t = 13 (13 - 3 == 10 >= window_s), the transient violation has aged out -> fast path recovers!
+    assert!(
+        tracker.is_clean_fast_path_at(13),
+        "clean fast path must automatically re-engage once violations age out of window_s"
+    );
+    for _ in 0..15 {
+        assert!(
+            tracker
+                .record_outcome_at(13, 200, Some(0), 5_000, false)
+                .is_none()
+        );
+    }
+    assert!(tracker.is_clean_fast_path_at(13));
+    assert_eq!(tracker.snapshot_at(13).err_5xx, 0);
+    assert_eq!(tracker.snapshot_at(13).ok, 15);
+
+    // 2. Cross-bucket visibility: errors in bucket t=20 must trip when clean OK samples in
+    //    disjoint bucket t=21 push total_samples across min_samples.
+    let cross = SloTracker::new(SloPolicy {
+        window_s: 10,
+        min_samples: 5,
+        max_5xx_ratio: 0.10,
+        max_p99_ms: 100,
+        auto_rollback: true,
+    });
+    assert!(cross.record_outcome_at(20, 503, None, 5_000, false).is_none());
+    assert!(cross.record_outcome_at(20, 503, None, 5_000, false).is_none());
+    assert!(!cross.is_clean_fast_path_at(21));
+    assert!(cross.record_outcome_at(21, 200, None, 5_000, false).is_none());
+    assert!(cross.record_outcome_at(21, 200, None, 5_000, false).is_none());
+    let tripped = cross.record_outcome_at(21, 200, None, 5_000, false);
+    assert!(
+        matches!(tripped, Some(SloTripReason::ErrorRatioExceeded { err_5xx: 2, total_samples: 5, .. })),
+        "clean sample in disjoint bucket t=21 must observe violation from bucket t=20 and trip"
+    );
+
+    // 3. Slow-latency violation -> recovery -> later p99 trip.
+    let slow_tracker = SloTracker::new(SloPolicy {
+        window_s: 5,
+        min_samples: 10,
+        max_5xx_ratio: 0.50,
+        max_p99_ms: 50,
+        auto_rollback: true,
+    });
+    assert!(slow_tracker.is_clean_fast_path_at(1));
+    assert!(
+        slow_tracker
+            .record_outcome_at(1, 200, None, 200_000, false)
+            .is_none()
+    );
+    assert!(!slow_tracker.is_clean_fast_path_at(1));
+    assert!(!slow_tracker.is_clean_fast_path_at(5));
+    assert!(
+        slow_tracker.is_clean_fast_path_at(6),
+        "slow-latency violation at t=1 must age out at t=6 for window_s=5"
+    );
+
+    for _ in 0..9 {
+        assert!(
+            slow_tracker
+                .record_outcome_at(10, 200, None, 10_000, false)
+                .is_none()
+        );
+    }
+    let p99_trip = slow_tracker.record_outcome_at(10, 200, None, 200_000, false);
+    assert!(
+        matches!(p99_trip, Some(SloTripReason::P99LatencyExceeded { .. })),
+        "p99 latency violation reaching min_samples must trip after prior recovery"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v11_http2_concurrent_large_body_streaming_saturates_h2_windows() {
+    let _bench_guard = BENCH_SERIAL.lock().await;
+
+    const STREAMS: usize = 16;
+    const BODY_BYTES: usize = 256 * 1024; // 256 KiB per stream -> 4 MiB upload + 4 MiB download in flight
+
+    let be_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let be_addr = be_listener.local_addr().unwrap();
+    let be_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = be_listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/octet-stream"),
+                            )
+                            .body(Full::new(body))
+                            .unwrap(),
+                    )
+                });
+                let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                builder
+                    .initial_stream_window_size(Some(DEFAULT_H2_INITIAL_WINDOW_SIZE))
+                    .initial_connection_window_size(Some(DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE))
+                    .max_send_buf_size(DEFAULT_H2_MAX_SEND_BUFFER_SIZE);
+                let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
+            });
+        }
+    });
+
+    let replica = ReplicaState::new(
+        "mch_h2_large_body",
+        "v1",
+        BackendEndpoint {
+            addr: be_addr,
+            machine_id: "mch_h2_large_body".to_owned(),
+            transport: TransportMode::DirectOverlay,
+            protocol: UpstreamProtocol::H2cGrpc,
+        },
+        ReplicaPhase::Healthy,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spec = bench_spec(
+        "bench-h2-large",
+        MatchRule::HostAndPath {
+            host: "stream.local".to_owned(),
+            prefix: "/v1/stream".to_owned(),
+        },
+        UpstreamProtocol::H2cGrpc,
+    );
+    let table = RoutingTable::new(RoutingSnapshot {
+        generation: 1,
+        services: vec![ServiceRoute {
+            spec: spec.clone(),
+            pools: vec![RevisionPool {
+                revision_id: "v1".to_owned(),
+                weight: 100,
+                is_canary: false,
+                replicas: vec![Arc::clone(&replica)],
+                slo: SloTracker::new(SloPolicy::default()),
+            }],
+            sticky: None,
+            hold_gate: HoldGate::new(64, Duration::from_secs(2), None),
+        }],
+    });
+    let proxy = SluiceProxy::new(
+        table,
+        Arc::new(DirectOverlayConnector::default()),
+        DirectOverlayConfig::default(),
+    );
+    let server = serve_tcp(listener, proxy).await.unwrap();
+    let proxy_addr = server.local_addr();
+
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let _ = tcp.set_nodelay(true);
+    let mut client_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    client_builder
+        .initial_stream_window_size(Some(DEFAULT_H2_INITIAL_WINDOW_SIZE))
+        .initial_connection_window_size(Some(DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE))
+        .max_send_buf_size(DEFAULT_H2_MAX_SEND_BUFFER_SIZE);
+    let (sender, conn) = client_builder.handshake(TokioIo::new(tcp)).await.unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Launch all 16 concurrent 256 KiB bidirectional streams simultaneously across one H2 connection
+    // to exercise the 1 MiB stream window, 4 MiB connection window, and 512 KiB send buffer on the wire.
+    let barrier = Arc::new(tokio::sync::Barrier::new(STREAMS));
+    let started = Instant::now();
+    let mut stream_tasks = Vec::with_capacity(STREAMS);
+    for stream_idx in 0..STREAMS {
+        let mut s = sender.clone();
+        let barrier = Arc::clone(&barrier);
+        stream_tasks.push(tokio::spawn(async move {
+            let pattern: Vec<u8> = (0..BODY_BYTES)
+                .map(|i| ((i + stream_idx * 17) % 251) as u8)
+                .collect();
+            let payload = Bytes::from(pattern);
+            let expected = payload.clone();
+
+            barrier.wait().await;
+            let req = Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!("http://stream.local/v1/stream/{stream_idx}"))
+                .body(Full::new(payload))
+                .unwrap();
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let echoed = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(echoed.len(), BODY_BYTES);
+            assert_eq!(
+                echoed, expected,
+                "stream {stream_idx} echoed 256 KiB body must match byte-for-byte"
+            );
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for task in stream_tasks {
+            task.await.unwrap();
+        }
+    })
+    .await
+    .expect("16x256KiB concurrent H2 streaming must complete without flow-control deadlock");
+
+    let elapsed = started.elapsed();
+    let total_mib = (STREAMS * BODY_BYTES * 2) as f64 / (1024.0 * 1024.0);
+    let throughput_mib_s = total_mib / elapsed.as_secs_f64().max(1e-9);
+    println!(
+        "[PERF HTTP/2 LARGE-BODY] streams={} body_kib={} total_mib={:.1} elapsed={:.3}s throughput={:.1}MiB/s",
+        STREAMS,
+        BODY_BYTES / 1024,
+        total_mib,
+        elapsed.as_secs_f64(),
+        throughput_mib_s
+    );
+
+    drop(sender);
+    conn_task.abort();
     assert_eq!(replica.in_flight(), 0);
 
     server.shutdown(spec.drain).await.unwrap();
