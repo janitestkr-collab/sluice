@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use http_body::Body as _;
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -20,7 +22,7 @@ use tokio::sync::{Notify, Semaphore, broadcast};
 use crate::body::{TrackedBody, TrackedRequestBody, parse_grpc_status};
 use crate::connector::{BackendConnector, DirectOverlayConfig};
 use crate::crypto::{is_valid_websocket_key, websocket_accept_key};
-use crate::drain::{DrainOutcome, ReplicaState};
+use crate::drain::{CachePadded, DrainOutcome, ReplicaState, StreamGuard};
 use crate::error::ProxyError;
 use crate::routing::{
     RevisionPool, RouteDecision, RouteResolution, RoutingTable, validate_and_normalize_path,
@@ -63,15 +65,24 @@ pub struct CutoverReport {
     pub drained_replicas: Vec<(String, DrainOutcome)>,
 }
 
+const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
+const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
+
 struct ProxyInner {
     routing: Arc<RoutingTable>,
     upstream_pool: Arc<UpstreamPool>,
     slo_events_tx: broadcast::Sender<SloTripEvent>,
-    active_streams: AtomicUsize,
-    active_ws: AtomicUsize,
+    active_streams: CachePadded<AtomicUsize>,
+    active_ws: CachePadded<AtomicUsize>,
     ws_drained_notify: Notify,
     ws_semaphore: Arc<Semaphore>,
     ws_idle_timeout_ms: AtomicU64,
+}
+
+#[allow(dead_code)]
+enum StreamGuardSlot {
+    Direct(StreamGuard, ProxyStreamCounterGuard),
+    Shared(Arc<(StreamGuard, ProxyStreamCounterGuard)>),
 }
 
 struct ProxyStreamCounterGuard {
@@ -218,8 +229,8 @@ impl SluiceProxy {
                 routing,
                 upstream_pool,
                 slo_events_tx,
-                active_streams: AtomicUsize::new(0),
-                active_ws: AtomicUsize::new(0),
+                active_streams: CachePadded::new(AtomicUsize::new(0)),
+                active_ws: CachePadded::new(AtomicUsize::new(0)),
                 ws_drained_notify: Notify::new(),
                 ws_semaphore: Arc::new(Semaphore::new(config.max_active_ws.max(1))),
                 ws_idle_timeout_ms: AtomicU64::new(ws_idle_ms),
@@ -376,13 +387,23 @@ impl SluiceProxy {
         })
     }
 
-    async fn resolve_with_hold_gate(
+    async fn resolve_validated_with_hold_gate(
         &self,
         listen_port: u16,
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Result<RouteDecision, Response<ProxyBody>> {
-        match self.inner.routing.resolve(listen_port, uri, headers) {
+        let req_path = uri.path();
+        let req_host = uri.authority().map(|a| a.as_str()).or_else(|| {
+            headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+        });
+        match self
+            .inner
+            .routing
+            .resolve_validated(listen_port, req_path, req_host, headers)
+        {
             RouteResolution::Selected(dec) => Ok(dec),
             RouteResolution::NotFound => Err(simple_response(
                 StatusCode::NOT_FOUND,
@@ -406,7 +427,11 @@ impl SluiceProxy {
                         Some("1"),
                     ));
                 }
-                match self.inner.routing.resolve(listen_port, uri, headers) {
+                match self
+                    .inner
+                    .routing
+                    .resolve_validated(listen_port, req_path, req_host, headers)
+                {
                     RouteResolution::Selected(dec) => Ok(dec),
                     RouteResolution::NeedsHold { .. } => Err(simple_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -441,7 +466,7 @@ impl SluiceProxy {
                 Err(msg) => return Ok(simple_response(StatusCode::BAD_REQUEST, msg, None)),
             };
             let decision = match self
-                .resolve_with_hold_gate(listen_port, req.uri(), req.headers())
+                .resolve_validated_with_hold_gate(listen_port, req.uri(), req.headers())
                 .await
             {
                 Ok(dec) => dec,
@@ -455,7 +480,7 @@ impl SluiceProxy {
 
         let (parts, incoming_body) = req.into_parts();
         let boxed: UpstreamBody = BoxBody::new(incoming_body.map_err(ProxyError::UpstreamHttp));
-        self.handle_boxed_request(Request::from_parts(parts, boxed), listen_port)
+        self.handle_validated_boxed_request(parts, boxed, listen_port)
             .await
     }
 
@@ -470,6 +495,16 @@ impl SluiceProxy {
         if let Err(resp) = validate_and_canonicalize_request(&mut parts) {
             return Ok(resp);
         }
+        self.handle_validated_boxed_request(parts, incoming_body, listen_port)
+            .await
+    }
+
+    async fn handle_validated_boxed_request(
+        &self,
+        parts: http::request::Parts,
+        incoming_body: UpstreamBody,
+        listen_port: u16,
+    ) -> Result<Response<ProxyBody>, Infallible> {
         if has_upgrade_intent(&parts.headers) {
             return Ok(simple_response(
                 StatusCode::BAD_REQUEST,
@@ -480,7 +515,7 @@ impl SluiceProxy {
 
         let client_version = parts.version;
         let decision = match self
-            .resolve_with_hold_gate(listen_port, &parts.uri, &parts.headers)
+            .resolve_validated_with_hold_gate(listen_port, &parts.uri, &parts.headers)
             .await
         {
             Ok(dec) => dec,
@@ -495,9 +530,18 @@ impl SluiceProxy {
             UpstreamProtocol::AutoHttp => client_version == Version::HTTP_2,
         };
 
-        let shared_guard = Arc::new((decision.guard, stream_counter));
-        let tracked_req_body: UpstreamBody =
-            BoxBody::new(TrackedRequestBody::new(incoming_body, Arc::clone(&shared_guard)));
+        // Zero-overhead fast path for bodyless requests (GET/HEAD/etc.): skip Arc + second BoxBody.
+        let (tracked_req_body, response_guard) = if incoming_body.is_end_stream() {
+            (
+                incoming_body,
+                StreamGuardSlot::Direct(decision.guard, stream_counter),
+            )
+        } else {
+            let shared_guard = Arc::new((decision.guard, stream_counter));
+            let wrapped: UpstreamBody =
+                BoxBody::new(TrackedRequestBody::new(incoming_body, Arc::clone(&shared_guard)));
+            (wrapped, StreamGuardSlot::Shared(shared_guard))
+        };
 
         let upstream_req = match build_upstream_request(
             parts,
@@ -598,7 +642,7 @@ impl SluiceProxy {
 
         let tracked_body: ProxyBody = BoxBody::new(TrackedBody::new(
             up_body.map_err(ProxyError::UpstreamHttp),
-            shared_guard,
+            response_guard,
             status_code,
             initial_grpc_status,
             started_at,
@@ -916,11 +960,11 @@ fn validate_and_canonicalize_request(
         }
     };
 
-    if normalized_path != parts.uri.path() {
+    if let Cow::Owned(normalized) = normalized_path {
         let mut uri_parts = parts.uri.clone().into_parts();
         let new_pq = match parts.uri.query() {
-            Some(q) => format!("{normalized_path}?{q}"),
-            None => normalized_path,
+            Some(q) => format!("{normalized}?{q}"),
+            None => normalized,
         };
         let parsed_pq = match new_pq.parse::<http::uri::PathAndQuery>() {
             Ok(pq) => pq,
@@ -1032,46 +1076,62 @@ fn build_upstream_request(
     use_h2: bool,
     preserve_upgrade: bool,
 ) -> Result<Request<UpstreamBody>, ProxyError> {
-    let authority = parts
-        .uri
-        .authority()
-        .map(|a| a.as_str().to_owned())
-        .or_else(|| {
-            parts
-                .headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| backend_addr.to_string());
-
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-
     strip_hop_by_hop_headers(&mut parts.headers, use_h2, preserve_upgrade);
 
     if use_h2 {
-        parts.headers.remove(header::HOST);
+        let removed_host = parts.headers.remove(header::HOST);
         parts.version = Version::HTTP_2;
-        parts.uri = Uri::builder()
-            .scheme("http")
-            .authority(authority.as_str())
-            .path_and_query(path_and_query)
-            .build()
-            .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?;
+        // Fast path: incoming h2c URI already has scheme=http, authority, and path_and_query.
+        if !(parts.uri.scheme() == Some(&http::uri::Scheme::HTTP)
+            && parts.uri.authority().is_some()
+            && parts.uri.path_and_query().is_some())
+        {
+            let mut uri_parts = std::mem::take(&mut parts.uri).into_parts();
+            uri_parts.scheme = Some(http::uri::Scheme::HTTP);
+            if uri_parts.authority.is_none() {
+                let auth = if let Some(host_val) = removed_host {
+                    http::uri::Authority::try_from(host_val.as_bytes())
+                        .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
+                } else {
+                    backend_addr
+                        .to_string()
+                        .parse::<http::uri::Authority>()
+                        .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
+                };
+                uri_parts.authority = Some(auth);
+            }
+            if uri_parts.path_and_query.is_none() {
+                uri_parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+            }
+            parts.uri = Uri::from_parts(uri_parts)
+                .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?;
+        }
     } else {
         if !parts.headers.contains_key(header::HOST) {
-            let host_val = HeaderValue::from_str(&authority)
-                .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?;
+            let host_val = if let Some(auth) = parts.uri.authority() {
+                HeaderValue::from_str(auth.as_str())
+                    .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
+            } else {
+                HeaderValue::from_str(&backend_addr.to_string())
+                    .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?
+            };
             parts.headers.insert(header::HOST, host_val);
         }
         parts.version = Version::HTTP_11;
-        parts.uri = path_and_query
-            .parse::<Uri>()
-            .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?;
+        // Fast path: origin-form HTTP/1.1 URI already has no scheme/authority and a path_and_query.
+        if parts.uri.scheme().is_some()
+            || parts.uri.authority().is_some()
+            || parts.uri.path_and_query().is_none()
+        {
+            let mut uri_parts = std::mem::take(&mut parts.uri).into_parts();
+            uri_parts.scheme = None;
+            uri_parts.authority = None;
+            if uri_parts.path_and_query.is_none() {
+                uri_parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+            }
+            parts.uri = Uri::from_parts(uri_parts)
+                .map_err(|err| ProxyError::InvalidHttp(err.to_string()))?;
+        }
     }
 
     Ok(Request::from_parts(parts, body))
@@ -1109,44 +1169,68 @@ fn is_protected_end_to_end_header(name: &HeaderName, preserve_upgrade: bool) -> 
 }
 
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap, target_h2: bool, preserve_upgrade: bool) {
-    let mut dynamic_hop_headers: Vec<HeaderName> = Vec::new();
-    for val in headers.get_all(header::CONNECTION) {
-        if let Ok(s) = val.to_str() {
-            for token in s.split(',') {
-                let trimmed = token.trim();
-                if !trimmed.is_empty()
-                    && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
-                    && !is_protected_end_to_end_header(&name, preserve_upgrade)
-                {
-                    dynamic_hop_headers.push(name);
+    // Zero-allocation fast path when no `Connection` header is present (all H2 and most H1 traffic).
+    let has_connection = headers.contains_key(header::CONNECTION);
+    if has_connection {
+        let mut dynamic_hop_headers: Option<Vec<HeaderName>> = None;
+        for val in headers.get_all(header::CONNECTION) {
+            if let Ok(s) = val.to_str() {
+                // Fast check for the overwhelmingly common single-token Connection values.
+                if !s.contains(',') {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("keep-alive")
+                        || trimmed.eq_ignore_ascii_case("upgrade")
+                        || (trimmed.eq_ignore_ascii_case("close") && !headers.contains_key("close"))
+                    {
+                        continue;
+                    }
+                }
+                for token in s.split(',') {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
+                        && !is_protected_end_to_end_header(&name, preserve_upgrade)
+                        && headers.contains_key(&name)
+                    {
+                        dynamic_hop_headers
+                            .get_or_insert_with(Vec::new)
+                            .push(name);
+                    }
                 }
             }
         }
-    }
 
-    for name in dynamic_hop_headers {
-        headers.remove(name);
+        if let Some(names) = dynamic_hop_headers {
+            for name in names {
+                headers.remove(name);
+            }
+        }
     }
 
     if preserve_upgrade {
         headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     } else {
-        headers.remove(header::CONNECTION);
+        if has_connection {
+            headers.remove(header::CONNECTION);
+        }
         headers.remove(header::UPGRADE);
     }
-    headers.remove(HeaderName::from_static("keep-alive"));
-    headers.remove(HeaderName::from_static("proxy-connection"));
+    headers.remove(&KEEP_ALIVE_HEADER);
+    headers.remove(&PROXY_CONNECTION_HEADER);
     headers.remove(header::TRANSFER_ENCODING);
 
     if target_h2 {
         // RFC 9113 §8.2.2 forbids TE values other than "trailers" (required by gRPC).
-        let keep_trailers = headers
-            .get(header::TE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("trailers"));
-        if !keep_trailers {
-            headers.remove(header::TE);
+        if let Some(val) = headers.get(header::TE) {
+            let keep_trailers = val
+                .to_str()
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("trailers"));
+            if !keep_trailers {
+                headers.remove(header::TE);
+            }
         }
     } else {
         headers.remove(header::TE);

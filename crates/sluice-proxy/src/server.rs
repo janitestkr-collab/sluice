@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
+use crate::drain::CachePadded;
 use crate::error::ProxyError;
 use crate::h2_drain::{H2ServerLimits, serve_h2_with_policy_watch};
 use crate::proxy::SluiceProxy;
@@ -83,8 +84,16 @@ pub(crate) fn accept_error_backoff(err: &io::Error) -> Option<Duration> {
     }
 }
 
+/// Configures low-latency socket options (`TCP_NODELAY`) on an accepted client TCP stream.
+#[inline]
+fn configure_accepted_tcp(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::trace!(error = %err, "failed to set TCP_NODELAY on accepted socket");
+    }
+}
+
 struct ServerDrainState {
-    active_h2_conns: AtomicUsize,
+    active_h2_conns: CachePadded<AtomicUsize>,
     active_h2_streams: Arc<AtomicUsize>,
     h2_drained_notify: Notify,
     h2_timed_out: AtomicBool,
@@ -94,7 +103,7 @@ struct ServerDrainState {
 impl ServerDrainState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            active_h2_conns: AtomicUsize::new(0),
+            active_h2_conns: CachePadded::new(AtomicUsize::new(0)),
             active_h2_streams: Arc::new(AtomicUsize::new(0)),
             h2_drained_notify: Notify::new(),
             h2_timed_out: AtomicBool::new(false),
@@ -351,7 +360,7 @@ async fn handle_h2_stream(
         return;
     }
 
-    let mut trailers_sent = false;
+    let mut sent_eos = false;
     loop {
         let next_frame = tokio::select! {
             biased;
@@ -370,6 +379,7 @@ async fn handle_h2_stream(
         match frame_res {
             Ok(frame) if frame.is_data() => {
                 let mut data = frame.into_data().expect("checked is_data");
+                let body_ended_after_frame = res_body.is_end_stream();
                 while !data.is_empty() {
                     send.reserve_capacity(data.len());
                     let cap = poll_fn(|cx| {
@@ -383,18 +393,26 @@ async fn handle_h2_stream(
                         Some(Ok(0)) => continue,
                         Some(Ok(avail)) => {
                             let chunk = data.split_to(avail.min(data.len()));
-                            if send.send_data(chunk, false).is_err() {
+                            let eos = data.is_empty() && body_ended_after_frame;
+                            if send.send_data(chunk, eos).is_err() {
                                 return;
+                            }
+                            if eos {
+                                sent_eos = true;
+                                break;
                             }
                         }
                         _ => return,
                     }
                 }
+                if sent_eos {
+                    break;
+                }
             }
             Ok(frame) if frame.is_trailers() => {
                 let trailers = frame.into_trailers().expect("checked is_trailers");
                 let _ = send.send_trailers(trailers);
-                trailers_sent = true;
+                sent_eos = true;
             }
             Ok(_) => {}
             Err(_) => {
@@ -404,7 +422,7 @@ async fn handle_h2_stream(
         }
     }
 
-    if !trailers_sent {
+    if !sent_eos {
         let _ = send.send_data(Bytes::new(), true);
     }
 }
@@ -548,7 +566,7 @@ pub async fn serve_tcp_with_config(
                         drop(stream);
                         continue;
                     };
-                    let _ = stream.set_nodelay(true);
+                    configure_accepted_tcp(&stream);
                     let proxy = proxy_for_accept.clone();
                     let watcher = graceful.watcher();
                     let h2_rx = h2_shutdown_rx.clone();
@@ -683,7 +701,7 @@ pub async fn serve_tls_with_config(
                         drop(stream);
                         continue;
                     };
-                    let _ = stream.set_nodelay(true);
+                    configure_accepted_tcp(&stream);
                     let acceptor = acceptor.clone();
                     let proxy = proxy_for_accept.clone();
                     let watcher = graceful.watcher();

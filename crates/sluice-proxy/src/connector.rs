@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -21,9 +22,26 @@ use crate::error::ProxyError;
 pub const DEFAULT_INSIDE_TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Marker trait for bidirectional async byte streams returned by a `BackendConnector`.
-pub trait BackendIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+pub trait BackendIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn as_any(&self) -> &dyn Any;
+}
 
-impl<T> BackendIo for T where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T> BackendIo for T
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Enables `TCP_NODELAY` whenever a boxed upstream I/O stream is backed by a `tokio::net::TcpStream`.
+pub fn ensure_tcp_nodelay(io: &BoxedIo) {
+    let inner: &dyn BackendIo = &**io;
+    if let Some(tcp) = inner.as_any().downcast_ref::<tokio::net::TcpStream>() {
+        let _ = tcp.set_nodelay(true);
+    }
+}
 
 pub type BoxedIo = Pin<Box<dyn BackendIo>>;
 pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = Result<BoxedIo, ProxyError>> + Send + 'a>>;
@@ -193,8 +211,8 @@ impl InsideTunnelDialer for VirtaxInsideTunnelDialer {
         let machine = machine_id.to_owned();
         let connect_timeout = self.connect_timeout;
         Box::pin(async move {
-            let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
-            let (tx, rx) = tokio::sync::mpsc::channel::<TunnelRequest>(32);
+            let (client_io, bridge_io) = tokio::io::duplex(128 * 1024);
+            let (tx, rx) = tokio::sync::mpsc::channel::<TunnelRequest>(64);
 
             let start_req = TunnelRequest {
                 request: Some(tunnel_request::Request::Start(TunnelStart {
@@ -228,7 +246,7 @@ impl InsideTunnelDialer for VirtaxInsideTunnelDialer {
             let (drop_tx, mut drop_rx) = oneshot::channel::<()>();
 
             let mut up_task = tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
+                let mut buf = vec![0u8; 32 * 1024];
                 loop {
                     match bridge_read.read(&mut buf).await {
                         Ok(0) => return Ok(()),
@@ -343,7 +361,9 @@ impl BackendConnector for CompositeConnector {
                                 error = %err,
                                 "direct overlay failed; falling back to inside tunnel"
                             );
-                            dialer.open_tunnel(&ep.machine_id, ep.addr.port()).await
+                            let io = dialer.open_tunnel(&ep.machine_id, ep.addr.port()).await?;
+                            ensure_tcp_nodelay(&io);
+                            Ok(io)
                         } else {
                             Err(err)
                         }
@@ -356,7 +376,9 @@ impl BackendConnector for CompositeConnector {
                             "no InsideTunnelDialer configured".to_owned(),
                         ));
                     };
-                    dialer.open_tunnel(&ep.machine_id, ep.addr.port()).await
+                    let io = dialer.open_tunnel(&ep.machine_id, ep.addr.port()).await?;
+                    ensure_tcp_nodelay(&io);
+                    Ok(io)
                 }
             }
         })
