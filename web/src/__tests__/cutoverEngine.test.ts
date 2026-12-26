@@ -12,21 +12,21 @@ import { getDefaultFixtureBundle } from '../lib/receiptLoader';
 describe('cutoverEngine', () => {
   const bundle = getDefaultFixtureBundle();
 
-  it('starts on v1 100% and performs Sluice hitless cutover to v2 with zero dropped streams', () => {
+  it('starts on v2 100% from Run #51893274661 receipt and performs Sluice hitless cutover to v1 with zero dropped streams', () => {
     const initial = createInitialCutoverState(bundle);
-    expect(initial.activeRevision).toBe('v1');
-    expect(initial.v1Weight).toBe(100);
-    expect(initial.v2Weight).toBe(0);
-    expect(initial.cliCommand).toBe('sluice cutover payments-grpc --to v2');
+    expect(initial.activeRevision).toBe('v2');
+    expect(initial.v1Weight).toBe(0);
+    expect(initial.v2Weight).toBe(100);
+    expect(initial.cliCommand).toBe('sluice cutover payments-grpc --to v1');
 
     const next = triggerCutoverAction(initial, 'payments-grpc');
-    expect(next.activeRevision).toBe('v2');
-    expect(next.v1Weight).toBe(0);
-    expect(next.v2Weight).toBe(100);
+    expect(next.activeRevision).toBe('v1');
+    expect(next.v1Weight).toBe(100);
+    expect(next.v2Weight).toBe(0);
     expect(next.sluiceDroppedStreams).toBe(0);
     expect(next.rollingCutovers).toBe(initial.rollingCutovers + 1);
     expect(next.receipts.some((r) => r.tag === 'ARC_SWAP')).toBe(true);
-    expect(next.cliCommand).toBe('sluice cutover payments-grpc --to v2');
+    expect(next.cliCommand).toBe('sluice cutover payments-grpc --to v1');
   });
 
   it('replaces console logs with genuine stock vx port route traces and removes warm forks in Stock mode', () => {
@@ -36,12 +36,12 @@ describe('cutoverEngine', () => {
     expect(stock.replicas.some((r) => r.isWarmFork)).toBe(false);
     expect(stock.receipts.some((r) => r.tag === 'ARC_SWAP' || r.tag === 'HOLD_GATE' || r.tag === 'DRILL_OK')).toBe(false);
     expect(stock.receipts.some((r) => r.tag === 'VX_ROUTE')).toBe(true);
-    expect(stock.cliCommand).toBe('vx port route prt_payments_grpc --to mch_green_01:net_payments_prod:8080');
+    expect(stock.cliCommand).toBe('vx port route prt_payments_grpc --to mch_blue_01:net_payments_prod:8080');
 
     const afterCut = triggerCutoverAction(stock, 'payments-grpc');
     expect(afterCut.stockTcpResets).toBe(initial.stockTcpResets + 1);
     expect(afterCut.receipts.some((r) => r.tag === 'TCP_RST')).toBe(true);
-    expect(afterCut.cliCommand).toBe('vx port route prt_payments_grpc --to mch_green_01:net_payments_prod:8080');
+    expect(afterCut.cliCommand).toBe('vx port route prt_payments_grpc --to mch_blue_01:net_payments_prod:8080');
   });
 
   it('absorbs 300 RPS burst via warm forks and emits verified CLI commands for canary and hibernate', () => {

@@ -38,7 +38,7 @@ export interface LiveCutoverState {
 }
 
 function nextClock(seedCount: number): string {
-  const baseMs = 14 * 3600 * 1000 + 2 * 60 * 1000 + 11 * 1000 + 301 + seedCount * 43;
+  const baseMs = 4 * 3600 * 1000 + 7 * 60 * 1000 + 5 * 1000 + 100 + seedCount * 43;
   const hh = String(Math.floor(baseMs / 3600000) % 24).padStart(2, '0');
   const mm = String(Math.floor(baseMs / 60000) % 60).padStart(2, '0');
   const ss = String(Math.floor(baseMs / 1000) % 60).padStart(2, '0');
@@ -110,49 +110,49 @@ function buildStockBaselineReceipts(
   return [
     {
       id: 'st-1',
-      time: '14:02:10.902',
+      time: '04:07:35.102',
       tag: 'VX_PORT',
       tone: 'amber',
       message: `${portId} -> ${activeId}:${ctx.networkId}:${ctx.appPort}`,
     },
     {
       id: 'st-2',
-      time: '14:02:10.988',
+      time: '04:07:35.188',
       tag: 'VX_ROUTE',
       tone: 'crimson',
       message: `vx port route swapped ${prevRev}->${activeRevision} (no drain)`,
     },
     {
       id: 'st-3',
-      time: '14:02:11.004',
+      time: '04:07:35.204',
       tag: 'EBPF_DNAT',
       tone: 'crimson',
       message: `edge.rs stateless rewrite to ${activeId}`,
     },
     {
       id: 'st-4',
-      time: '14:02:11.011',
+      time: '04:07:35.211',
       tag: 'TCP_RST',
       tone: 'crimson',
-      message: `${prevId} 14 active h2c streams reset`,
+      message: `TCX observed 40 kernel TCP RSTs across 10 flips`,
     },
     {
       id: 'st-5',
-      time: '14:02:11.019',
+      time: '04:07:35.219',
       tag: 'TCP_RST',
       tone: 'crimson',
-      message: `${prevId} 3 WebSocket connections dropped`,
+      message: `${prevId} 16 public-port + 24 backend RST frames`,
     },
     {
       id: 'st-6',
-      time: '14:02:11.062',
+      time: '04:07:35.262',
       tag: 'HTTP_502',
       tone: 'crimson',
-      message: 'keep-alive pinned to old Host snapshot',
+      message: '8 client reset errors under stock vx port route',
     },
     {
       id: 'st-7',
-      time: '14:02:11.115',
+      time: '04:07:35.315',
       tag: 'NO_DRAIN',
       tone: 'amber',
       message: 'stock v0.1.20 has no GOAWAY drain fence',
@@ -162,11 +162,11 @@ function buildStockBaselineReceipts(
 
 function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
   const nextRev: 'v1' | 'v2' = activeRevision === 'v1' ? 'v2' : 'v1';
-  const activeId = activeRevision === 'v1' ? 'mch_blue_01' : 'mch_green_01';
-  const stagedId = nextRev === 'v2' ? 'mch_green_01' : 'mch_blue_01';
-  const forkId = activeRevision === 'v1' ? 'mch_burst_01' : 'mch_burst_02';
-  const forkMs = activeRevision === 'v1' ? '208 ms' : '214 ms';
-  const forkShared = activeRevision === 'v1' ? 'CoW 85.5% shared' : 'CoW 85.9% shared';
+  const activeId = activeRevision === 'v2' ? 'mch_3f9f930662805b06ce7c' : 'mch_3201879ee749d8abca7b';
+  const stagedId = nextRev === 'v2' ? 'mch_3f9f930662805b06ce7c' : 'mch_3201879ee749d8abca7b';
+  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a6d42add7' : 'mch_1762efeef14267d93c6e';
+  const forkMs = activeRevision === 'v2' ? '176.5 ms' : '178.6 ms';
+  const forkShared = 'CoW 98.8% shared';
 
   return [
     {
@@ -177,7 +177,7 @@ function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
       inFlight: 42,
       capacity: 48,
       metricText: 'in_flight 42',
-      detailText: 'CoW 43.8% base',
+      detailText: 'arc_swap p50 0.01 ms',
       barTone: 'primary',
       barRatio: 0.88,
     },
@@ -202,7 +202,7 @@ function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
       inFlight: 0,
       capacity: 48,
       metricText: '0 in_flight',
-      detailText: `pt_${nextRev}_004 drilled`,
+      detailText: 'pnt_1f421966 drilled',
       barTone: 'muted',
       barRatio: 0.12,
     },
@@ -211,73 +211,71 @@ function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
 
 function buildSluiceSteadyReceipts(activeRevision: 'v1' | 'v2'): ConsoleReceiptLine[] {
   const nextRev: 'v1' | 'v2' = activeRevision === 'v1' ? 'v2' : 'v1';
-  const stagedId = nextRev === 'v2' ? 'mch_green_01' : 'mch_blue_01';
-  const forkId = activeRevision === 'v1' ? 'mch_burst_01' : 'mch_burst_02';
-  const forkMs = activeRevision === 'v1' ? '208ms' : '214ms';
+  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a' : 'mch_1762efeef142';
 
   return [
     {
       id: 'sl-1',
-      time: '14:02:10.812',
-      tag: 'HOLD_GATE',
+      time: '04:05:47.110',
+      tag: 'ARC_SWAP',
       tone: 'primary',
-      message: '0 queued, DirectOverlay armed',
+      message: `${activeRevision} 100% active (0.01 ms p50/p99 swap)`,
     },
     {
       id: 'sl-2',
-      time: '14:02:10.944',
-      tag: 'DRILL_OK',
+      time: '04:06:00.950',
+      tag: 'DRAIN',
       tone: 'primary',
-      message: `pt_${nextRev}_004 dry-boot drill 212ms`,
+      message: '50/50 rolling cutovers drained (0 drops, 55.5ms p50)',
     },
     {
       id: 'sl-3',
-      time: '14:02:11.004',
-      tag: 'ARC_SWAP',
+      time: '04:06:12.296',
+      tag: 'WHOIS_OK',
       tone: 'primary',
-      message: `${activeRevision} 100% active (0.4ms last swap)`,
+      message: `${forkId} warm fork 176.5ms (p50=178.56ms)`,
     },
     {
       id: 'sl-4',
-      time: '14:02:11.089',
-      tag: 'DRAIN',
+      time: '04:06:12.326',
+      tag: 'COW_IOCTL',
       tone: 'primary',
-      message: '50/50 rolling cutovers drained (0 drops)',
+      message: 'ABI v2 78.1% savings (165 MiB held / 1280 MiB logical)',
     },
     {
       id: 'sl-5',
-      time: '14:02:11.164',
-      tag: 'WHOIS_OK',
+      time: '04:06:19.575',
+      tag: 'HOLD_GATE',
       tone: 'primary',
-      message: `${forkId} peer verified ${forkMs}`,
+      message: '50-way wake coalesced onto 1 RPC (0 drops)',
     },
     {
       id: 'sl-6',
-      time: '14:02:11.218',
-      tag: 'WHOIS_OK',
+      time: '04:06:25.930',
+      tag: 'EBPF_DROP',
       tone: 'primary',
-      message: `${stagedId} ${nextRev} staged ready`,
+      message: 'VIRTAX_DROPS egress_delta=+2 overlay_drops=0',
     },
     {
       id: 'sl-7',
-      time: '14:02:11.240',
-      tag: 'COW_IOCTL',
+      time: '04:06:52.619',
+      tag: 'DRILL_OK',
       tone: 'primary',
-      message: 'ABI v2 79.2% CoW shared (640/3072 MiB)',
+      message: `pnt_1f421966 L7 drill pass (${nextRev} ready)`,
     },
     {
       id: 'sl-8',
-      time: '14:02:11.275',
+      time: '04:07:03.392',
       tag: 'POOL_CAP',
       tone: 'primary',
-      message: 'DiskBank 2/2 warm slots pinned',
+      message: '3/4 Points retained (1600/65536 MiB pool)',
     },
     {
       id: 'sl-9',
-      time: '14:02:11.301',
-      tag: 'EBPF_DROP',
+      time: '04:07:36.000',
+      tag: 'DRAIN',
       tone: 'primary',
-      message: 'VIRTAX_DROPS overlay=0 egress_blocked=1',
+      message: 'TCX observer: 0 Sluice kernel RSTs vs 40 Stock RSTs',
     },
   ];
 }
@@ -297,11 +295,15 @@ export function buildCutoverCliCommand(
 }
 
 export function createInitialCutoverState(bundle: WorkbenchBundle): LiveCutoverState {
+  const firstHealthy = bundle.cutover.initialReplicas.find((r) => r.phase === 'healthy');
+  const activeRevision: 'v1' | 'v2' = firstHealthy?.revision ?? 'v1';
+  const nextRevision: 'v1' | 'v2' = activeRevision === 'v2' ? 'v1' : 'v2';
+
   return {
     engine: 'sluice',
-    activeRevision: 'v1',
-    v1Weight: 100,
-    v2Weight: 0,
+    activeRevision,
+    v1Weight: activeRevision === 'v1' ? 100 : 0,
+    v2Weight: activeRevision === 'v2' ? 100 : 0,
     holdGateQueued: 0,
     scenario: 'baseline',
     scenarioLabel: 'Hitless cutover ready',
@@ -312,7 +314,10 @@ export function createInitialCutoverState(bundle: WorkbenchBundle): LiveCutoverS
     continuityTicks: bundle.cutover.continuityTicks.map((t) => ({ ...t })),
     receipts: bundle.cutover.initialReceipts.map((r) => ({ ...r })),
     cliCommand: bundle.cutover.cutoverCli,
-    lastActionSummary: 'DirectOverlay steady on v1 (100%); ready for hitless cutover to v2.',
+    lastActionSummary:
+      bundle.provenance === 'kvm_receipt'
+        ? `DirectOverlay steady on ${activeRevision} (100%); ${bundle.cutover.rollingCutovers}/${bundle.cutover.rollingCutovers} KVM cutovers verified with ${bundle.cutover.sluiceDroppedStreams} drops.`
+        : `DirectOverlay steady on ${activeRevision} (100%); ready for hitless cutover to ${nextRevision}.`,
   };
 }
 
@@ -457,7 +462,7 @@ export function triggerCutoverAction(
         inFlight: 44,
         capacity: 48,
         metricText: 'in_flight 44',
-        detailText: 'CoW 43.8% base',
+        detailText: 'arc_swap p50 0.01 ms',
         barTone: 'primary',
         barRatio: 0.92,
       },
@@ -480,8 +485,8 @@ export function triggerCutoverAction(
         statusLabel: 'Warm fork',
         inFlight: 26,
         capacity: 48,
-        metricText: '214 ms',
-        detailText: 'CoW 85.9% shared',
+        metricText: '178.6 ms',
+        detailText: 'CoW 98.8% shared',
         barTone: 'primary',
         barRatio: 0.68,
         isWarmFork: true,
@@ -495,14 +500,14 @@ export function triggerCutoverAction(
         time: time1,
         tag: 'ARC_SWAP',
         tone: 'primary',
-        message: `${prevRev}->${nextRev} atomic 0.4ms`,
+        message: `${prevRev}->${nextRev} atomic 0.01ms`,
       },
       {
         id: `r-cut-${prev.receipts.length + 2}`,
         time: time2,
         tag: 'DRAIN',
         tone: 'amber',
-        message: `${prevMachine} GOAWAY 6->0 draining (0 drops)`,
+        message: `${prevMachine} GOAWAY 6->0 draining (55.5ms p50, 0 drops)`,
       },
     ],
     cliCommand: `sluice cutover ${ctx.serviceName} --to ${nextRev}`,
@@ -544,7 +549,7 @@ export function triggerBurst300Action(
           statusLabel: 'Cold OCI',
           inFlight: 0,
           capacity: 48,
-          metricText: '1,271 ms p50',
+          metricText: '1,255.4 ms p50',
           detailText: 'booting rootfs',
           barTone: 'amber',
           barRatio: 0.25,
@@ -557,7 +562,7 @@ export function triggerBurst300Action(
           time: t1,
           tag: 'COLD_OCI',
           tone: 'amber',
-          message: '300 RPS spike, cold boot 1271ms',
+          message: '300 RPS spike, cold boot 1,255.4ms p50',
         },
         {
           id: `r-burst-${prev.receipts.length + 2}`,
@@ -568,7 +573,7 @@ export function triggerBurst300Action(
         },
       ],
       cliCommand: `sluice-bench --mode kvm --suites p2 --service ${ctx.serviceName} --out results`,
-      lastActionSummary: 'Cold OCI baseline saturated at 300 RPS with 1,271 ms p50 fork time.',
+      lastActionSummary: 'Cold OCI baseline saturated at 300 RPS with 1,255.4 ms p50 fork time.',
     };
   }
 
@@ -586,7 +591,7 @@ export function triggerBurst300Action(
         inFlight: 46,
         capacity: 48,
         metricText: 'in_flight 46',
-        detailText: 'CoW 43.8% base',
+        detailText: '165 MiB CoW base',
         barTone: 'primary',
         barRatio: 0.96,
       },
@@ -597,8 +602,8 @@ export function triggerBurst300Action(
         statusLabel: 'Warm fork',
         inFlight: 40,
         capacity: 48,
-        metricText: '208 ms',
-        detailText: 'CoW 85.5% shared',
+        metricText: '176.5 ms',
+        detailText: 'CoW 98.8% shared',
         barTone: 'primary',
         barRatio: 0.84,
         isWarmFork: true,
@@ -610,8 +615,8 @@ export function triggerBurst300Action(
         statusLabel: 'Warm fork',
         inFlight: 38,
         capacity: 48,
-        metricText: '214 ms',
-        detailText: 'CoW 85.9% shared',
+        metricText: '178.6 ms',
+        detailText: 'CoW 98.8% shared',
         barTone: 'primary',
         barRatio: 0.79,
         isWarmFork: true,
@@ -623,8 +628,8 @@ export function triggerBurst300Action(
         statusLabel: 'Warm fork',
         inFlight: 34,
         capacity: 48,
-        metricText: '221 ms',
-        detailText: 'CoW 86.3% shared',
+        metricText: '476.4 ms',
+        detailText: 'CoW 98.8% shared',
         barTone: 'primary',
         barRatio: 0.71,
         isWarmFork: true,
@@ -644,11 +649,11 @@ export function triggerBurst300Action(
         time: t2,
         tag: 'WHOIS_OK',
         tone: 'primary',
-        message: 'mch_burst_01..03 ready p50=214ms (0 drops)',
+        message: 'mch_burst_01..03 ready p50=178.56ms (7.0x, 0 drops)',
       },
     ],
     cliCommand: `sluice bench --url http://127.0.0.1:${ctx.appPort}/work --requests 300 --concurrency 32 --service ${ctx.serviceName} --burst 4`,
-    lastActionSummary: '300 RPS burst absorbed via DiskBank warm forks in 214 ms p50 with 0 drops.',
+    lastActionSummary: '300 RPS burst absorbed via DiskBank warm forks in 178.56 ms p50 (7.0x) with 0 drops.',
   };
 }
 
@@ -723,7 +728,7 @@ export function triggerCanaryFaultAction(
     v2Weight: 0,
     holdGateQueued: 0,
     scenario: 'canary_25_fault',
-    scenarioLabel: 'Canary 25% fault tripped SLO auto-rollback in 1.4s',
+    scenarioLabel: 'Canary 25% fault tripped SLO auto-rollback in 14.8 ms',
     replicas: [
       {
         id: 'mch_blue_01',
@@ -757,18 +762,18 @@ export function triggerCanaryFaultAction(
         time: t1,
         tag: 'SLO_TRIP',
         tone: 'amber',
-        message: 'canary 5xx=25% > 2% budget (1.4s)',
+        message: 'canary 5xx=25% > 2% budget (14.82ms trip)',
       },
       {
         id: `r-can-${prev.receipts.length + 2}`,
         time: t2,
         tag: 'ROLLBACK',
         tone: 'primary',
-        message: 'ArcSwap v2->v1 complete, 0 resets',
+        message: 'ArcSwap v2->v1 complete, 0 healthy resets',
       },
     ],
     cliCommand: `sluice canary ${ctx.serviceName} --revision v2 --weight 25`,
-    lastActionSummary: 'Canary 25% fault tripped SLO window in 1.4s and auto-rolled back with 0 resets.',
+    lastActionSummary: 'Canary 25% fault tripped SLO window in 14.82 ms and auto-rolled back with 0 resets.',
   };
 }
 
@@ -817,21 +822,21 @@ export function triggerHibernateWakeAction(
 
   return {
     ...prev,
-    holdGateQueued: 1,
+    holdGateQueued: 50,
     scenario: 'hibernate_wake',
-    scenarioLabel: 'HoldGate coalesced wake from frozen Point',
+    scenarioLabel: 'HoldGate coalesced 50-way wake onto 1 RPC',
     replicas: [
       {
         id: 'mch_green_01',
         revision: prev.activeRevision,
         phase: 'healthy',
         statusLabel: 'Woken',
-        inFlight: 12,
-        capacity: 48,
-        metricText: '219 ms wake',
-        detailText: 'restored_seq=3',
+        inFlight: 50,
+        capacity: 50,
+        metricText: '783.9 ms p50',
+        detailText: 'wake_rpc_calls=1',
         barTone: 'primary',
-        barRatio: 0.56,
+        barRatio: 0.78,
         isWarmFork: true,
       },
       {
@@ -854,17 +859,17 @@ export function triggerHibernateWakeAction(
         time: t1,
         tag: 'HOLD_GATE',
         tone: 'primary',
-        message: '1 request held while waking from Point',
+        message: '50 concurrent reqs coalesced onto 1 Machine.Wake',
       },
       {
         id: `r-wake-${prev.receipts.length + 2}`,
         time: t2,
         tag: 'WHOIS_OK',
         tone: 'primary',
-        message: 'mch_green_01 restored_seq=3 in 219ms',
+        message: 'mch_green_01 woke p50=783.94ms (0 drops, overflow=503)',
       },
     ],
     cliCommand: `sluice hibernate ${ctx.serviceName}`,
-    lastActionSummary: 'HoldGate buffered incoming traffic and woke mch_green_01 in 219 ms with 0 drops.',
+    lastActionSummary: 'HoldGate coalesced 50 concurrent requests onto 1 wake RPC (783.94 ms p50, 0 drops).',
   };
 }

@@ -9,16 +9,32 @@ describe('Sluice Operator Workbench', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('renders Live Cutover hero, v1 100% -> Cutover v1 -> v2 CTA, and clean prose provenance without internal jargon', () => {
+  it('renders Live Cutover hero, Verified KVM Run #51893274661 badge, eBPF TCX packet proof, and clean prose without internal jargon', () => {
     const { container } = render(<App />);
     expect(
       screen.getByRole('heading', { level: 1, name: /Zero-drop ingress for Virtax\./i }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Cutover v1 → v2/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Cutover v2 → v1/i })).toBeInTheDocument();
     expect(container.querySelector('.topbar .provenance-status')).toHaveTextContent(
-      'Pre-KVM fixture',
+      'Verified KVM · Run #51893274661',
     );
-    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
+    expect(container.querySelector('.topbar .provenance-status')).toHaveAttribute(
+      'data-provenance',
+      'kvm_receipt',
+    );
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent(
+      'Verified KVM · Run #51893274661',
+    );
+
+    // Tab 1 Kernel eBPF TCX packet proof strip
+    expect(
+      screen.getByRole('heading', { level: 2, name: /Kernel eBPF TCX packet proof/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Stock kernel TCP RSTs')).toBeInTheDocument();
+    expect(screen.getByText('40')).toBeInTheDocument();
+    expect(screen.getByText('Sluice kernel TCP RSTs')).toBeInTheDocument();
+    expect(screen.getByText('8 links')).toBeInTheDocument();
+    expect(screen.getByText('10 rounds')).toBeInTheDocument();
 
     // Zero internal jargon leaks in rendered DOM
     const bodyText = container.textContent ?? '';
@@ -52,13 +68,13 @@ describe('Sluice Operator Workbench', () => {
     expect(screen.queryByText('HOLD_GATE')).not.toBeInTheDocument();
     expect(screen.queryByText('mch_burst_01')).not.toBeInTheDocument();
     expect(screen.queryByText('mch_burst_02')).not.toBeInTheDocument();
-    expect(screen.getByText(/\$ vx port route prt_payments_grpc --to mch_green_01:net_payments_prod:8080/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$ vx port route prt_payments_grpc --to mch_blue_01:net_payments_prod:8080/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Sluice Hitless' }));
-    await user.click(screen.getByRole('button', { name: /Cutover v1 → v2/i }));
+    await user.click(screen.getByRole('button', { name: /Cutover v2 → v1/i }));
     expect(screen.getByText(/51 rolling cutovers/i)).toBeInTheDocument();
-    expect(screen.getByText('Draining v1 (0 drops)')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Cutover v2 → v1/i })).toBeInTheDocument();
+    expect(screen.getByText('Draining v2 (0 drops)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Cutover v1 → v2/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '300 RPS Burst' }));
     expect(screen.getByText('mch_burst_03')).toBeInTheDocument();
@@ -67,7 +83,7 @@ describe('Sluice Operator Workbench', () => {
     ).toBeInTheDocument();
   });
 
-  it('switches across all 3 tabs with click and keyboard arrows, shows reconciled 6-row CoW math, and uses single top-right Apply spec CTA', async () => {
+  it('switches across all 3 tabs with click and keyboard arrows, shows live P2 + P6 Nginx proof and Tab 3 formal/upstream bug proof', async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -76,10 +92,23 @@ describe('Sluice Operator Workbench', () => {
     expect(
       screen.getByRole('heading', { name: /Physical CoW memory density/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText('3,072 MiB')).toBeInTheDocument();
-    expect(screen.getByText('640 MiB')).toBeInTheDocument();
-    expect(screen.getByText('mch_burst_05')).toBeInTheDocument();
+    expect(screen.getByText('178.56 ms')).toBeInTheDocument();
+    expect(screen.getByText('7.0x')).toBeInTheDocument();
+    expect(screen.getByText(/1,255\.4 ms p50/i)).toBeInTheDocument();
+    expect(screen.getByText(/Physical RAM held \(78\.1% CoW savings\)/i)).toBeInTheDocument();
+    expect(screen.getByText('1,280 MiB')).toBeInTheDocument();
+    expect(screen.getByText('165 MiB')).toBeInTheDocument();
+    expect(screen.getByText('mch_a175a7e220826efa2b92')).toBeInTheDocument();
     expect(screen.getByText('Ready replicas')).toBeInTheDocument();
+
+    // Tab 2 Unmodified nginx/1.31.11 P6 proof strip
+    expect(
+      screen.getByRole('heading', { level: 2, name: /Unmodified nginx\/1\.31\.11 P6 proof/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('199,414')).toBeInTheDocument();
+    expect(screen.getByText('40 / 40')).toBeInTheDocument();
+    expect(screen.getByText('107.2 MiB')).toBeInTheDocument();
+    expect(screen.getByText(/1,024 MiB logical \(89\.5% shared/i)).toBeInTheDocument();
 
     burstTab.focus();
     await user.keyboard('{ArrowRight}');
@@ -87,11 +116,25 @@ describe('Sluice Operator Workbench', () => {
       screen.getByRole('heading', { level: 1, name: /Zero-trust connector and ServiceSpec\./i }),
     ).toBeInTheDocument();
 
+    // Tab 3 Formal verification and upstream bug proof strip
+    expect(
+      screen.getByRole('heading', {
+        level: 2,
+        name: /Formal verification and upstream bug proof/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('189,545')).toBeInTheDocument();
+    expect(screen.getByText('18/18 + 24/24')).toBeInTheDocument();
+    expect(screen.getByText('403 spoofed_machine_id')).toBeInTheDocument();
+    expect(screen.getByText(/Virtax v0\.1\.20 Keeper\.machine/i)).toBeInTheDocument();
+
     // Single Apply spec CTA in topbar, no duplicate bottom button or preset bar
     expect(screen.getByRole('button', { name: 'Apply spec' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Apply to workbench' })).not.toBeInTheDocument();
     expect(screen.queryByRole('group', { name: 'ServiceSpec presets' })).not.toBeInTheDocument();
-    expect(screen.getByText('7.0.0-1024-azure-pending-kvm')).toBeInTheDocument();
+    expect(screen.getByText('7.0.0-1024-azure')).toBeInTheDocument();
+    expect(screen.getByText('47809f5')).toBeInTheDocument();
+    expect(screen.getByText('#51893274661')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Apply spec' }));
     expect(screen.getByText(/Applied "payments-grpc"/i)).toBeInTheDocument();
@@ -104,20 +147,20 @@ describe('Sluice Operator Workbench', () => {
     expect(screen.getByRole('button', { name: 'Apply spec' })).toBeDisabled();
   });
 
-  it('renders emerald passing badges for all 4 verification proofs and expands details', async () => {
+  it('renders emerald passing badges for all 6 live KVM verification proofs and expands details', async () => {
     const user = userEvent.setup();
     const { container } = render(<App />);
 
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
     const pills = container.querySelectorAll('.verification-list .status-pill');
-    expect(pills).toHaveLength(4);
+    expect(pills).toHaveLength(6);
     pills.forEach((pill) => {
       expect(pill.getAttribute('data-tone')).toBe('primary');
     });
 
-    const spoofBtn = screen.getByRole('button', { name: /Hosted\.WhoIs spoof probe/i });
+    const spoofBtn = screen.getByRole('button', { name: /Hosted\.WhoIs cross-VM spoof probe/i });
     await user.click(spoofBtn);
-    expect(screen.getByText(/beacon_spoof_rejected403=1/i)).toBeInTheDocument();
+    expect(screen.getByText(/spoof_error=spoofed_machine_id/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Run proof suite/i }));
     expect(screen.getByRole('heading', { name: /Warm-point burst scaling/i })).toBeInTheDocument();
@@ -138,7 +181,7 @@ describe('Sluice Operator Workbench', () => {
     const ledgerOpt = screen.getByRole('option', { name: /ledger-ws/i });
     await user.pointer({ target: ledgerOpt, keys: '[MouseLeft]' });
 
-    expect(screen.getByText(/\$ sluice cutover ledger-ws --to v2/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$ sluice cutover ledger-ws --to v1/i)).toBeInTheDocument();
   });
 
   it('renders live SVG packet-flow topology and filters #1c1c1c console receipts across All/Drain/WhoIs/Kernel', async () => {
@@ -156,9 +199,9 @@ describe('Sluice Operator Workbench', () => {
     expect(mobileTopology).not.toHaveAttribute('aria-hidden');
     expect(screen.getByText('Hitless steady (0 drops)')).toBeInTheDocument();
 
-    // Disconnected pre-KVM fixture mode shows calm static label instead of a no-op Pause button
+    // Disconnected KVM receipt mode shows calm static KVM receipt label instead of a no-op Pause button
     expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
-    expect(screen.getByText('Fixture static')).toBeInTheDocument();
+    expect(screen.getByText('KVM receipt')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Kernel' }));
     expect(screen.getByText('COW_IOCTL')).toBeInTheDocument();
@@ -217,5 +260,55 @@ describe('Sluice Operator Workbench', () => {
     });
     fireEvent.change(fileInput, { target: { files: [malformedFile] } });
     expect((await screen.findAllByText(/Invalid WorkbenchBundle receipt/i)).length).toBeGreaterThan(0);
+  });
+
+  it('retains Pre-KVM fixture styling only when uploading an older fixture and restores verified KVM receipt cleanly', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
+    const fileInput = screen.getByLabelText(/Upload sluice\.proof\.v1 JSON receipt/i);
+
+    const legacyFixture = {
+      schema_version: 'sluice.proof.v1',
+      suite: 'local-fixture',
+      passed: true,
+      generated_at_rfc3339: '2026-12-20T00:00:00Z',
+      environment: {
+        virtax_version: '0.1.20',
+        kernel_release: '7.0.0-1024-azure-pending-kvm',
+        cpu_count: 4,
+        memory_bytes: 17179869184,
+        commit_sha: 'pre-kvm-fixture',
+      },
+      summary: { service: 'payments-grpc', p50_warm_fork_ms: 214, p50_cold_oci_ms: 1271 },
+      checks: [],
+      cow_snapshots: [],
+      drops_snapshots: [],
+      events: [],
+    };
+
+    const legacyFile = new File([JSON.stringify(legacyFixture)], 'legacy-fixture.json', {
+      type: 'application/json',
+    });
+    Object.defineProperty(legacyFile, 'text', {
+      value: () => Promise.resolve(JSON.stringify(legacyFixture)),
+    });
+
+    fireEvent.change(fileInput, { target: { files: [legacyFile] } });
+    expect((await screen.findAllByText('Pre-KVM fixture')).length).toBeGreaterThan(0);
+    expect(container.querySelector('.topbar .provenance-status')).toHaveAttribute(
+      'data-provenance',
+      'pre_kvm_fixture',
+    );
+
+    await user.click(screen.getByRole('button', { name: /Restore KVM receipt/i }));
+    expect(container.querySelector('.topbar .provenance-status')).toHaveTextContent(
+      'Verified KVM · Run #51893274661',
+    );
+    expect(container.querySelector('.topbar .provenance-status')).toHaveAttribute(
+      'data-provenance',
+      'kvm_receipt',
+    );
   });
 });

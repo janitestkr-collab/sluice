@@ -28,6 +28,7 @@
     font-family: var(--font-body);
     font-size: var(--text-body);
     font-weight: 400;
+    font-variant-numeric: tabular-nums;
   }
 
   ::selection {
@@ -108,7 +109,7 @@
     outline-offset: 2px;
   }
 
-  .console-surface :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  .console-surface :where(a, button, input, select, textarea, [tabindex], ol, ul, pre):focus-visible {
     outline: 2px solid var(--color-focus-dark);
     outline-offset: 2px;
   }
