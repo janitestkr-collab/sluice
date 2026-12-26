@@ -1080,17 +1080,19 @@ async fn concurrent_three_service_heterogeneous_batch_cutover_zero_drops_and_iso
 
     // 2. Start an active h2c gRPC bidirectional stream spanning the cutover.
     let grpc_driver = tokio::spawn(async move {
-        let mut client = EchoClient::connect(format!("http://{proxy_addr}"))
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{proxy_addr}"))
+            .expect("valid proxy endpoint")
+            .origin("http://grpc.internal".parse().expect("valid gRPC origin"))
+            .connect()
             .await
             .expect("connect h2c proxy for grpc");
+        let mut client = EchoClient::new(channel);
         let outbound = tokio_stream::iter((1u64..=6).map(|seq| EchoMessage {
             seq,
             payload: format!("grpc-frame-{seq}"),
             delay_ms: 25,
         }));
-        let mut req = tonic::Request::new(outbound);
-        req.metadata_mut()
-            .insert("host", "grpc.internal".parse().unwrap());
+        let req = tonic::Request::new(outbound);
         let mut stream = client
             .bidi_echo(req)
             .await
