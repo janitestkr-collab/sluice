@@ -19,10 +19,12 @@ pub mod store;
 pub mod telemetry;
 
 pub use api::{
-    DEFAULT_API_LISTEN_ADDR, HealthResponse, MAX_CUTOVER_BATCH_BODY_BYTES,
+    API_HEADER_READ_TIMEOUT, API_MAX_HEADERS, ApiServerConfig, DEFAULT_API_LISTEN_ADDR,
+    HealthResponse, MAX_API_BODY_BYTES, MAX_API_CONCURRENT_CONNECTIONS,
+    MAX_CONCURRENT_SSE_STREAMS, MAX_CUTOVER_BATCH_BODY_BYTES,
     MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS, MAX_IN_FLIGHT_METRICS_REQUESTS, RunningApiServer,
     build_router, build_router_with_origins, is_loopback_origin, start_api_server,
-    start_api_server_with_origins,
+    start_api_server_with_config, start_api_server_with_origins,
 };
 pub use backend::{
     BackendMetrics, ClusterEvent, ClusterVersionInfo, CreateMachineSpec, FS_WRITE_CHUNK_BYTES,
@@ -30,7 +32,7 @@ pub use backend::{
     LABEL_MANAGED, LABEL_ORIGIN_POINT, LABEL_REVISION, LABEL_ROLE, LABEL_SERVICE, MachineSource,
     PoolUsage, VirtaxControlBackend, extract_boot_disk_id, extract_overlay_ip, is_machine_settled,
     stop_and_remove_machine_settled, stop_grace_ms_to_secs, to_virtax_egress,
-    wait_for_machine_phase,
+    try_to_virtax_egress, wait_for_machine_phase,
 };
 pub use error::CtrlError;
 pub use events::EventBus;

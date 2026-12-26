@@ -452,59 +452,106 @@ fn build_inside_oci(
     }
 }
 
-/// Converts a Sluice `EgressPolicy` into a Virtax protobuf `Egress` configuration.
+/// Converts a Sluice `EgressPolicy` into a Virtax protobuf `Egress` configuration, validating
+/// rule protocols, CIDRs, and port ranges before encoding.
 ///
-/// Virtax eBPF treats `Egress::Rules([])` as default-ALLOW; deny-all MUST be `Everything(false)`,
-/// and wildcard ports (`0..=0`) MUST be encoded as an empty `ports` vector (not `Port(0)`).
-pub fn to_virtax_egress(policy: &EgressPolicy) -> Egress {
+/// Virtax eBPF treats `Egress::Rules([])` as default-ALLOW; deny-all and empty `Rules` MUST
+/// fail closed as `Everything(false)`, and wildcard ports (`0..=0`) MUST be encoded as an empty
+/// `ports` vector (not `Port(0)`). Unknown protocol strings or invalid CIDRs are rejected with
+/// `CtrlError::InvalidArgument` rather than silently widening to all IP protocols.
+pub fn try_to_virtax_egress(policy: &EgressPolicy) -> Result<Egress, CtrlError> {
     match policy {
-        EgressPolicy::All => Egress {
+        EgressPolicy::All => Ok(Egress {
             egress: Some(egress::Egress::Everything(true)),
-        },
-        EgressPolicy::None => Egress {
+        }),
+        EgressPolicy::None => Ok(Egress {
             egress: Some(egress::Egress::Everything(false)),
-        },
+        }),
         EgressPolicy::Rules { rules } => {
-            let mapped = rules
-                .iter()
-                .map(|r| {
-                    let action = if r.allow {
-                        rule::Action::Allow as i32
-                    } else {
-                        rule::Action::Deny as i32
-                    };
-                    let protocol = match r.protocol.to_ascii_lowercase().as_str() {
-                        "tcp" => Some(rule::Protocol::Tcp as i32),
-                        "udp" => Some(rule::Protocol::Udp as i32),
-                        "icmp" => Some(rule::Protocol::Icmp as i32),
-                        _ => None,
-                    };
-                    let ports = if r.port_start == 0 && r.port_end == 0 {
-                        Vec::new()
-                    } else if r.port_start == r.port_end {
-                        vec![PortOrRange {
-                            port_or_range: Some(port_or_range::PortOrRange::Port(u32::from(
-                                r.port_start,
-                            ))),
-                        }]
-                    } else {
-                        vec![PortOrRange {
-                            port_or_range: Some(port_or_range::PortOrRange::Ports(PortRange {
-                                from: u32::from(r.port_start),
-                                to: u32::from(r.port_end),
-                            })),
-                        }]
-                    };
-                    Rule {
-                        action,
-                        to: r.cidr.clone(),
-                        protocol,
-                        ports,
+            if rules.is_empty() {
+                return Ok(Egress {
+                    egress: Some(egress::Egress::Everything(false)),
+                });
+            }
+            let mut mapped = Vec::with_capacity(rules.len());
+            for r in rules {
+                if !sluice_proto::is_valid_cidr(&r.cidr) {
+                    return Err(CtrlError::InvalidArgument(format!(
+                        "invalid egress rule CIDR {:?} (expected valid IPv4 or IPv6 addr/prefix_len)",
+                        r.cidr
+                    )));
+                }
+                let protocol = match r.protocol.to_ascii_lowercase().as_str() {
+                    "" | "any" => None,
+                    "tcp" => Some(rule::Protocol::Tcp as i32),
+                    "udp" => Some(rule::Protocol::Udp as i32),
+                    "icmp" => Some(rule::Protocol::Icmp as i32),
+                    _ => {
+                        return Err(CtrlError::InvalidArgument(format!(
+                            "unsupported egress rule protocol {:?} (expected one of \"\", \"any\", \"tcp\", \"udp\", \"icmp\")",
+                            r.protocol
+                        )));
                     }
-                })
-                .collect();
-            Egress {
+                };
+                let all_ports = r.port_start == 0 && r.port_end == 0;
+                let valid_range =
+                    r.port_start > 0 && r.port_end > 0 && r.port_start <= r.port_end;
+                if !all_ports && !valid_range {
+                    return Err(CtrlError::InvalidArgument(format!(
+                        "invalid egress rule port range {}..={}",
+                        r.port_start, r.port_end
+                    )));
+                }
+                let action = if r.allow {
+                    rule::Action::Allow as i32
+                } else {
+                    rule::Action::Deny as i32
+                };
+                let ports = if all_ports {
+                    Vec::new()
+                } else if r.port_start == r.port_end {
+                    vec![PortOrRange {
+                        port_or_range: Some(port_or_range::PortOrRange::Port(u32::from(
+                            r.port_start,
+                        ))),
+                    }]
+                } else {
+                    vec![PortOrRange {
+                        port_or_range: Some(port_or_range::PortOrRange::Ports(PortRange {
+                            from: u32::from(r.port_start),
+                            to: u32::from(r.port_end),
+                        })),
+                    }]
+                };
+                mapped.push(Rule {
+                    action,
+                    to: r.cidr.clone(),
+                    protocol,
+                    ports,
+                });
+            }
+            Ok(Egress {
                 egress: Some(egress::Egress::Rules(Rules { rules: mapped })),
+            })
+        }
+    }
+}
+
+/// Converts a Sluice `EgressPolicy` into a Virtax protobuf `Egress` configuration, failing closed
+/// to `Everything(false)` on empty `Rules` or any invalid rule protocol/CIDR/port range.
+///
+/// Production machine creation calls [`try_to_virtax_egress`] to return an explicit
+/// `CtrlError::InvalidArgument` on invalid rules.
+pub fn to_virtax_egress(policy: &EgressPolicy) -> Egress {
+    match try_to_virtax_egress(policy) {
+        Ok(egress) => egress,
+        Err(err) => {
+            tracing::error!(
+                %err,
+                "invalid egress policy passed to to_virtax_egress; failing closed to Everything(false)"
+            );
+            Egress {
+                egress: Some(egress::Egress::Everything(false)),
             }
         }
     }
@@ -843,12 +890,17 @@ impl VirtaxControlBackend for GrpcVirtaxBackend {
             ),
         };
 
+        let egress = match try_to_virtax_egress(&spec.egress) {
+            Ok(egress) => egress,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
+
         let net_device = Device {
             kind: Some(device::Kind::Net(NetDevice {
                 name: "eth0".to_owned(),
                 network: spec.network_id,
                 address: None,
-                egress: Some(to_virtax_egress(&spec.egress)),
+                egress: Some(egress),
                 names: Vec::new(),
                 scope: None,
             })),
@@ -1626,6 +1678,10 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
     }
 
     fn create_machine(&self, spec: CreateMachineSpec) -> BoxFuture<'_, Result<Placed, CtrlError>> {
+        let egress = match try_to_virtax_egress(&spec.egress) {
+            Ok(egress) => egress,
+            Err(err) => return ready_err(err),
+        };
         let state_arc = Arc::clone(&self.state);
         let res = {
             let mut st = self.lock();
@@ -1700,7 +1756,7 @@ impl VirtaxControlBackend for InMemoryVirtaxBackend {
                     name: "eth0".to_owned(),
                     network: spec.network_id,
                     address: ip_opt,
-                    egress: Some(to_virtax_egress(&spec.egress)),
+                    egress: Some(egress),
                     names: Vec::new(),
                     scope: None,
                 })),

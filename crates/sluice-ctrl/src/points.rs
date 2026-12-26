@@ -827,6 +827,13 @@ impl DiskBank {
             });
         };
 
+        if target_size > sluice_proto::MAX_DISK_BANK_SIZE {
+            return Err(CtrlError::InvalidArgument(format!(
+                "disk_bank_size ({target_size}) exceeds maximum allowed ({})",
+                sluice_proto::MAX_DISK_BANK_SIZE
+            )));
+        }
+
         let existing = self.available_for(service, &point.id);
         let needed = target_size.saturating_sub(existing);
         let mut created = Vec::with_capacity(needed);

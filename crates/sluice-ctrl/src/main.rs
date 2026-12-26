@@ -114,6 +114,42 @@ struct SluicedArgs {
     otlp_endpoint: Option<String>,
 }
 
+fn validate_startup_security(args: &SluicedArgs) -> Result<Option<String>, String> {
+    if args.allow_unauthenticated && !args.api_listen.ip().is_loopback() {
+        return Err(format!(
+            "refusing --allow-unauthenticated on non-loopback --api-listen ({}): unauthenticated operator API is restricted to loopback addresses (127.0.0.0/8 or ::1)",
+            args.api_listen
+        ));
+    }
+
+    let api_token = args
+        .api_token
+        .clone()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    if api_token.is_none() && !args.allow_unauthenticated {
+        return Err(
+            "refusing to start unauthenticated operator API: set --api-token / SLUICE_API_TOKEN or pass --allow-unauthenticated explicitly for local development".to_owned(),
+        );
+    }
+
+    if let Some(loopback_addr) = args.beacon_loopback {
+        if !loopback_addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing non-loopback --beacon-loopback ({loopback_addr}): HMAC loopback beacon listener must bind a loopback address (127.0.0.0/8 or ::1)"
+            ));
+        }
+        if args.beacon_secret.as_deref().is_none_or(str::is_empty) {
+            return Err(
+                "--beacon-secret / SLUICE_BEACON_SECRET is required when --beacon-loopback is set"
+                    .to_owned(),
+            );
+        }
+    }
+
+    Ok(api_token)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -124,17 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = SluicedArgs::parse();
-
-    let api_token = args
-        .api_token
-        .clone()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
-    if api_token.is_none() && !args.allow_unauthenticated {
-        return Err(
-            "refusing to start unauthenticated operator API: set --api-token / SLUICE_API_TOKEN or pass --allow-unauthenticated explicitly for local development".into(),
-        );
-    }
+    let api_token = validate_startup_security(&args)?;
 
     let store = if args.db_path.as_os_str() == ":memory:" {
         Arc::new(StateStore::open_in_memory()?)
@@ -252,6 +278,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(loopback_addr) = args.beacon_loopback {
+        if !loopback_addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing non-loopback --beacon-loopback ({loopback_addr}): HMAC loopback beacon listener must bind a loopback address"
+            )
+            .into());
+        }
         let secret = args.beacon_secret.as_deref().ok_or(
             "--beacon-secret / SLUICE_BEACON_SECRET is required when --beacon-loopback is set",
         )?;
@@ -289,4 +321,94 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(argv: &[&str]) -> SluicedArgs {
+        SluicedArgs::try_parse_from(argv).expect("valid CLI args")
+    }
+
+    #[test]
+    fn allow_unauthenticated_is_rejected_on_non_loopback_api_listen() {
+        for addr in ["0.0.0.0:9480", "[::]:9480", "192.168.1.10:9480"] {
+            let args = parse_args(&[
+                "sluiced",
+                "--in-memory",
+                "--allow-unauthenticated",
+                "--api-listen",
+                addr,
+            ]);
+            let err = validate_startup_security(&args)
+                .expect_err("non-loopback --allow-unauthenticated must fail");
+            assert!(
+                err.contains("non-loopback") && err.contains("--allow-unauthenticated"),
+                "unexpected error for {addr}: {err}"
+            );
+        }
+
+        // Loopback --allow-unauthenticated passes.
+        for addr in ["127.0.0.1:9480", "[::1]:9480"] {
+            let args = parse_args(&[
+                "sluiced",
+                "--in-memory",
+                "--allow-unauthenticated",
+                "--api-listen",
+                addr,
+            ]);
+            assert_eq!(validate_startup_security(&args), Ok(None));
+        }
+
+        // Authenticated non-loopback API bind passes.
+        let authed = parse_args(&[
+            "sluiced",
+            "--in-memory",
+            "--api-token",
+            "strong-operator-token",
+            "--api-listen",
+            "0.0.0.0:9480",
+        ]);
+        assert_eq!(
+            validate_startup_security(&authed),
+            Ok(Some("strong-operator-token".to_owned()))
+        );
+    }
+
+    #[test]
+    fn non_loopback_beacon_loopback_bind_is_rejected() {
+        for addr in ["0.0.0.0:9481", "[::]:9481", "10.0.0.5:9481"] {
+            let args = parse_args(&[
+                "sluiced",
+                "--in-memory",
+                "--api-token",
+                "strong-operator-token",
+                "--beacon-loopback",
+                addr,
+                "--beacon-secret",
+                "0123456789abcdef0123456789abcdef",
+            ]);
+            let err = validate_startup_security(&args)
+                .expect_err("non-loopback --beacon-loopback must fail");
+            assert!(
+                err.contains("non-loopback") && err.contains("--beacon-loopback"),
+                "unexpected error for {addr}: {err}"
+            );
+        }
+
+        for addr in ["127.0.0.1:9481", "[::1]:9481"] {
+            let args = parse_args(&[
+                "sluiced",
+                "--in-memory",
+                "--api-token",
+                "strong-operator-token",
+                "--beacon-loopback",
+                addr,
+                "--beacon-secret",
+                "0123456789abcdef0123456789abcdef",
+            ]);
+            assert!(validate_startup_security(&args).is_ok());
+        }
+    }
 }

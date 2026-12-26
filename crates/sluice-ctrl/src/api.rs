@@ -12,12 +12,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use sluice_proto::ServiceSpec;
+use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::AbortHandle;
+use tower::ServiceExt as _;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::error::CtrlError;
@@ -27,9 +33,33 @@ use crate::orchestrator::{
 };
 
 pub const DEFAULT_API_LISTEN_ADDR: &str = "127.0.0.1:9480";
-pub const MAX_CUTOVER_BATCH_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_API_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_CUTOVER_BATCH_BODY_BYTES: usize = MAX_API_BODY_BYTES;
 pub const MAX_IN_FLIGHT_METRICS_REQUESTS: usize = 8;
 pub const MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS: usize = 4;
+pub const MAX_CONCURRENT_SSE_STREAMS: usize = 64;
+pub const MAX_API_CONCURRENT_CONNECTIONS: usize = 256;
+pub const API_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const API_MAX_HEADERS: usize = 100;
+
+#[derive(Debug, Clone)]
+pub struct ApiServerConfig {
+    pub extra_allowed_origins: Vec<String>,
+    pub max_connections: usize,
+    pub header_read_timeout: Duration,
+    pub max_headers: usize,
+}
+
+impl Default for ApiServerConfig {
+    fn default() -> Self {
+        Self {
+            extra_allowed_origins: Vec::new(),
+            max_connections: MAX_API_CONCURRENT_CONNECTIONS,
+            header_read_timeout: API_HEADER_READ_TIMEOUT,
+            max_headers: API_MAX_HEADERS,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -37,6 +67,7 @@ pub struct ApiState {
     pub bearer_token: Option<String>,
     pub metrics_in_flight: Arc<Semaphore>,
     pub cutover_batch_in_flight: Arc<Semaphore>,
+    pub sse_streams_in_flight: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,14 +117,11 @@ pub fn is_loopback_origin(origin: &str) -> bool {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    // Hash both inputs with SHA-256 to fixed 32-byte digests (eliminating length timing leaks)
+    // and compare using subtle's constant-time equality primitive.
+    let digest_a = Sha256::digest(a);
+    let digest_b = Sha256::digest(b);
+    bool::from(digest_a.as_slice().ct_eq(digest_b.as_slice()))
 }
 
 #[allow(clippy::result_large_err)]
@@ -177,6 +205,7 @@ pub fn build_router_with_origins(
         bearer_token: bearer_token.filter(|t| !t.trim().is_empty()),
         metrics_in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_METRICS_REQUESTS)),
         cutover_batch_in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BATCH_CUTOVER_REQUESTS)),
+        sse_streams_in_flight: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
     };
 
     let explicit_origins: Arc<Vec<String>> = Arc::new(
@@ -213,18 +242,14 @@ pub fn build_router_with_origins(
             HeaderName::from_static("last-event-id"),
         ]);
 
+    // Layer order (outer -> inner):
+    // 1. CorsLayer: serves CORS preflight OPTIONS directly and decorates responses (including 401).
+    // 2. require_auth_middleware: fails closed with 401 BEFORE body buffering or Axum extractors.
+    // 3. DefaultBodyLimit::max(256 KiB): bounds request payloads on every route after auth passes.
     Router::new()
         .route("/metrics", get(get_metrics))
         .route("/v1/health", get(get_health))
-        .route(
-            "/v1/cutover-batch",
-            post(post_cutover_batch)
-                .layer(DefaultBodyLimit::max(MAX_CUTOVER_BATCH_BODY_BYTES))
-                .layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    require_auth_middleware,
-                )),
-        )
+        .route("/v1/cutover-batch", post(post_cutover_batch))
         .route("/v1/services", get(list_services))
         .route("/v1/services/{name}", get(get_service).put(put_service))
         .route("/v1/services/{name}/deploy", post(post_deploy))
@@ -238,14 +263,16 @@ pub fn build_router_with_origins(
         .route("/v1/telemetry/drops", get(get_telemetry_drops))
         .route("/v1/events", get(get_events))
         .route("/v1/stream", get(get_event_stream))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ))
         .layer(cors)
         .with_state(state)
 }
 
 async fn get_metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     let Ok(in_flight_permit) = Arc::clone(&state.metrics_in_flight).try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -284,12 +311,8 @@ async fn get_metrics(State(state): State<ApiState>, headers: HeaderMap) -> Respo
 
 async fn post_cutover_batch(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Json(req): Json<CutoverBatchRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     let Ok(_in_flight_permit) = Arc::clone(&state.cutover_batch_in_flight).try_acquire_owned()
     else {
         return (
@@ -305,10 +328,7 @@ async fn post_cutover_batch(
     }
 }
 
-async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn get_health(State(state): State<ApiState>) -> Response {
     let virtax_version = state.orchestrator.cluster_version_string().await;
     let payload = HealthResponse {
         ok: true,
@@ -320,22 +340,12 @@ async fn get_health(State(state): State<ApiState>, headers: HeaderMap) -> Respon
     (StatusCode::OK, Json(payload)).into_response()
 }
 
-async fn list_services(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn list_services(State(state): State<ApiState>) -> Response {
     let services = state.orchestrator.list_services();
     (StatusCode::OK, Json(json!({ "services": services }))).into_response()
 }
 
-async fn get_service(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn get_service(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
     match state.orchestrator.service_status(&name) {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -344,13 +354,9 @@ async fn get_service(
 
 async fn put_service(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(spec): Json<ServiceSpec>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     if spec.name != name {
         return ctrl_error_response(CtrlError::ServiceNameMismatch {
             path_name: name,
@@ -365,13 +371,9 @@ async fn put_service(
 
 async fn post_deploy(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<DeployRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     match state.orchestrator.deploy_revision(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -380,13 +382,9 @@ async fn post_deploy(
 
 async fn post_cutover(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<CutoverRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     match state.orchestrator.cutover(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -395,13 +393,9 @@ async fn post_cutover(
 
 async fn post_canary(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<CanaryRequest>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     match state.orchestrator.set_canary(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -410,13 +404,9 @@ async fn post_canary(
 
 async fn post_rollback(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     body: Option<Json<RollbackRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     let req = body.map(|Json(r)| r).unwrap_or_default();
     match state.orchestrator.rollback(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -424,14 +414,7 @@ async fn post_rollback(
     }
 }
 
-async fn post_hibernate(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn post_hibernate(State(state): State<ApiState>, Path(name): Path<String>) -> Response {
     match state.orchestrator.hibernate_service(&name).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => ctrl_error_response(err),
@@ -440,13 +423,9 @@ async fn post_hibernate(
 
 async fn post_burst(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     body: Option<Json<BurstRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     let req = body.map(|Json(r)| r).unwrap_or_default();
     match state.orchestrator.burst_scale_out(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -456,13 +435,9 @@ async fn post_burst(
 
 async fn post_verify_point(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(name): Path<String>,
     body: Option<Json<VerifyPointRequest>>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
     let req = body.map(|Json(r)| r).unwrap_or_default();
     match state.orchestrator.verify_point(&name, req).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -470,34 +445,21 @@ async fn post_verify_point(
     }
 }
 
-async fn get_telemetry_cow(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn get_telemetry_cow(State(state): State<ApiState>) -> Response {
     match state.orchestrator.read_cow_telemetry() {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
         Err(err) => ctrl_error_response(err),
     }
 }
 
-async fn get_telemetry_drops(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn get_telemetry_drops(State(state): State<ApiState>) -> Response {
     match state.orchestrator.read_drops_telemetry() {
         Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
         Err(err) => ctrl_error_response(err),
     }
 }
 
-async fn get_events(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+async fn get_events(State(state): State<ApiState>, Query(q): Query<EventsQuery>) -> Response {
     let limit = q.limit.unwrap_or(200);
     let kind_filter = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let result = if q.tail.unwrap_or(false) && q.after.is_none() {
@@ -520,9 +482,14 @@ async fn get_event_stream(
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    if let Err(resp) = verify_auth(state.bearer_token.as_deref(), &headers) {
-        return resp;
-    }
+    let Ok(stream_permit) = Arc::clone(&state.sse_streams_in_flight).try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, "1")],
+            Json(json!({ "error": "too many concurrent /v1/stream SSE connections" })),
+        )
+            .into_response();
+    };
 
     let last_event_id = headers
         .get("last-event-id")
@@ -546,23 +513,30 @@ async fn get_event_stream(
             .map(Ok::<Event, Infallible>)
     }));
 
-    let live_stream = stream::unfold((rx, last_replayed_seq), |(mut rx, mut high_water)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq <= high_water {
-                        continue;
+    // Keep `stream_permit` owned inside the unfold state for the entire SSE stream lifetime.
+    let live_stream = stream::unfold(
+        (rx, last_replayed_seq, stream_permit),
+        |(mut rx, mut high_water, permit)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.seq <= high_water {
+                            continue;
+                        }
+                        high_water = ev.seq;
+                        if let Ok(sse_ev) = Event::default().id(ev.seq.to_string()).json_data(&ev) {
+                            return Some((
+                                Ok::<Event, Infallible>(sse_ev),
+                                (rx, high_water, permit),
+                            ));
+                        }
                     }
-                    high_water = ev.seq;
-                    if let Ok(sse_ev) = Event::default().id(ev.seq.to_string()).json_data(&ev) {
-                        return Some((Ok::<Event, Infallible>(sse_ev), (rx, high_water)));
-                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
     let combined = futures_util::StreamExt::chain(replay_stream, live_stream);
     Sse::new(combined)
@@ -577,11 +551,13 @@ async fn get_event_stream(
 /// Handle to a running `sluiced` HTTP REST + SSE API server.
 pub struct RunningApiServer {
     local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
     task: AbortHandle,
 }
 
 impl Drop for RunningApiServer {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
     }
 }
@@ -592,6 +568,7 @@ impl RunningApiServer {
     }
 
     pub fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
     }
 }
@@ -601,7 +578,13 @@ pub async fn start_api_server(
     orchestrator: Arc<Orchestrator>,
     bearer_token: Option<String>,
 ) -> Result<RunningApiServer, CtrlError> {
-    start_api_server_with_origins(listen_addr, orchestrator, bearer_token, Vec::new()).await
+    start_api_server_with_config(
+        listen_addr,
+        orchestrator,
+        bearer_token,
+        ApiServerConfig::default(),
+    )
+    .await
 }
 
 pub async fn start_api_server_with_origins(
@@ -610,12 +593,125 @@ pub async fn start_api_server_with_origins(
     bearer_token: Option<String>,
     extra_allowed_origins: Vec<String>,
 ) -> Result<RunningApiServer, CtrlError> {
+    start_api_server_with_config(
+        listen_addr,
+        orchestrator,
+        bearer_token,
+        ApiServerConfig {
+            extra_allowed_origins,
+            ..ApiServerConfig::default()
+        },
+    )
+    .await
+}
+
+pub async fn start_api_server_with_config(
+    listen_addr: SocketAddr,
+    orchestrator: Arc<Orchestrator>,
+    bearer_token: Option<String>,
+    config: ApiServerConfig,
+) -> Result<RunningApiServer, CtrlError> {
     let listener = TcpListener::bind(listen_addr).await?;
     let local_addr = listener.local_addr()?;
-    let router = build_router_with_origins(orchestrator, bearer_token, extra_allowed_origins);
+    let router = build_router_with_origins(orchestrator, bearer_token, config.extra_allowed_origins);
+    let max_connections = config.max_connections.max(1);
+    let conn_sem = Arc::new(Semaphore::new(max_connections));
+    let header_read_timeout = config.header_read_timeout;
+    let max_headers = config.max_headers.max(1);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        loop {
+            let (stream, peer) = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(%err, "API listener accept error; backing off");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                tracing::warn!(
+                    %peer,
+                    max_connections,
+                    "API connection cap reached; rejecting connection"
+                );
+                drop(stream);
+                continue;
+            };
+
+            let _ = stream.set_nodelay(true);
+            let router = router.clone();
+            let mut conn_shutdown_rx = shutdown_rx.clone();
+
+            tokio::spawn(async move {
+                let _conn_permit = conn_permit;
+                if *conn_shutdown_rx.borrow() {
+                    return;
+                }
+                let service = service_fn(move |req: http::Request<Incoming>| {
+                    let router = router.clone();
+                    async move {
+                        let req = req.map(axum::body::Body::new);
+                        router.oneshot(req).await
+                    }
+                });
+                let mut builder = hyper::server::conn::http1::Builder::new();
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout)
+                    .max_headers(max_headers);
+                let conn = builder.serve_connection(TokioIo::new(stream), service);
+                tokio::pin!(conn);
+
+                tokio::select! {
+                    biased;
+                    _ = conn_shutdown_rx.changed() => {
+                        if *conn_shutdown_rx.borrow() {
+                            conn.as_mut().graceful_shutdown();
+                        }
+                    }
+                    res = &mut conn => {
+                        if let Err(err) = res {
+                            tracing::debug!(%peer, %err, "API HTTP/1.1 connection closed");
+                        }
+                    }
+                }
+            });
+        }
     })
     .abort_handle();
-    Ok(RunningApiServer { local_addr, task })
+
+    Ok(RunningApiServer {
+        local_addr,
+        shutdown_tx,
+        task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_compares_via_sha256_and_subtle_without_length_short_circuit() {
+        assert!(constant_time_eq(b"operator-secret-token", b"operator-secret-token"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"operator-secret-token", b"operator-secret-tokeN"));
+        assert!(!constant_time_eq(b"operator-secret-token", b"operator-secret"));
+        assert!(!constant_time_eq(b"short", b"a-much-longer-secret-value"));
+        assert!(!constant_time_eq(b"", b"non-empty"));
+    }
 }

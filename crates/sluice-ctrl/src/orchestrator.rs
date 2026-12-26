@@ -801,6 +801,11 @@ impl Orchestrator {
         addr: SocketAddr,
         auth: HmacBeaconAuth,
     ) -> Result<SocketAddr, CtrlError> {
+        if !addr.ip().is_loopback() {
+            return Err(CtrlError::InvalidArgument(format!(
+                "loopback beacon listener must bind a loopback address (got {addr})"
+            )));
+        }
         let (server, mut rx) = LoopbackBeaconServer::bind(addr, auth, DEFAULT_MAX_CLOCK_SKEW_MS)
             .await
             .map_err(|e| CtrlError::Io(std::io::Error::other(e.to_string())))?;
@@ -2091,7 +2096,15 @@ impl Orchestrator {
             })
             .unwrap_or_default();
 
-        let count = count.max(1);
+        let max_allowed = spec
+            .scale
+            .max_replicas
+            .min(sluice_proto::MAX_SCALE_REPLICAS);
+        if count == 0 || count > max_allowed {
+            return Err(CtrlError::InvalidArgument(format!(
+                "replicas ({count}) must be between 1 and max_replicas ({max_allowed})"
+            )));
+        }
         let mut created = Vec::with_capacity(count as usize);
 
         for idx in 0..count {
@@ -2303,7 +2316,16 @@ impl Orchestrator {
             rt.spec.clone()
         };
 
-        let replica_count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+        let replica_count = match req.replicas {
+            Some(n) if n == 0 || n > spec.scale.max_replicas => {
+                return Err(CtrlError::InvalidArgument(format!(
+                    "replicas ({n}) must be between 1 and max_replicas ({})",
+                    spec.scale.max_replicas
+                )));
+            }
+            Some(n) => n,
+            None => spec.scale.min_replicas.max(1).min(spec.scale.max_replicas),
+        };
         let created = self
             .provision_revision_replicas(ProvisionRequest {
                 service_name,
@@ -2402,6 +2424,15 @@ impl Orchestrator {
             (rt.spec.clone(), active, quiesced)
         };
 
+        if let Some(requested) = req.replicas
+            && (requested == 0 || requested > spec.scale.max_replicas)
+        {
+            return Err(CtrlError::InvalidArgument(format!(
+                "replicas ({requested}) must be between 1 and max_replicas ({})",
+                spec.scale.max_replicas
+            )));
+        }
+
         let target_replicas = if !existing_active.is_empty() && req.replicas.is_none() {
             existing_active
         } else if !existing_quiesced.is_empty() && req.replicas.is_none() {
@@ -2423,7 +2454,9 @@ impl Orchestrator {
             if !reactivated.is_empty() {
                 reactivated
             } else {
-                let count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+                let count = req
+                    .replicas
+                    .unwrap_or_else(|| spec.scale.min_replicas.max(1).min(spec.scale.max_replicas));
                 self.provision_revision_replicas(ProvisionRequest {
                     service_name,
                     revision: &req.to_revision,
@@ -2442,7 +2475,9 @@ impl Orchestrator {
                 .await?
             }
         } else {
-            let count = req.replicas.unwrap_or_else(|| spec.scale.min_replicas.max(1));
+            let count = req
+                .replicas
+                .unwrap_or_else(|| spec.scale.min_replicas.max(1).min(spec.scale.max_replicas));
             self.provision_revision_replicas(ProvisionRequest {
                 service_name,
                 revision: &req.to_revision,
@@ -2883,20 +2918,31 @@ impl Orchestrator {
         let svc_lock = self.existing_service_lock(service_name)?;
         let _svc_guard = svc_lock.lock().await;
 
-        let existing_canary: Vec<Arc<ReplicaState>> = {
+        let (spec, existing_canary): (ServiceSpec, Vec<Arc<ReplicaState>>) = {
             let services = self.lock_services();
             let rt = services
                 .get(service_name)
                 .ok_or_else(|| CtrlError::ServiceNotFound(service_name.to_owned()))?;
-            rt.replicas
+            let existing = rt
+                .replicas
                 .values()
                 .filter(|r| {
                     r.revision_id == req.revision
                         && matches!(r.phase(), ReplicaPhase::Healthy | ReplicaPhase::Warming)
                 })
                 .cloned()
-                .collect()
+                .collect();
+            (rt.spec.clone(), existing)
         };
+
+        if let Some(requested) = req.replicas
+            && (requested == 0 || requested > spec.scale.max_replicas)
+        {
+            return Err(CtrlError::InvalidArgument(format!(
+                "replicas ({requested}) must be between 1 and max_replicas ({})",
+                spec.scale.max_replicas
+            )));
+        }
 
         let canary_replicas = if !existing_canary.is_empty() && req.replicas.is_none() {
             existing_canary
@@ -3499,11 +3545,15 @@ impl Orchestrator {
             )
         };
 
-        let headroom = (spec.scale.max_replicas as usize).saturating_sub(current_count);
+        let max_replicas = spec
+            .scale
+            .max_replicas
+            .min(sluice_proto::MAX_SCALE_REPLICAS);
+        let headroom = (max_replicas as usize).saturating_sub(current_count);
         if headroom == 0 {
             return Err(CtrlError::MaxReplicasReached {
                 service: service_name.to_owned(),
-                max_replicas: spec.scale.max_replicas,
+                max_replicas,
             });
         }
         let requested = req.count.unwrap_or(1).max(1).min(headroom);

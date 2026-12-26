@@ -766,7 +766,7 @@ async fn beacon_loopback_hmac_promotes_warming_to_healthy_and_releases_hold_gate
     // auto_promote_on_running = false: replicas MUST stay Warming until verified beacon arrives.
     let orch = Orchestrator::new(backend.clone(), store, telemetry, fast_config(false));
 
-    let secret = b"sluice-test-hmac-secret".to_vec();
+    let secret = b"sluice-test-hmac-secret-32-bytes!".to_vec();
     let auth = HmacBeaconAuth::new(secret.clone()).unwrap();
     let beacon_addr = orch
         .start_loopback_beacon_listener("127.0.0.1:0".parse().unwrap(), auth.clone())
@@ -804,7 +804,8 @@ async fn beacon_loopback_hmac_promotes_warming_to_healthy_and_releases_hold_gate
         .as_millis() as u64;
 
     // 1. Invalid HMAC signature must be rejected and leave replica Warming.
-    let wrong_auth = HmacBeaconAuth::new(b"wrong-secret".to_vec()).unwrap();
+    let wrong_auth =
+        HmacBeaconAuth::new(b"wrong-beacon-hmac-secret-32-bytes".to_vec()).unwrap();
     let ready_event = BeaconEvent {
         machine_id: mch_id.clone(),
         overlay_ip: Ipv4Addr::LOCALHOST,
