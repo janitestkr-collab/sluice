@@ -153,20 +153,39 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
     const logicalCommittedMiB =
       logicalTotalBytes > 0 ? toMiB(logicalTotalBytes) : base.cow.logicalCommittedMiB;
     const physicalHeldMiB = heldTotalBytes > 0 ? toMiB(heldTotalBytes) : base.cow.physicalHeldMiB;
+    const cowCheck = proof.checks.find(
+      (c) =>
+        isRecord(c.observed) &&
+        (typeof c.observed.physical_savings_pct === 'number' ||
+          typeof c.observed.single_vm_in_memory_delta_mib === 'number'),
+    );
+    const cowObserved = cowCheck && isRecord(cowCheck.observed) ? cowCheck.observed : null;
     const summarySavings =
       typeof proof.summary.physical_savings_pct === 'number'
         ? proof.summary.physical_savings_pct
-        : null;
+        : cowObserved && typeof cowObserved.physical_savings_pct === 'number'
+          ? cowObserved.physical_savings_pct
+          : null;
+    const singleVmInMemoryDeltaMiB =
+      typeof proof.summary.single_vm_in_memory_delta_mib === 'number'
+        ? proof.summary.single_vm_in_memory_delta_mib
+        : cowObserved && typeof cowObserved.single_vm_in_memory_delta_mib === 'number'
+          ? cowObserved.single_vm_in_memory_delta_mib
+          : undefined;
+    const logicalSharedPct =
+      logicalCommittedMiB > 0
+        ? Number(
+            (
+              ((Math.max(0, logicalCommittedMiB - physicalHeldMiB)) / logicalCommittedMiB) *
+              100
+            ).toFixed(1),
+          )
+        : undefined;
     const sharedPct =
       summarySavings !== null
         ? summarySavings
-        : logicalCommittedMiB > 0
-          ? Number(
-              (
-                ((Math.max(0, logicalCommittedMiB - physicalHeldMiB)) / logicalCommittedMiB) *
-                100
-              ).toFixed(1),
-            )
+        : logicalSharedPct !== undefined
+          ? logicalSharedPct
           : base.cow.sharedPct;
 
     cowSection = {
@@ -175,6 +194,8 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
       logicalCommittedMiB,
       physicalHeldMiB,
       sharedPct,
+      ...(logicalSharedPct !== undefined ? { logicalSharedPct } : {}),
+      ...(singleVmInMemoryDeltaMiB !== undefined ? { singleVmInMemoryDeltaMiB } : {}),
       rows: rows.length > 0 ? rows.slice(0, 6) : base.cow.rows,
     };
   }

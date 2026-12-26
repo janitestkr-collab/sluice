@@ -44,6 +44,7 @@
     /* Daylight Hairlines (#dfdfdf Supabase Neutral Ladder) */
     --color-hairline: #dfdfdf;
     --color-hairline-strong: #c7c7c7;
+    --color-field-border: #8a8a8a;
     --color-hairline-cool: #ededed;
     --color-hairline-cool-2: #efefef;
     --color-hairline-cool-3: #d4d4d4;
@@ -205,6 +206,7 @@
       --color-ink-mute-2: #525252;
       --color-hairline: #9a9a9a;
       --color-hairline-strong: #6e6e6e;
+      --color-field-border: #525252;
       --color-hairline-cool: #ababab;
       --color-hairline-night: color-mix(in srgb, var(--color-on-dark) 32%, var(--color-canvas-night));
       --color-hairline-night-strong: color-mix(in srgb, var(--color-on-dark) 46%, var(--color-canvas-night));

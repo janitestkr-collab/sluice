@@ -29,11 +29,13 @@ function compactReplicaMetric(metricText: string, phase: string): string {
   if (phase === 'faulted') return 'RST';
   if (phase === 'hibernated') return '0 MiB';
   if (metricText.startsWith('0 ')) return '0';
+  const cutoversMatch = metricText.match(/^(\d+)\s+cutovers\s+ok$/i);
+  if (cutoversMatch) return `${cutoversMatch[1]} ok`;
   if (metricText.includes('->')) {
     const match = metricText.match(/(\d+)\s*->\s*(\d+)/);
     return match ? `${match[1]}\u2192${match[2]}` : 'drain';
   }
-  const numMatch = metricText.match(/(\d+\s*ms|\d+\/\d+|\d+\.\d+|\d+)/);
+  const numMatch = metricText.match(/(\d+(?:,\d{3})*(?:\.\d+)?\s*ms|\d+\/\d+|\d+\.\d+|\d+)/);
   return numMatch ? numMatch[1] : metricText;
 }
 

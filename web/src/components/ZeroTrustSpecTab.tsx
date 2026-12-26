@@ -601,8 +601,8 @@ export function ZeroTrustSpecTab({
           <div className="evidence-strip-title-group">
             <h2 id="formal-proof-heading">Formal verification and upstream bug proof</h2>
             <span className="evidence-meta mono">
-              sluice-model BFS verifier and standalone Virtax{' '}
-              {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.upstreamVersion} reproducer
+              Run #{LIVE_KVM_EVIDENCE.runId} {'\u00b7'} sluice-model BFS verifier and standalone
+              Virtax {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.upstreamVersion} reproducer
             </span>
           </div>
           <span className="status-pill" data-tone="primary">
@@ -624,18 +624,19 @@ export function ZeroTrustSpecTab({
           </div>
 
           <div className="evidence-cell">
-            <span className="evidence-label">Source and structural mutants</span>
+            <span className="evidence-label">Structural and source mutants</span>
             <span className="evidence-value mono tabular" data-tone="primary">
-              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed}/
-              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total} +{' '}
               {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled}/
-              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal}
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal} killed
             </span>
             <span className="evidence-sub">
-              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed}/
-              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total} source (SM01-SM18) +{' '}
               {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled}/
-              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal} structural killed
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal} structural mutants
+              killed + {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.valid}/
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total} source mutants (SM01-SM18){' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.mode === 'dry_run'
+                ? 'dry-run validated'
+                : 'killed'}
             </span>
           </div>
 

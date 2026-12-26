@@ -476,7 +476,7 @@ export function LiveCutoverTab({
                 </span>
               </div>
               <div className="console-stat">
-                <span className="console-stat-key">CoW shared</span>
+                <span className="console-stat-key">CoW savings</span>
                 <span className="console-stat-val mono tabular">
                   {state.engine === 'stock' ? (
                     '0.0%'
@@ -596,7 +596,8 @@ export function LiveCutoverTab({
           <div className="evidence-strip-title-group">
             <h2 id="ebpf-proof-heading">Kernel eBPF TCX packet proof</h2>
             <span className="evidence-meta mono">
-              {LIVE_KVM_EVIDENCE.ebpfRst.order} across {LIVE_KVM_EVIDENCE.ebpfRst.links} TCX links (
+              Run #{LIVE_KVM_EVIDENCE.runId} {'\u00b7'} {LIVE_KVM_EVIDENCE.ebpfRst.order} across{' '}
+              {LIVE_KVM_EVIDENCE.ebpfRst.links} TCX links (
               {LIVE_KVM_EVIDENCE.ebpfRst.interfaces.join(', ')})
             </span>
           </div>

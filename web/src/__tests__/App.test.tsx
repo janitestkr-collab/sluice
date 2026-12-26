@@ -26,15 +26,31 @@ describe('Sluice Operator Workbench', () => {
       'Verified KVM · Run #51893274661',
     );
 
-    // Tab 1 Kernel eBPF TCX packet proof strip
+    // Tab 1 Kernel eBPF TCX packet proof strip (with Run #51893274661 provenance)
     expect(
       screen.getByRole('heading', { level: 2, name: /Kernel eBPF TCX packet proof/i }),
     ).toBeInTheDocument();
+    expect(container.querySelector('.evidence-strip .evidence-meta')).toHaveTextContent(
+      'Run #51893274661',
+    );
     expect(screen.getByText('Stock kernel TCP RSTs')).toBeInTheDocument();
     expect(screen.getByText('40')).toBeInTheDocument();
     expect(screen.getByText('Sluice kernel TCP RSTs')).toBeInTheDocument();
     expect(screen.getByText('8 links')).toBeInTheDocument();
     expect(screen.getByText('10 rounds')).toBeInTheDocument();
+
+    // Tab 1 console CoW savings label (not CoW shared) and topology ms / ok units (F-3, F-5)
+    const telemetry = screen.getByLabelText('Console telemetry summary');
+    expect(within(telemetry).getByText('CoW savings')).toBeInTheDocument();
+    expect(within(telemetry).queryByText('CoW shared')).not.toBeInTheDocument();
+    const topoSvg = container.querySelector('.topology-diagram')!;
+    const topoTexts = Array.from(topoSvg.querySelectorAll('text')).map((n) => n.textContent?.trim());
+    expect(topoTexts).toContain('50 ok');
+    expect(topoTexts).toContain('176.5 ms');
+    expect(topoTexts).toContain('178.6 ms');
+    expect(topoTexts).not.toContain('176.5');
+    expect(topoTexts).not.toContain('178.6');
+    expect(topoTexts).not.toContain('50');
 
     // Zero internal jargon leaks in rendered DOM
     const bodyText = container.textContent ?? '';
@@ -95,16 +111,19 @@ describe('Sluice Operator Workbench', () => {
     expect(screen.getByText('178.56 ms')).toBeInTheDocument();
     expect(screen.getByText('7.0x')).toBeInTheDocument();
     expect(screen.getByText(/1,255\.4 ms p50/i)).toBeInTheDocument();
-    expect(screen.getByText(/Physical RAM held \(78\.1% CoW savings\)/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Physical RAM held \(78\.1% CoW savings vs 755 MiB unshared\)/i),
+    ).toBeInTheDocument();
     expect(screen.getByText('1,280 MiB')).toBeInTheDocument();
     expect(screen.getByText('165 MiB')).toBeInTheDocument();
     expect(screen.getByText('mch_a175a7e220826efa2b92')).toBeInTheDocument();
     expect(screen.getByText('Ready replicas')).toBeInTheDocument();
 
-    // Tab 2 Unmodified nginx/1.31.11 P6 proof strip
+    // Tab 2 Unmodified nginx/1.31.11 P6 proof strip (with Run #51893274661 provenance)
     expect(
       screen.getByRole('heading', { level: 2, name: /Unmodified nginx\/1\.31\.11 P6 proof/i }),
     ).toBeInTheDocument();
+    expect(screen.getByText(/Run #51893274661 · Official nginx:alpine digest/i)).toBeInTheDocument();
     expect(screen.getByText('199,414')).toBeInTheDocument();
     expect(screen.getByText('40 / 40')).toBeInTheDocument();
     expect(screen.getByText('107.2 MiB')).toBeInTheDocument();
@@ -116,7 +135,7 @@ describe('Sluice Operator Workbench', () => {
       screen.getByRole('heading', { level: 1, name: /Zero-trust connector and ServiceSpec\./i }),
     ).toBeInTheDocument();
 
-    // Tab 3 Formal verification and upstream bug proof strip
+    // Tab 3 Formal verification and upstream bug proof strip (honest dry-run distinction)
     expect(
       screen.getByRole('heading', {
         level: 2,
@@ -124,7 +143,10 @@ describe('Sluice Operator Workbench', () => {
       }),
     ).toBeInTheDocument();
     expect(screen.getByText('189,545')).toBeInTheDocument();
-    expect(screen.getByText('18/18 + 24/24')).toBeInTheDocument();
+    expect(screen.getByText('24/24 killed')).toBeInTheDocument();
+    expect(
+      screen.getByText(/24\/24 structural mutants killed \+ 18\/18 source mutants \(SM01-SM18\) dry-run validated/i),
+    ).toBeInTheDocument();
     expect(screen.getByText('403 spoofed_machine_id')).toBeInTheDocument();
     expect(screen.getByText(/Virtax v0\.1\.20 Keeper\.machine/i)).toBeInTheDocument();
 

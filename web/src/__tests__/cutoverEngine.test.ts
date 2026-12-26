@@ -42,6 +42,12 @@ describe('cutoverEngine', () => {
     expect(afterCut.stockTcpResets).toBe(initial.stockTcpResets + 1);
     expect(afterCut.receipts.some((r) => r.tag === 'TCP_RST')).toBe(true);
     expect(afterCut.cliCommand).toBe('vx port route prt_payments_grpc --to mch_blue_01:net_payments_prod:8080');
+
+    // Switching back from Stock -> Sluice while activeRevision='v1' pairs mch_a175a7e2... with 178.6 ms
+    const backToSluiceV1 = switchRoutingEngine(afterCut, 'sluice', 'payments-grpc');
+    const v1WarmFork = backToSluiceV1.replicas.find((r) => r.isWarmFork);
+    expect(v1WarmFork?.id).toBe('mch_a175a7e220826efa2b92');
+    expect(v1WarmFork?.metricText).toBe('178.6 ms');
   });
 
   it('absorbs 300 RPS burst via warm forks and emits verified CLI commands for canary and hibernate', () => {

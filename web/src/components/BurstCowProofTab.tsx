@@ -86,6 +86,11 @@ export function BurstCowProofTab({
       ? Math.max(0.04, Math.min(1, cow.physicalHeldMiB / cow.logicalCommittedMiB))
       : 0.21;
 
+  const unsharedEquivalentMiB =
+    typeof cow.singleVmInMemoryDeltaMiB === 'number' && cow.singleVmInMemoryDeltaMiB > 0
+      ? cow.replicaCount * cow.singleVmInMemoryDeltaMiB
+      : null;
+
   const copyBlockText = reproduceCli.commands.join('\n');
 
   return (
@@ -341,7 +346,13 @@ export function BurstCowProofTab({
 
             <div className="cow-bar-group">
               <div className="cow-bar-meta">
-                <span>Physical RAM held ({cow.sharedPct.toFixed(1)}% CoW savings)</span>
+                <span>
+                  Physical RAM held ({cow.sharedPct.toFixed(1)}% CoW savings
+                  {unsharedEquivalentMiB
+                    ? ` vs ${unsharedEquivalentMiB.toLocaleString('en-US')} MiB unshared`
+                    : ''}
+                  )
+                </span>
                 <strong className="mono tabular">
                   <RollingNumber
                     value={cow.physicalHeldMiB}
@@ -490,7 +501,8 @@ export function BurstCowProofTab({
               Unmodified {LIVE_KVM_EVIDENCE.p6Nginx.observedServerHeader} P6 proof
             </h2>
             <span className="evidence-meta mono">
-              Official nginx:alpine digest via DirectOverlay (zero custom workload code)
+              Run #{LIVE_KVM_EVIDENCE.runId} {'\u00b7'} Official nginx:alpine digest via
+              DirectOverlay (zero custom workload code)
             </span>
           </div>
           <span className="status-pill" data-tone="primary">
