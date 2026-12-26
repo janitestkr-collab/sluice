@@ -374,3 +374,166 @@ fn vendored_and_sluice_proto_messages_encode_decode_round_trip() {
     let decoded_placed = Placed::decode(placed.encode_to_vec().as_slice()).expect("decode Placed");
     assert_eq!(decoded_placed, placed);
 }
+
+#[test]
+fn service_spec_validation_enforces_security_bounds_name_and_egress_strictness() {
+    use sluice_proto::{
+        MAX_CONCURRENT_FORKS_CAP, MAX_DISK_BANK_SIZE, MAX_HELD_REQUESTS_CAP, MAX_SCALE_REPLICAS,
+        MAX_SERVICE_NAME_LEN,
+    };
+
+    // Valid name boundaries: 1 char, 63 chars, mixed [a-zA-Z0-9._-].
+    for valid_name in [
+        "a".to_owned(),
+        "Svc_01.prod-eu".to_owned(),
+        "a".repeat(MAX_SERVICE_NAME_LEN),
+    ] {
+        let mut spec = sample_service_spec();
+        spec.name = valid_name;
+        spec.validate().expect("valid service name must pass");
+    }
+
+    // Invalid names: >63 chars, bad leading char, path traversal, whitespace, non-ASCII.
+    for bad_name in [
+        "a".repeat(MAX_SERVICE_NAME_LEN + 1),
+        "-leading-dash".to_owned(),
+        ".leading-dot".to_owned(),
+        "_leading-underscore".to_owned(),
+        "../escape".to_owned(),
+        "svc/path".to_owned(),
+        "svc space".to_owned(),
+        "svc\nnewline".to_owned(),
+        "svc-café".to_owned(),
+    ] {
+        let mut spec = sample_service_spec();
+        spec.name = bad_name.clone();
+        assert_eq!(spec.validate(), Err(SpecError::InvalidName(bad_name)));
+    }
+
+    // Scale policy upper caps (exact boundary passes, +1 and MAX fail).
+    let mut at_cap = sample_service_spec();
+    at_cap.scale.max_replicas = MAX_SCALE_REPLICAS;
+    at_cap.scale.disk_bank_size = MAX_DISK_BANK_SIZE;
+    at_cap.scale.max_held_requests = MAX_HELD_REQUESTS_CAP;
+    at_cap.scale.max_concurrent_forks = MAX_CONCURRENT_FORKS_CAP;
+    at_cap.validate().expect("exact caps must pass");
+
+    let mut bad = sample_service_spec();
+    bad.scale.max_replicas = MAX_SCALE_REPLICAS + 1;
+    assert_eq!(
+        bad.validate(),
+        Err(SpecError::MaxReplicasExceeded {
+            max_replicas: MAX_SCALE_REPLICAS + 1,
+            limit: MAX_SCALE_REPLICAS,
+        })
+    );
+
+    let mut bad = sample_service_spec();
+    bad.scale.disk_bank_size = MAX_DISK_BANK_SIZE + 1;
+    assert_eq!(
+        bad.validate(),
+        Err(SpecError::DiskBankSizeExceeded {
+            disk_bank_size: MAX_DISK_BANK_SIZE + 1,
+            limit: MAX_DISK_BANK_SIZE,
+        })
+    );
+
+    let mut bad = sample_service_spec();
+    bad.scale.max_held_requests = MAX_HELD_REQUESTS_CAP + 1;
+    assert_eq!(
+        bad.validate(),
+        Err(SpecError::MaxHeldRequestsExceeded {
+            max_held_requests: MAX_HELD_REQUESTS_CAP + 1,
+            limit: MAX_HELD_REQUESTS_CAP,
+        })
+    );
+
+    let mut bad = sample_service_spec();
+    bad.scale.max_concurrent_forks = MAX_CONCURRENT_FORKS_CAP + 1;
+    assert_eq!(
+        bad.validate(),
+        Err(SpecError::MaxConcurrentForksExceeded {
+            max_concurrent_forks: MAX_CONCURRENT_FORKS_CAP + 1,
+            limit: MAX_CONCURRENT_FORKS_CAP,
+        })
+    );
+
+    // SEC-08: EgressPolicy::Rules([]) must be rejected (use EgressPolicy::None for deny-all).
+    let mut bad = sample_service_spec();
+    bad.egress_mode = EgressPolicy::Rules { rules: vec![] };
+    assert_eq!(bad.validate(), Err(SpecError::EmptyEgressRules));
+
+    // SEC-08: Allowed protocols ("" | "any" | "tcp" | "udp" | "icmp") + IPv4/IPv6 CIDRs pass.
+    for (cidr, protocol) in [
+        ("0.0.0.0/0", ""),
+        ("10.0.0.0/8", "any"),
+        ("192.168.1.1/32", "tcp"),
+        ("172.16.0.0/12", "TCP"),
+        ("2001:db8::/32", "udp"),
+        ("::1/128", "icmp"),
+        ("::/0", "ANY"),
+    ] {
+        let mut ok_spec = sample_service_spec();
+        ok_spec.egress_mode = EgressPolicy::Rules {
+            rules: vec![EgressRule {
+                cidr: cidr.to_owned(),
+                protocol: protocol.to_owned(),
+                port_start: 0,
+                port_end: 0,
+                allow: true,
+            }],
+        };
+        ok_spec
+            .validate()
+            .unwrap_or_else(|e| panic!("cidr={cidr:?} proto={protocol:?} should pass: {e}"));
+    }
+
+    // SEC-08: Unknown or whitespace-padded protocol strings must be rejected.
+    for bad_proto in ["tcp ", " tcp", "http", "https", "sctp", "all", "*"] {
+        let mut bad = sample_service_spec();
+        bad.egress_mode = EgressPolicy::Rules {
+            rules: vec![EgressRule {
+                cidr: "10.0.0.0/8".to_owned(),
+                protocol: bad_proto.to_owned(),
+                port_start: 443,
+                port_end: 443,
+                allow: true,
+            }],
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(SpecError::InvalidEgressProtocol(bad_proto.to_owned()))
+        );
+    }
+
+    // SEC-08: Invalid CIDRs must be rejected.
+    for bad_cidr in [
+        "",
+        "10.0.0.1",
+        "10.0.0.0/",
+        "10.0.0.0/33",
+        "10.0.0.0/08",
+        "10.0.0.0/+8",
+        "10.0.0.0/-1",
+        "10.0.0.0/8/16",
+        " 10.0.0.0/8",
+        "10.0.0.0/8 ",
+        "::1/129",
+        "not-an-ip/24",
+    ] {
+        let mut bad = sample_service_spec();
+        bad.egress_mode = EgressPolicy::Rules {
+            rules: vec![EgressRule {
+                cidr: bad_cidr.to_owned(),
+                protocol: "tcp".to_owned(),
+                port_start: 443,
+                port_end: 443,
+                allow: true,
+            }],
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(SpecError::InvalidEgressCidr(bad_cidr.to_owned()))
+        );
+    }
+}

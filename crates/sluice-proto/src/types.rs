@@ -1,11 +1,17 @@
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const PROOF_SCHEMA_VERSION: &str = "sluice.proof.v1";
 pub const VIRTAX_DROPS_SLOTS: usize = 32;
+
+pub const MAX_SERVICE_NAME_LEN: usize = 63;
+pub const MAX_SCALE_REPLICAS: u32 = 256;
+pub const MAX_DISK_BANK_SIZE: usize = 32;
+pub const MAX_HELD_REQUESTS_CAP: usize = 10_000;
+pub const MAX_CONCURRENT_FORKS_CAP: usize = 32;
 
 pub const DROP_REASON_SPOOFED: usize = 4;
 pub const DROP_REASON_EGRESS: usize = 9;
@@ -54,20 +60,89 @@ pub const fn drop_reason_name(slot: usize) -> &'static str {
 pub enum SpecError {
     #[error("service name must not be empty")]
     EmptyName,
+    #[error(
+        "service name {0:?} must be 1..=63 ASCII characters matching ^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+    )]
+    InvalidName(String),
     #[error("app_port must be non-zero")]
     ZeroAppPort,
     #[error("network_id must not be empty")]
     EmptyNetworkId,
     #[error("max_replicas must be >= 1 and >= min_replicas ({min} > {max})")]
     InvalidReplicaBounds { min: u32, max: u32 },
+    #[error("max_replicas ({max_replicas}) exceeds maximum allowed ({limit})")]
+    MaxReplicasExceeded { max_replicas: u32, limit: u32 },
+    #[error("disk_bank_size ({disk_bank_size}) exceeds maximum allowed ({limit})")]
+    DiskBankSizeExceeded { disk_bank_size: usize, limit: usize },
+    #[error("max_held_requests ({max_held_requests}) exceeds maximum allowed ({limit})")]
+    MaxHeldRequestsExceeded {
+        max_held_requests: usize,
+        limit: usize,
+    },
+    #[error("max_concurrent_forks ({max_concurrent_forks}) exceeds maximum allowed ({limit})")]
+    MaxConcurrentForksExceeded {
+        max_concurrent_forks: usize,
+        limit: usize,
+    },
     #[error("max_retained_points must be between 1 and 3 (got {0})")]
     InvalidRetainedPoints(usize),
     #[error("max_5xx_ratio must be in [0.0, 1.0]")]
     InvalidErrorRatio,
+    #[error("egress_mode rules must not be empty (use mode = \"none\" for deny-all)")]
+    EmptyEgressRules,
+    #[error(
+        "invalid egress rule CIDR {0:?} (expected valid IPv4 or IPv6 CIDR notation addr/prefix_len)"
+    )]
+    InvalidEgressCidr(String),
+    #[error(
+        "invalid egress rule protocol {0:?} (expected one of \"\", \"any\", \"tcp\", \"udp\", \"icmp\")"
+    )]
+    InvalidEgressProtocol(String),
     #[error(
         "invalid egress rule port range {port_start}..={port_end} (use 0..=0 for all ports or 1..=65535 with port_start <= port_end)"
     )]
     InvalidEgressPortRange { port_start: u16, port_end: u16 },
+}
+
+/// Validates that a service name is 1..=63 ASCII bytes matching `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`.
+pub fn is_valid_service_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SERVICE_NAME_LEN {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates that an egress rule protocol string is strictly one of `""`, `"any"`, `"tcp"`, `"udp"`, or `"icmp"`.
+pub fn is_valid_egress_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.to_ascii_lowercase().as_str(),
+        "" | "any" | "tcp" | "udp" | "icmp"
+    )
+}
+
+/// Validates IPv4 or IPv6 CIDR notation (`addr/prefix_len`) without leading/trailing whitespace.
+pub fn is_valid_cidr(raw: &str) -> bool {
+    let Some((addr_str, prefix_str)) = raw.split_once('/') else {
+        return false;
+    };
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if prefix_str.len() > 1 && prefix_str.starts_with('0') {
+        return false;
+    }
+    let Ok(prefix_len) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match addr_str.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => prefix_len <= 32,
+        Ok(IpAddr::V6(_)) => prefix_len <= 128,
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +308,9 @@ impl ServiceSpec {
         if self.name.trim().is_empty() {
             return Err(SpecError::EmptyName);
         }
+        if !is_valid_service_name(&self.name) {
+            return Err(SpecError::InvalidName(self.name.clone()));
+        }
         if self.app_port == 0 {
             return Err(SpecError::ZeroAppPort);
         }
@@ -245,6 +323,30 @@ impl ServiceSpec {
                 max: self.scale.max_replicas,
             });
         }
+        if self.scale.max_replicas > MAX_SCALE_REPLICAS {
+            return Err(SpecError::MaxReplicasExceeded {
+                max_replicas: self.scale.max_replicas,
+                limit: MAX_SCALE_REPLICAS,
+            });
+        }
+        if self.scale.disk_bank_size > MAX_DISK_BANK_SIZE {
+            return Err(SpecError::DiskBankSizeExceeded {
+                disk_bank_size: self.scale.disk_bank_size,
+                limit: MAX_DISK_BANK_SIZE,
+            });
+        }
+        if self.scale.max_held_requests > MAX_HELD_REQUESTS_CAP {
+            return Err(SpecError::MaxHeldRequestsExceeded {
+                max_held_requests: self.scale.max_held_requests,
+                limit: MAX_HELD_REQUESTS_CAP,
+            });
+        }
+        if self.scale.max_concurrent_forks > MAX_CONCURRENT_FORKS_CAP {
+            return Err(SpecError::MaxConcurrentForksExceeded {
+                max_concurrent_forks: self.scale.max_concurrent_forks,
+                limit: MAX_CONCURRENT_FORKS_CAP,
+            });
+        }
         if !(1..=3).contains(&self.max_retained_points) {
             return Err(SpecError::InvalidRetainedPoints(self.max_retained_points));
         }
@@ -254,7 +356,16 @@ impl ServiceSpec {
             return Err(SpecError::InvalidErrorRatio);
         }
         if let EgressPolicy::Rules { rules } = &self.egress_mode {
+            if rules.is_empty() {
+                return Err(SpecError::EmptyEgressRules);
+            }
             for rule in rules {
+                if !is_valid_cidr(&rule.cidr) {
+                    return Err(SpecError::InvalidEgressCidr(rule.cidr.clone()));
+                }
+                if !is_valid_egress_protocol(&rule.protocol) {
+                    return Err(SpecError::InvalidEgressProtocol(rule.protocol.clone()));
+                }
                 let all_ports = rule.port_start == 0 && rule.port_end == 0;
                 let valid_range =
                     rule.port_start > 0 && rule.port_end > 0 && rule.port_start <= rule.port_end;
