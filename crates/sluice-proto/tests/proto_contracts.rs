@@ -537,3 +537,183 @@ fn service_spec_validation_enforces_security_bounds_name_and_egress_strictness()
         );
     }
 }
+
+#[test]
+fn example_manifests_and_batch_cutover_payload_validate() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    use serde::Deserialize;
+    use sluice_proto::is_valid_service_name;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BatchCutoverItemContract {
+        service: String,
+        to_revision: String,
+        #[serde(default)]
+        replicas: Option<u32>,
+        #[serde(default)]
+        image: Option<String>,
+        #[serde(default)]
+        registry_credential: Option<String>,
+        #[serde(default)]
+        disk_id: Option<String>,
+        #[serde(default)]
+        point_id: Option<String>,
+        #[serde(default = "default_true_contract")]
+        stop_old: bool,
+        #[serde(default)]
+        command: Vec<String>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        guest_service: Option<String>,
+    }
+
+    const fn default_true_contract() -> bool {
+        true
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BatchCutoverPayloadContract {
+        items: Vec<BatchCutoverItemContract>,
+        #[serde(default)]
+        max_concurrency: Option<usize>,
+    }
+
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    assert!(
+        examples_dir.is_dir(),
+        "examples directory must exist at {}",
+        examples_dir.display()
+    );
+
+    let mut toml_files = Vec::new();
+    for entry in fs::read_dir(&examples_dir).expect("read examples dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+            toml_files.push(path);
+        }
+    }
+    toml_files.sort();
+    assert!(
+        toml_files.len() >= 3,
+        "expected at least 3 example TOML manifests, found {}",
+        toml_files.len()
+    );
+
+    let mut parsed_specs = BTreeMap::new();
+    let mut parsed_filenames = BTreeSet::new();
+    for path in &toml_files {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 filename")
+            .to_owned();
+        let raw = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let spec: ServiceSpec = toml::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse {} as ServiceSpec: {e}", path.display()));
+        spec.validate()
+            .unwrap_or_else(|e| panic!("{} failed ServiceSpec::validate(): {e}", path.display()));
+        parsed_filenames.insert(filename);
+        parsed_specs.insert(spec.name.clone(), spec);
+    }
+
+    for expected in [
+        "payments-grpc.toml",
+        "nginx-blue-green.toml",
+        "zero-egress-api.toml",
+    ] {
+        assert!(
+            parsed_filenames.contains(expected),
+            "missing required example manifest examples/{expected}"
+        );
+    }
+
+    let payments = parsed_specs
+        .get("payments-grpc")
+        .expect("payments-grpc spec");
+    assert_eq!(payments.protocol, UpstreamProtocol::H2cGrpc);
+    assert_eq!(payments.egress_mode, EgressPolicy::None);
+    assert!(payments.scale.disk_bank_size > 0);
+    assert!(payments.canary_slo.auto_rollback);
+
+    let nginx = parsed_specs
+        .get("nginx-blue-green")
+        .expect("nginx-blue-green spec");
+    assert_eq!(nginx.egress_mode, EgressPolicy::None);
+    assert_eq!(nginx.app_port, 80);
+
+    let zero_egress = parsed_specs
+        .get("zero-egress-api")
+        .expect("zero-egress-api spec");
+    assert!(matches!(zero_egress.egress_mode, EgressPolicy::Rules { .. }));
+    assert_eq!(zero_egress.scale.min_replicas, 0);
+    assert!(zero_egress.scale.idle_hibernate_after_s > 0);
+    assert!(zero_egress.scale.max_held_requests > 0);
+
+    let batch_path = examples_dir.join("batch-cutover.json");
+    let batch_raw = fs::read_to_string(&batch_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", batch_path.display()));
+    let batch: BatchCutoverPayloadContract = serde_json::from_str(&batch_raw)
+        .unwrap_or_else(|e| panic!("failed to parse {}: {e}", batch_path.display()));
+
+    assert!(
+        !batch.items.is_empty() && batch.items.len() <= 64,
+        "batch-cutover.json items count must be in 1..=64"
+    );
+    if let Some(conc) = batch.max_concurrency {
+        assert!(
+            (1..=32).contains(&conc),
+            "batch-cutover.json max_concurrency must be in 1..=32 (got {conc})"
+        );
+    }
+
+    let mut seen_services = BTreeSet::new();
+    for item in &batch.items {
+        assert!(
+            is_valid_service_name(&item.service),
+            "invalid service name {:?} in batch-cutover.json",
+            item.service
+        );
+        assert!(
+            seen_services.insert(item.service.clone()),
+            "duplicate service {:?} in batch-cutover.json",
+            item.service
+        );
+        assert!(
+            !item.to_revision.trim().is_empty(),
+            "empty to_revision for service {:?} in batch-cutover.json",
+            item.service
+        );
+        let spec = parsed_specs.get(&item.service).unwrap_or_else(|| {
+            panic!(
+                "batch-cutover.json references service {:?} without a matching examples/*.toml",
+                item.service
+            )
+        });
+        if let Some(replicas) = item.replicas {
+            assert!(
+                replicas >= 1 && replicas <= spec.scale.max_replicas,
+                "batch-cutover.json replicas ({replicas}) for {:?} outside 1..={}",
+                item.service,
+                spec.scale.max_replicas
+            );
+        }
+        // Touch optional fields so deny_unknown_fields schema stays exercised without dead_code warnings.
+        let _ = (
+            &item.image,
+            &item.registry_credential,
+            &item.disk_id,
+            &item.point_id,
+            item.stop_old,
+            &item.command,
+            &item.args,
+            &item.guest_service,
+        );
+    }
+}

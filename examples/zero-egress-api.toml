@@ -1,0 +1,74 @@
+# Sluice Example Service Manifest — Strict CIDR Allowlist + HoldGate Scale-to-Zero API
+#
+# Demonstrates:
+#   - Fail-closed Virtax eBPF egress allowlist (`egress_mode.mode = "rules"`) permitting
+#     only explicit internal PostgreSQL (TCP 5432) and Redis (TCP 6379) destinations while
+#     blocking all other outbound traffic (including public internet egress)
+#   - Scale-to-zero hibernation (`min_replicas = 0`, `idle_hibernate_after_s = 120`) paired
+#     with bounded HoldGate wake coalescing (`max_held_requests = 256`, `503 Retry-After: 1`
+#     on overflow)
+#   - Automatic HTTP/1.1 + HTTP/2 negotiation (`protocol = "auto_http"`)
+#
+# Quickstart:
+#   sluice up -f examples/zero-egress-api.toml
+#   sluice deploy zero-egress-api --revision v1 --image 127.0.0.1:5000/api:v1 --replicas 1 --capture-point
+#   sluice hibernate zero-egress-api
+#   sluice status zero-egress-api --telemetry
+
+name = "zero-egress-api"
+protocol = "auto_http"
+app_port = 8080
+network_id = "net_prod_api"
+max_retained_points = 3
+transport = "direct_overlay"
+
+[match_rule]
+type = "host_and_path"
+host = "api.internal"
+prefix = "/v1"
+
+[egress_mode]
+mode = "rules"
+
+[[egress_mode.rules]]
+cidr = "10.64.20.0/24"
+protocol = "tcp"
+port_start = 5432
+port_end = 5432
+allow = true
+
+[[egress_mode.rules]]
+cidr = "10.64.21.10/32"
+protocol = "tcp"
+port_start = 6379
+port_end = 6379
+allow = true
+
+[health_probe]
+interval_ms = 1000
+timeout_ms = 500
+
+[health_probe.probe]
+kind = "http"
+path = "/healthz"
+
+[drain]
+drain_timeout_ms = 10000
+h2_goaway_grace_ms = 250
+
+[scale]
+min_replicas = 0
+max_replicas = 8
+target_concurrency = 16
+disk_bank_size = 2
+idle_hibernate_after_s = 120
+max_held_requests = 256
+hold_timeout_ms = 5000
+max_concurrent_forks = 2
+
+[canary_slo]
+window_s = 10
+min_samples = 20
+max_5xx_ratio = 0.02
+max_p99_ms = 500
+auto_rollback = true

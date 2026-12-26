@@ -1,0 +1,57 @@
+# Sluice Example Service Manifest — Unmodified nginx:alpine Blue/Green Cutover
+#
+# Demonstrates:
+#   - Unmodified third-party OCI workload (`nginx:alpine`) on port 80
+#   - Zero-egress Virtax eBPF isolation (`egress_mode.mode = "none"`)
+#   - Hitless blue/green rolling cutover with full in-flight HTTP/1.1 & WebSocket drain fencing
+#   - Warm-Point DiskBank (`disk_bank_size = 2`) for sub-second burst forks
+#
+# Quickstart:
+#   sluice up -f examples/nginx-blue-green.toml
+#   sluice deploy nginx-blue-green --revision blue --image nginx:alpine --replicas 2 --capture-point
+#   sluice cutover nginx-blue-green --to green --image nginx:alpine --replicas 2 --keep-old
+#   sluice rollback nginx-blue-green --to blue
+
+name = "nginx-blue-green"
+protocol = "http1"
+app_port = 80
+network_id = "net_prod_edge"
+max_retained_points = 3
+transport = "direct_overlay"
+
+[match_rule]
+type = "host_and_path"
+host = "edge.internal"
+prefix = "/"
+
+[egress_mode]
+mode = "none"
+
+[health_probe]
+interval_ms = 1000
+timeout_ms = 500
+
+[health_probe.probe]
+kind = "http"
+path = "/"
+
+[drain]
+drain_timeout_ms = 15000
+h2_goaway_grace_ms = 250
+
+[scale]
+min_replicas = 2
+max_replicas = 8
+target_concurrency = 64
+disk_bank_size = 2
+idle_hibernate_after_s = 0
+max_held_requests = 256
+hold_timeout_ms = 5000
+max_concurrent_forks = 2
+
+[canary_slo]
+window_s = 10
+min_samples = 20
+max_5xx_ratio = 0.02
+max_p99_ms = 300
+auto_rollback = true

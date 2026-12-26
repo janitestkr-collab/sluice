@@ -1,0 +1,26 @@
+{
+  "max_concurrency": 2,
+  "items": [
+    {
+      "service": "payments-grpc",
+      "to_revision": "v2",
+      "replicas": 2,
+      "image": "127.0.0.1:5000/payments:v2",
+      "stop_old": true
+    },
+    {
+      "service": "nginx-blue-green",
+      "to_revision": "green",
+      "replicas": 2,
+      "image": "nginx:alpine",
+      "stop_old": false
+    },
+    {
+      "service": "zero-egress-api",
+      "to_revision": "v2",
+      "replicas": 1,
+      "image": "127.0.0.1:5000/api:v2",
+      "stop_old": true
+    }
+  ]
+}

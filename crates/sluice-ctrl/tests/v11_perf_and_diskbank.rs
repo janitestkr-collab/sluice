@@ -79,7 +79,6 @@ impl DelayedCopyBackend {
         self.gate_wait_ready.store(enabled, Ordering::SeqCst);
         if !enabled {
             self.release_wait_ready.notify_waiters();
-            self.release_wait_ready.notify_one();
         }
     }
 
@@ -112,10 +111,6 @@ impl DelayedCopyBackend {
         )
         .await
         .expect("timed out waiting for wait_disk_ready gate");
-    }
-
-    fn release_one_wait_ready(&self) {
-        self.release_wait_ready.notify_one();
     }
 
     async fn wait_create_machine_entered(&self) {
@@ -772,17 +767,17 @@ async fn v11_disk_bank_concurrent_burst_claim_at_replenish_exit_f2() {
         assert!(!first_claim.is_empty());
 
         // Park the replenisher inside `wait_disk_ready`, immediately before SQLite persist +
-        // slots push (len -> 2) + atomic exit.
+        // slots push (len -> 2) + atomic exit. Keep the gate armed until both tasks meet at
+        // the Barrier so `wait_disk_ready` releases synchronously with the racing claim and
+        // leaves zero stale `Notify` permits for subsequent iterations (F-7).
         backend.wait_disk_ready_entered().await;
-        // Disable gate for any follow-up copy triggered by the racing claim.
-        backend.set_gate_wait_ready(false);
 
         let barrier = Arc::new(Barrier::new(2));
         let b1 = Arc::clone(&barrier);
         let be_release = Arc::clone(&backend);
         let release_task = tokio::spawn(async move {
             b1.wait().await;
-            be_release.release_one_wait_ready();
+            be_release.set_gate_wait_ready(false);
         });
 
         let b2 = Arc::clone(&barrier);
