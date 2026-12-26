@@ -149,7 +149,7 @@ build_and_push_nginx_layers() {
   log "Pulling official upstream image ${NGINX_BASE_IMAGE}"
   docker pull --platform=linux/amd64 "${NGINX_BASE_IMAGE}" >/dev/null
 
-  NGINX_VERSION_RAW="$(docker run --rm --platform=linux/amd64 "${NGINX_BASE_IMAGE}" nginx -v 2>&1 | tr -d '\r\n')"
+  NGINX_VERSION_RAW="$(docker run --rm --platform=linux/amd64 --entrypoint nginx "${NGINX_BASE_IMAGE}" -v 2>&1 | tr -d '\r\n')"
   NGINX_BASE_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${NGINX_BASE_IMAGE}" 2>/dev/null || printf '%s' "${NGINX_BASE_IMAGE}")"
   log "Verified upstream Nginx binary: ${NGINX_VERSION_RAW} (${NGINX_BASE_DIGEST})"
 

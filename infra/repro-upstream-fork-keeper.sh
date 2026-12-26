@@ -814,7 +814,12 @@ func main() {
 		})
 	})
 
-	if err := http.ListenAndServe(bindAddr, mux); err != nil {
+	srv := &http.Server{
+		Addr:    bindAddr,
+		Handler: mux,
+	}
+	srv.SetKeepAlivesEnabled(false)
+	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -1081,7 +1086,12 @@ func hostSvcBase() string {
 }
 
 func main() {
-	client := &http.Client{Timeout: 5 * time.Second}
+	// Disable HTTP keep-alives so a forked FromPoint VM (new overlay IP) never reuses
+	// a frozen parent TCP socket cached in http.DefaultTransport's idle pool.
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -1385,14 +1395,14 @@ main() {
   log "Step 4: Querying forked VM ${fork_id} (${fork_ip}) Inspector/Status, /sys/kernel/virtax/restored, and Hosted/WhoIs /v1/ready"
   sleep 0.5
   local fork_restored fork_probe_unchanged fork_reported_unchanged fork_cfg_count_before fork_ready_403
-  fork_restored="$(curl -fsS --max-time 5 "http://${fork_ip}:8080/restored")"
-  fork_probe_unchanged="$(curl -fsS --max-time 5 "http://${fork_ip}:8080/probe-hostd")"
+  fork_restored="$(curl -fsS --max-time 10 "http://${fork_ip}:8080/restored")"
+  fork_probe_unchanged="$(curl -fsS --max-time 10 "http://${fork_ip}:8080/probe-hostd")"
   fork_reported_unchanged="$(printf '%s' "${fork_probe_unchanged}" | jq -r '.body.machine_id // empty')"
   fork_cfg_count_before="$(printf '%s' "${fork_probe_unchanged}" | jq -r '.body.configure_count // 0')"
   local fork_seq fork_why
   fork_seq="$(printf '%s' "${fork_restored}" | jq -r '.seq // 1')"
   fork_why="$(printf '%s' "${fork_restored}" | jq -r '.why // "point"')"
-  fork_ready_403="$(curl -fsS -X POST --max-time 5 "http://${fork_ip}:8080/send-ready?claimed=${fork_reported_unchanged}&seq=${fork_seq}&why=${fork_why}")"
+  fork_ready_403="$(curl -fsS -X POST --max-time 10 "http://${fork_ip}:8080/send-ready?claimed=${fork_reported_unchanged}&seq=${fork_seq}&why=${fork_why}")"
   log "Fork VM ${fork_id} (unchanged config): Inspector machine_id=${fork_reported_unchanged} (expected ${fork_id}), configure_count=${fork_cfg_count_before}, /v1/ready status=$(printf '%s' "${fork_ready_403}" | jq -r '.http_status')"
 
   # Step 5: Observe bug #2 (mutating config via Inside.Services wakes Keeper::watch, yet stale Keeper.machine STILL delivers parent ID!).
