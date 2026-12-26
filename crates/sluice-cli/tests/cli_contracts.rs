@@ -857,3 +857,349 @@ async fn cli_top_diff_and_logs_operator_diagnostics_work_end_to_end() {
     drop(_ws_guard);
     server.shutdown();
 }
+
+#[test]
+fn cli_parses_hyphen_prefixed_guest_command_and_args_and_kvm_proof_invocations() {
+    use sluice_cli::Command as CliCommand;
+
+    // 1. Repeatable `--command` with guest flags starting with `--` (including `--revision`).
+    let cli = Cli::try_parse_from([
+        "sluice",
+        "deploy",
+        "payments",
+        "--revision",
+        "v1",
+        "--image",
+        "172.17.0.1:5000/sluice-demo-app:v1",
+        "--replicas",
+        "1",
+        "--cpus",
+        "1",
+        "--memory-mib",
+        "256",
+        "--capture-point",
+        "--command",
+        "/sluice-demo-app",
+        "--command",
+        "--listen",
+        "--command",
+        "0.0.0.0:8080",
+        "--command",
+        "--revision",
+        "--command",
+        "v1",
+    ])
+    .expect("deploy with hyphen-prefixed --command values must parse cleanly");
+
+    match cli.command {
+        CliCommand::Deploy(args) => {
+            assert_eq!(args.service, "payments");
+            assert_eq!(args.revision, "v1");
+            assert_eq!(
+                args.image.as_deref(),
+                Some("172.17.0.1:5000/sluice-demo-app:v1")
+            );
+            assert_eq!(args.replicas, Some(1));
+            assert_eq!(args.cpus, Some(1));
+            assert_eq!(args.memory_mib, Some(256));
+            assert!(args.capture_point);
+            assert_eq!(
+                args.command,
+                vec![
+                    "/sluice-demo-app",
+                    "--listen",
+                    "0.0.0.0:8080",
+                    "--revision",
+                    "v1",
+                ]
+            );
+            assert!(args.args.is_empty());
+        }
+        other => panic!("expected Deploy command, got {other:?}"),
+    }
+
+    // 2. Exact P5 KVM harness `deploy` invocations (`--args --listen=... --args --revision=...`).
+    let kvm_v1 = Cli::try_parse_from([
+        "sluice",
+        "--api",
+        "http://127.0.0.1:19480",
+        "--token",
+        "tok_p5",
+        "--json",
+        "deploy",
+        "p5-ctrl-123",
+        "--revision",
+        "v1",
+        "--image",
+        "172.17.0.1:5000/sluice-demo-app:v1",
+        "--replicas",
+        "1",
+        "--cpus",
+        "1",
+        "--memory-mib",
+        "256",
+        "--capture-point",
+        "--command",
+        "/sluice-demo-app",
+        "--args",
+        "--listen=0.0.0.0:8080",
+        "--args",
+        "--cow-mib=16",
+        "--args",
+        "--revision=v1",
+        "--guest-service",
+        "sluice-guestd",
+        "--registry-cred",
+        "rgc_local",
+    ])
+    .expect("KVM P5 deploy v1 with hyphen-prefixed --args must parse cleanly");
+
+    match kvm_v1.command {
+        CliCommand::Deploy(args) => {
+            assert_eq!(args.service, "p5-ctrl-123");
+            assert_eq!(args.revision, "v1");
+            assert!(args.capture_point);
+            assert_eq!(args.command, vec!["/sluice-demo-app"]);
+            assert_eq!(
+                args.args,
+                vec!["--listen=0.0.0.0:8080", "--cow-mib=16", "--revision=v1"]
+            );
+            assert_eq!(args.guest_service.as_deref(), Some("sluice-guestd"));
+            assert_eq!(args.registry_cred.as_deref(), Some("rgc_local"));
+        }
+        other => panic!("expected Deploy command, got {other:?}"),
+    }
+
+    let kvm_broken = Cli::try_parse_from([
+        "sluice",
+        "--api",
+        "http://127.0.0.1:19480",
+        "--token",
+        "tok_p5",
+        "--json",
+        "deploy",
+        "p5-ctrl-123",
+        "--revision",
+        "v2-broken",
+        "--image",
+        "172.17.0.1:5000/sluice-demo-app:v1",
+        "--replicas",
+        "1",
+        "--cpus",
+        "1",
+        "--memory-mib",
+        "256",
+        "--no-cutover",
+        "--command",
+        "/sluice-demo-app",
+        "--args",
+        "--listen=0.0.0.0:9999",
+        "--args",
+        "--cow-mib=8",
+        "--args",
+        "--revision=v2-broken",
+        "--registry-cred",
+        "rgc_local",
+    ])
+    .expect("KVM P5 deploy v2-broken must parse cleanly");
+
+    match kvm_broken.command {
+        CliCommand::Deploy(args) => {
+            assert_eq!(args.revision, "v2-broken");
+            assert!(args.no_cutover);
+            assert_eq!(args.command, vec!["/sluice-demo-app"]);
+            assert_eq!(
+                args.args,
+                vec![
+                    "--listen=0.0.0.0:9999",
+                    "--cow-mib=8",
+                    "--revision=v2-broken",
+                ]
+            );
+        }
+        other => panic!("expected Deploy command, got {other:?}"),
+    }
+
+    // 3. `cutover` and `canary` also accept hyphen-prefixed `--command` and `--args` values.
+    let cutover = Cli::try_parse_from([
+        "sluice",
+        "cutover",
+        "payments",
+        "--to",
+        "v2",
+        "--command",
+        "/bin/sh",
+        "--command",
+        "-c",
+        "--args",
+        "--listen=0.0.0.0:8080",
+        "--args",
+        "--revision=v2",
+        "--keep-old",
+    ])
+    .expect("cutover with hyphen-prefixed command/args must parse");
+    match cutover.command {
+        CliCommand::Cutover(args) => {
+            assert_eq!(args.to_revision, "v2");
+            assert!(args.keep_old);
+            assert_eq!(args.command, vec!["/bin/sh", "-c"]);
+            assert_eq!(args.args, vec!["--listen=0.0.0.0:8080", "--revision=v2"]);
+        }
+        other => panic!("expected Cutover command, got {other:?}"),
+    }
+
+    let canary = Cli::try_parse_from([
+        "sluice",
+        "canary",
+        "payments",
+        "--revision",
+        "v3",
+        "--weight",
+        "20",
+        "--command",
+        "/sluice-demo-app",
+        "--command",
+        "--listen",
+        "--args",
+        "-v",
+        "--args",
+        "--revision=v3",
+    ])
+    .expect("canary with hyphen-prefixed command/args must parse");
+    match canary.command {
+        CliCommand::Canary(args) => {
+            assert_eq!(args.revision, "v3");
+            assert_eq!(args.weight, 20);
+            assert_eq!(args.command, vec!["/sluice-demo-app", "--listen"]);
+            assert_eq!(args.args, vec!["-v", "--revision=v3"]);
+        }
+        other => panic!("expected Canary command, got {other:?}"),
+    }
+
+    // 4. All remaining audited KVM P5 (`kvm.rs`) and P6 (`run-p6-nginx-proof.sh`) invocations parse.
+    for argv in [
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19480",
+            "--token",
+            "tok",
+            "--json",
+            "up",
+            "--service",
+            "p5-ctrl-123",
+            "--network",
+            "net_1",
+            "--app-port",
+            "8080",
+            "--listen-port",
+            "18080",
+            "--egress",
+            "none",
+            "--protocol",
+            "http1",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19480",
+            "--token",
+            "tok",
+            "--json",
+            "burst",
+            "p5-ctrl-123",
+            "--count",
+            "1",
+            "--wait-ready-ms",
+            "15000",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19480",
+            "--token",
+            "tok",
+            "--json",
+            "verify-point",
+            "p5-ctrl-123",
+            "--capture-from",
+            "mch_1",
+            "--revision",
+            "v2-broken",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19480",
+            "--token",
+            "tok",
+            "--json",
+            "status",
+            "p5-ctrl-123",
+            "--events",
+            "100",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19486",
+            "--json",
+            "deploy",
+            "nginx-edge",
+            "--revision",
+            "v1",
+            "--disk",
+            "dsk_1",
+            "--replicas",
+            "1",
+            "--cpus",
+            "1",
+            "--memory-mib",
+            "256",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19486",
+            "--json",
+            "deploy",
+            "nginx-edge",
+            "--revision",
+            "v2",
+            "--disk",
+            "dsk_2",
+            "--replicas",
+            "1",
+            "--no-cutover",
+            "--cpus",
+            "1",
+            "--memory-mib",
+            "256",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19486",
+            "--json",
+            "cutover",
+            "nginx-edge",
+            "--to",
+            "v2",
+        ],
+        vec![
+            "sluice",
+            "--api",
+            "http://127.0.0.1:19486",
+            "--json",
+            "cutover",
+            "nginx-edge",
+            "--to",
+            "v1",
+            "--keep-old",
+        ],
+    ] {
+        Cli::try_parse_from(&argv).unwrap_or_else(|e| {
+            panic!("audited KVM CLI invocation {argv:?} failed to parse: {e}")
+        });
+    }
+}

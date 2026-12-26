@@ -794,24 +794,35 @@ impl OtlpConfig {
         }
     }
 
-    pub fn traces_url(&self) -> String {
-        let trimmed = self.endpoint.trim().trim_end_matches('/');
-        if trimmed.ends_with("/v1/traces") {
-            trimmed.to_owned()
+    fn resolve_signal_url(&self, target_suffix: &str, alternate_suffix: &str) -> String {
+        let trimmed = self.endpoint.trim();
+        let without_fragment = trimmed
+            .split_once('#')
+            .map_or(trimmed, |(before, _)| before);
+        let (raw_base, query) = match without_fragment.split_once('?') {
+            Some((base, q)) => (base, Some(q)),
+            None => (without_fragment, None),
+        };
+        let base = raw_base.trim_end_matches('/');
+        let path_url = if base.ends_with(target_suffix) {
+            base.to_owned()
+        } else if let Some(prefix) = base.strip_suffix(alternate_suffix) {
+            format!("{prefix}{target_suffix}")
         } else {
-            format!("{trimmed}/v1/traces")
+            format!("{base}{target_suffix}")
+        };
+        match query {
+            Some(q) if !q.is_empty() => format!("{path_url}?{q}"),
+            _ => path_url,
         }
     }
 
+    pub fn traces_url(&self) -> String {
+        self.resolve_signal_url("/v1/traces", "/v1/metrics")
+    }
+
     pub fn metrics_url(&self) -> String {
-        let trimmed = self.endpoint.trim().trim_end_matches('/');
-        if trimmed.ends_with("/v1/metrics") {
-            trimmed.to_owned()
-        } else if let Some(base) = trimmed.strip_suffix("/v1/traces") {
-            format!("{base}/v1/metrics")
-        } else {
-            format!("{trimmed}/v1/metrics")
-        }
+        self.resolve_signal_url("/v1/metrics", "/v1/traces")
     }
 }
 
