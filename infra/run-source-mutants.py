@@ -299,23 +299,11 @@ SOURCE_MUTANTS: List[SourceMutant] = [
         invariant="DISKBANK",
         description="DiskBank::replenish_for_point() skips checking point.ready before Disk.Copy",
         target=(
-            "pub async fn replenish_for_point(\n"
-            "        &self,\n"
-            "        service: &str,\n"
-            "        point: &Point,\n"
-            "        target_size: usize,\n"
-            "        backend: &dyn VirtaxControlBackend,\n"
-            "    ) -> Result<Vec<String>, CtrlError> {\n"
+            "fn validate_replenish_args(point: &Point, target_size: usize) -> Result<&str, CtrlError> {\n"
             "        if !point.ready || point.failed.is_some() {"
         ),
         replacement=(
-            "pub async fn replenish_for_point(\n"
-            "        &self,\n"
-            "        service: &str,\n"
-            "        point: &Point,\n"
-            "        target_size: usize,\n"
-            "        backend: &dyn VirtaxControlBackend,\n"
-            "    ) -> Result<Vec<String>, CtrlError> {\n"
+            "fn validate_replenish_args(point: &Point, target_size: usize) -> Result<&str, CtrlError> {\n"
             "        if point.failed.is_some() {"
         ),
         test_cmd=[

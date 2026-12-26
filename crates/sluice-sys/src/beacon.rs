@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sluice_proto::BeaconEvent;
@@ -39,10 +38,9 @@ fn current_epoch_ms() -> u64 {
 }
 
 fn generate_nonce() -> Result<String, SysError> {
-    let rng = SystemRandom::new();
     let mut bytes = [0u8; 16];
-    rng.fill(&mut bytes).map_err(|_| {
-        SysError::MalformedBeacon("OS CSPRNG failed to generate beacon nonce".to_owned())
+    getrandom::getrandom(&mut bytes).map_err(|err| {
+        SysError::MalformedBeacon(format!("OS CSPRNG failed to generate beacon nonce: {err}"))
     })?;
     Ok(hex::encode(bytes))
 }

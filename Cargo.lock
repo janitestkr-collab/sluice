@@ -1538,10 +1538,10 @@ dependencies = [
 name = "sluice-sys"
 version = "0.8.0"
 dependencies = [
+ "getrandom 0.2.17",
  "hex",
  "hmac",
  "libc",
- "ring",
  "serde",
  "serde_json",
  "sha2",

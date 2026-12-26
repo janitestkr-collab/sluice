@@ -7,10 +7,10 @@ repository.workspace = true
 description = "Direct Linux /dev/virtax-control ABI v2 ioctl reader, unpinned VIRTAX_DROPS eBPF reader, and SO_PEERCRED/HMAC beacon channel"
 
 [dependencies]
+getrandom = "0.2"
 hex.workspace = true
 hmac.workspace = true
 libc.workspace = true
-ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
