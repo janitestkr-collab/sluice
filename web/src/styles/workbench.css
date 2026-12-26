@@ -2024,7 +2024,7 @@
   .text-input,
   .spec-textarea {
     width: 100%;
-    border: 1px solid var(--color-hairline);
+    border: 1px solid var(--color-field-border);
     border-radius: var(--radius-sm);
     background-color: var(--surface-muted);
     color: var(--color-ink);
@@ -2307,7 +2307,7 @@
 
     .text-input:hover,
     .spec-textarea:hover {
-      border-color: var(--color-hairline-strong);
+      border-color: var(--color-ink-mute);
     }
   }
 

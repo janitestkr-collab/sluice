@@ -164,7 +164,7 @@ function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
   const nextRev: 'v1' | 'v2' = activeRevision === 'v1' ? 'v2' : 'v1';
   const activeId = activeRevision === 'v2' ? 'mch_3f9f930662805b06ce7c' : 'mch_3201879ee749d8abca7b';
   const stagedId = nextRev === 'v2' ? 'mch_3f9f930662805b06ce7c' : 'mch_3201879ee749d8abca7b';
-  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a6d42add7' : 'mch_1762efeef14267d93c6e';
+  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a6d42add7' : 'mch_a175a7e220826efa2b92';
   const forkMs = activeRevision === 'v2' ? '176.5 ms' : '178.6 ms';
   const forkShared = 'CoW 98.8% shared';
 
@@ -211,7 +211,8 @@ function buildSluiceSteadyReplicas(activeRevision: 'v1' | 'v2'): ReplicaRow[] {
 
 function buildSluiceSteadyReceipts(activeRevision: 'v1' | 'v2'): ConsoleReceiptLine[] {
   const nextRev: 'v1' | 'v2' = activeRevision === 'v1' ? 'v2' : 'v1';
-  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a' : 'mch_1762efeef142';
+  const forkId = activeRevision === 'v2' ? 'mch_43411fa7ef7a' : 'mch_a175a7e22082';
+  const forkMs = activeRevision === 'v2' ? '176.5ms' : '178.6ms';
 
   return [
     {
@@ -233,7 +234,7 @@ function buildSluiceSteadyReceipts(activeRevision: 'v1' | 'v2'): ConsoleReceiptL
       time: '04:06:12.296',
       tag: 'WHOIS_OK',
       tone: 'primary',
-      message: `${forkId} warm fork 176.5ms (p50=178.56ms)`,
+      message: `${forkId} warm fork ${forkMs} (p50=178.56ms)`,
     },
     {
       id: 'sl-4',

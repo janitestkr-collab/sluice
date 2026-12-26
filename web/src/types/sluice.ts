@@ -322,6 +322,8 @@ export interface P6NginxProofEvidence {
   streamIntegrityFailures: number;
   burstReplicasCreated: number;
   diskBankHits: number;
+  p50WarmForkMs: number;
+  coldOciNginxMs: number;
   forkRpcLatenciesMs: readonly number[];
   goldenPointId: string;
   cowAbiVersion: number;
@@ -353,9 +355,9 @@ export interface FormalAndBugEvidence {
     deterministicDigestSha256: string;
   };
   sourceMutants: {
+    mode: 'dry_run' | 'full';
     total: number;
     valid: number;
-    killed: number;
     allValid: boolean;
   };
   upstreamBugRepro: {

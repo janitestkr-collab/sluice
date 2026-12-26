@@ -129,6 +129,8 @@ export const LIVE_KVM_EVIDENCE: LiveKvmEvidenceBundle = {
     "streamIntegrityFailures": 0,
     "burstReplicasCreated": 3,
     "diskBankHits": 3,
+    "p50WarmForkMs": 1167,
+    "coldOciNginxMs": 1123,
     "forkRpcLatenciesMs": [
       48,
       67,
@@ -163,9 +165,9 @@ export const LIVE_KVM_EVIDENCE: LiveKvmEvidenceBundle = {
       "deterministicDigestSha256": "ca9f7919d35ba222ba4f7d31e46b45c6cf27c0418735638745ffca93de8b5850"
     },
     "sourceMutants": {
+      "mode": "dry_run",
       "total": 18,
       "valid": 18,
-      "killed": 18,
       "allValid": true
     },
     "upstreamBugRepro": {

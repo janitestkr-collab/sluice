@@ -38,16 +38,37 @@ describe('receiptLoader', () => {
     const committedSum = bundle.cow.rows.reduce((sum, r) => sum + r.committedMiB, 0);
     expect(committedSum).toBe(bundle.cow.logicalCommittedMiB);
 
-    // Typed liveEvidence parity
+    // Typed liveEvidence parity (including honest dry-run source mutants and P6 end-to-end timings)
     expect(LIVE_KVM_EVIDENCE.ebpfRst.stockKernelRstFrames).toBe(40);
     expect(LIVE_KVM_EVIDENCE.ebpfRst.sluiceKernelRstFrames).toBe(0);
     expect(LIVE_KVM_EVIDENCE.p6Nginx.fastRequestsOk).toBe(199414);
     expect(LIVE_KVM_EVIDENCE.p6Nginx.cowSharedPct).toBe(89.5);
+    expect(LIVE_KVM_EVIDENCE.p6Nginx.p50WarmForkMs).toBe(1167);
+    expect(LIVE_KVM_EVIDENCE.p6Nginx.coldOciNginxMs).toBe(1123);
     expect(LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.distinctStates).toBe(189545);
-    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed).toBe(18);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.mode).toBe('dry_run');
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.valid).toBe(18);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total).toBe(18);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.allValid).toBe(true);
+    expect('killed' in LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants).toBe(false);
     expect(LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled).toBe(24);
     expect(LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.whoisRejectStatus).toBe(403);
     expect(LIVE_KVM_EVIDENCE.sha256Manifest).toHaveLength(11);
+  });
+
+  it('preserves exact P2 warm-fork latency and 78.1% CoW physical savings on rawProof export -> reimport round-trip', () => {
+    const bundle = getDefaultReceiptBundle();
+    expect(bundle.rawProof).toBeDefined();
+    const reimported = parseReceiptJson(JSON.stringify(bundle.rawProof));
+    expect(reimported.ok).toBe(true);
+    expect(reimported.bundle?.provenance).toBe('kvm_receipt');
+    expect(reimported.bundle?.burst.p50WarmForkMs).toBe(178.56);
+    expect(reimported.bundle?.burst.p50ColdOciMs).toBe(1255.4);
+    expect(reimported.bundle?.burst.speedupFactor).toBe(7.0);
+    expect(reimported.bundle?.cow.sharedPct).toBe(78.1);
+    expect(reimported.bundle?.cow.physicalHeldMiB).toBe(165);
+    expect(reimported.bundle?.cow.logicalCommittedMiB).toBe(1280);
+    expect(reimported.bundle?.cow.singleVmInMemoryDeltaMiB).toBe(151);
   });
 
   it('normalizes Rust receipt-bundle.json committedMib/heldMib casing and retains Pre-KVM badge only for uploaded fixtures', () => {
