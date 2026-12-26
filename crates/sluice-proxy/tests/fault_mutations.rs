@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Version};
-use http_body::Frame;
-use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -401,10 +400,11 @@ async fn fault_03_upstream_pool_retire_blocks_draining_reinsertion_for_h2_and_h1
     h1_srv.abort();
 }
 
-/// Fault Case 4: Hung canary blackholing requests before headers arrive (client cancels/times out)
-/// must still record SLO errors and trigger automatic canary rollback.
+/// Fault Case 4: Hung canary blackholing requests before headers arrive must trip automatic
+/// canary rollback via the proxy-side upstream response-header timeout (returning 504),
+/// whereas early client-initiated aborts must NOT sabotage canary SLOs.
 #[tokio::test]
-async fn fault_04_hung_canary_pre_header_cancel_trips_slo_rollback() {
+async fn fault_04_hung_canary_pre_header_timeout_trips_slo_rollback() {
     // Healthy v1 backend.
     let v1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let v1_addr = v1_listener.local_addr().unwrap();
@@ -497,12 +497,13 @@ async fn fault_04_hung_canary_pre_header_cancel_trips_slo_rollback() {
         table,
         Arc::new(DirectOverlayConnector::default()),
         DirectOverlayConfig::default(),
-    );
+    )
+    .with_upstream_response_header_timeout(Duration::from_millis(60));
     let mut slo_rx = proxy.subscribe_slo_events();
     let server = serve_tcp(proxy_listener, proxy).await.unwrap();
     let proxy_addr = server.local_addr();
 
-    // Send 5 requests that clients time out & cancel after 35ms while canary hangs.
+    // Wait for proxy-side upstream response-header timeout (504 Gateway Timeout) to trip rollback.
     for _ in 0..5 {
         let tcp = TcpStream::connect(proxy_addr).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
@@ -516,14 +517,20 @@ async fn fault_04_hung_canary_pre_header_cancel_trips_slo_rollback() {
             .header(http::header::HOST, "blackhole.local")
             .body(Empty::<Bytes>::new())
             .unwrap();
-        let _ = tokio::time::timeout(Duration::from_millis(35), sender.send_request(req)).await;
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let _ = resp.into_body().collect().await.unwrap();
         drop(sender);
         conn_task.abort();
+        if status == StatusCode::OK {
+            break;
+        }
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     let trip = tokio::time::timeout(Duration::from_secs(2), slo_rx.recv())
         .await
-        .expect("pre-header hung canary must trip SLO rollback")
+        .expect("hung canary upstream header timeout must trip SLO rollback")
         .unwrap();
     assert_eq!(trip.canary_revision, "v2-canary");
     assert_eq!(trip.fallback_revision, "v1");
@@ -553,10 +560,10 @@ async fn fault_04_hung_canary_pre_header_cancel_trips_slo_rollback() {
     v2_srv.abort();
 }
 
-/// Fault Case 5: Canary streaming 200 OK headers then stalling mid-body until client cancels
-/// must count as SLO failures and roll back automatically.
+/// Fault Case 5: Canary streaming 200 OK headers then aborting/truncating mid-body
+/// (`outcome.stream_error = true`) must count as SLO failures and roll back automatically.
 #[tokio::test]
-async fn fault_05_stalled_mid_body_canary_cancel_trips_slo_rollback() {
+async fn fault_05_mid_body_upstream_stream_error_trips_slo_rollback() {
     let v1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let v1_addr = v1_listener.local_addr().unwrap();
     let v1_srv = tokio::spawn(async move {
@@ -577,30 +584,21 @@ async fn fault_05_stalled_mid_body_canary_cancel_trips_slo_rollback() {
         }
     });
 
-    // Stalled body canary: sends 200 OK + 1 chunk, then hangs stream forever.
+    // Broken body canary: sends 200 OK with Content-Length: 100, writes 7 bytes, then drops TCP.
     let v2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let v2_addr = v2_listener.local_addr().unwrap();
     let v2_srv = tokio::spawn(async move {
-        while let Ok((stream, _)) = v2_listener.accept().await {
+        while let Ok((mut stream, _)) = v2_listener.accept().await {
             tokio::spawn(async move {
-                let svc = service_fn(|_req: Request<Incoming>| async move {
-                    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(2);
-                    tokio::spawn(async move {
-                        let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"partial")))).await;
-                        std::future::pending::<()>().await;
-                        drop(tx);
-                    });
-                    let body = BoxBody::new(StreamBody::new(ReceiverStream::new(rx)));
-                    Ok::<_, Infallible>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .body(body)
-                            .unwrap(),
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
                     )
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
                     .await;
+                let _ = stream.flush().await;
+                drop(stream);
             });
         }
     });
@@ -684,25 +682,21 @@ async fn fault_05_stalled_mid_body_canary_cancel_trips_slo_rollback() {
             .header(http::header::HOST, "stalled.local")
             .body(Empty::<Bytes>::new())
             .unwrap();
-        let mut resp = sender.send_request(req).await.unwrap();
+        let resp = sender.send_request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let first = resp.frame().await.unwrap().unwrap().into_data().unwrap();
-        if first == Bytes::from_static(b"v1-healthy") {
-            drop(resp);
-            drop(sender);
-            conn_task.abort();
-            break;
-        }
-        assert_eq!(first, Bytes::from_static(b"partial"));
-        // Client aborts stalled body mid-stream!
-        drop(resp);
+        let collected = resp.into_body().collect().await;
         drop(sender);
         conn_task.abort();
+        if let Ok(ok_body) = collected
+            && ok_body.to_bytes() == Bytes::from_static(b"v1-healthy")
+        {
+            break;
+        }
     }
 
     let trip = tokio::time::timeout(Duration::from_secs(2), slo_rx.recv())
         .await
-        .expect("mid-body cancelled canary must trip SLO rollback")
+        .expect("mid-body upstream stream error must trip SLO rollback")
         .unwrap();
     assert_eq!(trip.canary_revision, "v2-canary");
     assert_eq!(trip.fallback_revision, "v1");
@@ -1241,6 +1235,7 @@ async fn fault_10_server_shutdown_timeout_reports_real_remaining_ws_count() {
                             .status(StatusCode::SWITCHING_PROTOCOLS)
                             .header(http::header::CONNECTION, "Upgrade")
                             .header(http::header::UPGRADE, "websocket")
+                            .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
                             .body(Empty::<Bytes>::new())
                             .unwrap(),
                     )

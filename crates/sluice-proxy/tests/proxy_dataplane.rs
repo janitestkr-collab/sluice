@@ -798,6 +798,7 @@ async fn end_to_end_sse_and_websocket_upgrade_guard_lifecycle() {
                             .status(StatusCode::SWITCHING_PROTOCOLS)
                             .header(http::header::CONNECTION, "Upgrade")
                             .header(http::header::UPGRADE, "websocket")
+                            .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
                             .body(BoxBody::new(Empty::<Bytes>::new().map_err(|n| match n {})))
                             .unwrap());
                     }

@@ -1,13 +1,97 @@
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
-use http::{HeaderMap, Uri};
+use http::{HeaderMap, Uri, Version};
 use sluice_proto::{MatchRule, ReplicaPhase, ServiceSpec};
 
+use crate::crypto::{constant_time_eq_32, hex_decode_32, hex_encode, hmac_sha256};
 use crate::drain::{ReplicaState, StreamGuard};
+use crate::error::ProxyError;
 use crate::hold_gate::HoldGate;
 use crate::slo::SloTracker;
+
+/// Minimum required length (bytes) for an `ExactRevisionPolicy::HmacSha256` signing secret.
+pub const MIN_EXACT_REVISION_HMAC_SECRET_LEN: usize = 32;
+
+/// Trust policy governing `StickyMode::ExactRevision` header routing overrides.
+///
+/// Defaults to [`ExactRevisionPolicy::Disabled`] (fail-closed) so untrusted external clients
+/// cannot pin 100% of requests directly onto a canary pool via a raw revision header.
+#[derive(Clone, Default)]
+pub enum ExactRevisionPolicy {
+    /// Fail-closed default: ignore `StickyMode::ExactRevision` header overrides and fall
+    /// through to normal weighted pool selection.
+    #[default]
+    Disabled,
+    /// Accept `StickyMode::ExactRevision` only when the header carries a valid constant-time
+    /// HMAC-SHA256 token formatted as `<revision_id>.<hex_hmac_sha256(secret, "<service>:<revision_id>")>`.
+    HmacSha256 { secret: Vec<u8> },
+    /// Explicitly trust raw `<revision_id>` headers (only safe behind a trusted internal
+    /// ingress that authenticates or strips external override headers).
+    TrustedInternal,
+}
+
+impl ExactRevisionPolicy {
+    /// Builds an HMAC-SHA256 verification policy, rejecting secrets shorter than 32 bytes.
+    pub fn hmac_sha256(secret: impl Into<Vec<u8>>) -> Result<Self, ProxyError> {
+        let secret = secret.into();
+        if secret.len() < MIN_EXACT_REVISION_HMAC_SECRET_LEN {
+            return Err(ProxyError::InvalidHttp(format!(
+                "exact-revision HMAC secret must be at least {MIN_EXACT_REVISION_HMAC_SECRET_LEN} bytes"
+            )));
+        }
+        Ok(Self::HmacSha256 { secret })
+    }
+}
+
+impl fmt::Debug for ExactRevisionPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("ExactRevisionPolicy::Disabled"),
+            Self::HmacSha256 { .. } => {
+                f.write_str("ExactRevisionPolicy::HmacSha256 { secret: [REDACTED] }")
+            }
+            Self::TrustedInternal => f.write_str("ExactRevisionPolicy::TrustedInternal"),
+        }
+    }
+}
+
+/// Signs an authenticated `StickyMode::ExactRevision` header token bound to `(service_name, revision_id)`.
+pub fn sign_exact_revision_token(secret: &[u8], service_name: &str, revision_id: &str) -> String {
+    let payload = exact_revision_mac_payload(service_name, revision_id);
+    let mac = hmac_sha256(secret, payload.as_bytes());
+    format!("{revision_id}.{}", hex_encode(&mac))
+}
+
+/// Verifies an HMAC-SHA256 signed `StickyMode::ExactRevision` header value in constant time
+/// and returns the authenticated `revision_id` on success.
+pub fn verify_exact_revision_token<'a>(
+    secret: &[u8],
+    service_name: &str,
+    header_value: &'a str,
+) -> Option<&'a str> {
+    if secret.len() < MIN_EXACT_REVISION_HMAC_SECRET_LEN {
+        return None;
+    }
+    let (revision_id, mac_hex) = header_value.trim().rsplit_once('.')?;
+    if revision_id.is_empty() {
+        return None;
+    }
+    let supplied_mac = hex_decode_32(mac_hex)?;
+    let payload = exact_revision_mac_payload(service_name, revision_id);
+    let expected_mac = hmac_sha256(secret, payload.as_bytes());
+    if constant_time_eq_32(&supplied_mac, &expected_mac) {
+        Some(revision_id)
+    } else {
+        None
+    }
+}
+
+fn exact_revision_mac_payload(service_name: &str, revision_id: &str) -> String {
+    format!("sluice-exact-rev:v1:{service_name}:{revision_id}")
+}
 
 /// Sticky routing mode when matching a configured affinity header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +168,7 @@ pub struct RollbackResult {
 #[derive(Debug)]
 pub struct RoutingTable {
     snapshot: ArcSwap<RoutingSnapshot>,
+    exact_revision_policy: ArcSwap<ExactRevisionPolicy>,
     write_lock: Mutex<()>,
     pool_counter: AtomicU64,
     replica_counter: AtomicU64,
@@ -93,10 +178,21 @@ impl RoutingTable {
     pub fn new(initial: RoutingSnapshot) -> Arc<Self> {
         Arc::new(Self {
             snapshot: ArcSwap::from_pointee(initial),
+            exact_revision_policy: ArcSwap::from_pointee(ExactRevisionPolicy::Disabled),
             write_lock: Mutex::new(()),
             pool_counter: AtomicU64::new(0),
             replica_counter: AtomicU64::new(0),
         })
+    }
+
+    /// Configures the trust policy applied to `StickyMode::ExactRevision` headers.
+    pub fn set_exact_revision_policy(&self, policy: ExactRevisionPolicy) {
+        self.exact_revision_policy.store(Arc::new(policy));
+    }
+
+    /// Returns a clone of the active `ExactRevisionPolicy`.
+    pub fn exact_revision_policy(&self) -> ExactRevisionPolicy {
+        (**self.exact_revision_policy.load()).clone()
     }
 
     pub fn load_full(&self) -> Arc<RoutingSnapshot> {
@@ -299,16 +395,28 @@ impl RoutingTable {
     }
 
     fn select_from_route(&self, route: &ServiceRoute, headers: &HeaderMap) -> SelectionAttempt {
-        // 1) ExactRevision sticky override, if configured and header is present.
+        // 1) ExactRevision sticky override, strictly gated by `exact_revision_policy` so
+        //    untrusted external headers cannot pin traffic onto canary pools.
         if let Some(sticky) = &route.sticky
             && sticky.mode == StickyMode::ExactRevision
             && let Some(val) = header_str(headers, &sticky.header_name)
-            && let Some(pool) = route.pools.iter().find(|p| p.revision_id == val)
         {
-            match self.acquire_from_pool(route, pool) {
-                SelectionAttempt::Selected(dec) => return SelectionAttempt::Selected(dec),
-                SelectionAttempt::RaceRetry => return SelectionAttempt::RaceRetry,
-                SelectionAttempt::NoHealthy => {}
+            let policy = self.exact_revision_policy.load();
+            let authorized_revision = match policy.as_ref() {
+                ExactRevisionPolicy::Disabled => None,
+                ExactRevisionPolicy::HmacSha256 { secret } => {
+                    verify_exact_revision_token(secret, &route.spec.name, val)
+                }
+                ExactRevisionPolicy::TrustedInternal => Some(val),
+            };
+            if let Some(rev) = authorized_revision
+                && let Some(pool) = route.pools.iter().find(|p| p.revision_id == rev)
+            {
+                match self.acquire_from_pool(route, pool) {
+                    SelectionAttempt::Selected(dec) => return SelectionAttempt::Selected(dec),
+                    SelectionAttempt::RaceRetry => return SelectionAttempt::RaceRetry,
+                    SelectionAttempt::NoHealthy => {}
+                }
             }
         }
 
@@ -425,14 +533,177 @@ enum SelectionAttempt {
     NoHealthy,
 }
 
+/// Validates and canonicalizes an incoming URI path before route matching and upstream
+/// forwarding.
+///
+/// Rejects path-traversal and smuggling sequences including `..`, `.`, `%2e%2e`, `%2e`, `%2f`,
+/// `//`, backslashes (`\` / `%5c`), control/NUL bytes, malformed percent-encoding, and
+/// matrix-parameter dot segments (`..;` / `.;`). Decodes RFC 3986 §2.3 unreserved
+/// percent-encoded ASCII bytes so `/%61dmin` and `/admin` route identically.
+pub fn validate_and_normalize_path(raw_path: &str) -> Result<String, ProxyError> {
+    if raw_path.is_empty() || !raw_path.starts_with('/') {
+        return Err(ProxyError::InvalidHttp(
+            "request path must begin with '/'".to_owned(),
+        ));
+    }
+    if raw_path.contains("//") {
+        return Err(ProxyError::InvalidHttp(
+            "empty path segment ('//') is not permitted".to_owned(),
+        ));
+    }
+
+    let bytes = raw_path.as_bytes();
+    let mut normalized = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return Err(ProxyError::InvalidHttp(
+                "backslash in request path is not permitted".to_owned(),
+            ));
+        }
+        if !(0x20..0x7f).contains(&b) {
+            return Err(ProxyError::InvalidHttp(
+                "control or non-ASCII byte in request path is not permitted".to_owned(),
+            ));
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ProxyError::InvalidHttp(
+                    "truncated percent-encoding in request path".to_owned(),
+                ));
+            }
+            let Some(hi) = decode_hex_nibble(bytes[i + 1]) else {
+                return Err(ProxyError::InvalidHttp(
+                    "invalid percent-encoding in request path".to_owned(),
+                ));
+            };
+            let Some(lo) = decode_hex_nibble(bytes[i + 2]) else {
+                return Err(ProxyError::InvalidHttp(
+                    "invalid percent-encoding in request path".to_owned(),
+                ));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == b'/' {
+                return Err(ProxyError::InvalidHttp(
+                    "percent-encoded slash ('%2f') in request path is not permitted".to_owned(),
+                ));
+            }
+            if decoded == b'\\' {
+                return Err(ProxyError::InvalidHttp(
+                    "percent-encoded backslash ('%5c') in request path is not permitted".to_owned(),
+                ));
+            }
+            if decoded < 0x20 || decoded == 0x7f {
+                return Err(ProxyError::InvalidHttp(
+                    "percent-encoded control byte in request path is not permitted".to_owned(),
+                ));
+            }
+            if is_rfc3986_unreserved(decoded) {
+                normalized.push(decoded as char);
+            } else {
+                normalized.push('%');
+                normalized.push(upper_hex_char(hi));
+                normalized.push(upper_hex_char(lo));
+            }
+            i += 3;
+        } else {
+            normalized.push(b as char);
+            i += 1;
+        }
+    }
+
+    if normalized.contains("//") {
+        return Err(ProxyError::InvalidHttp(
+            "empty path segment ('//') is not permitted".to_owned(),
+        ));
+    }
+
+    for seg in normalized[1..].split('/') {
+        if seg == "." || seg == ".." || seg.starts_with("..;") || seg.starts_with(".;") {
+            return Err(ProxyError::InvalidHttp(
+                "dot-segment path traversal is not permitted".to_owned(),
+            ));
+        }
+    }
+
+    Ok(normalized)
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn upper_hex_char(nibble: u8) -> char {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    HEX[(nibble & 0x0f) as usize] as char
+}
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Validates RFC 9112 §3.2 / RFC 9113 §8.3.1 `Host` and `:authority` invariants.
+///
+/// Rejects duplicate `Host` headers, invalid/empty `Host` values, and any request where
+/// both URI `:authority` and `Host` are present and disagree case-insensitively.
+pub(crate) fn validate_request_host_and_authority(
+    version: Version,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<(), ProxyError> {
+    let mut host_iter = headers.get_all(http::header::HOST).iter();
+    let host_header = match (host_iter.next(), host_iter.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return Err(ProxyError::InvalidHttp(
+                "duplicate Host headers are not permitted".to_owned(),
+            ));
+        }
+        (Some(val), None) => {
+            let s = val.to_str().map_err(|_| {
+                ProxyError::InvalidHttp("Host header is not valid UTF-8".to_owned())
+            })?;
+            if s.is_empty() || s.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+                return Err(ProxyError::InvalidHttp(
+                    "Host header is empty or contains invalid characters".to_owned(),
+                ));
+            }
+            Some(s)
+        }
+    };
+
+    if let (Some(authority), Some(host)) = (uri.authority(), host_header)
+        && !authority.as_str().eq_ignore_ascii_case(host)
+    {
+        let label = if version == Version::HTTP_2 {
+            "HTTP/2 :authority"
+        } else {
+            "URI authority"
+        };
+        return Err(ProxyError::InvalidHttp(format!(
+            "{label} '{authority}' disagrees with Host header '{host}'"
+        )));
+    }
+
+    Ok(())
+}
+
 fn match_service<'a>(
     services: &'a [ServiceRoute],
     listen_port: u16,
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Option<&'a ServiceRoute> {
-    let req_host = extract_request_host(uri, headers);
-    let req_path = uri.path();
+    let normalized_path = validate_and_normalize_path(uri.path()).ok()?;
+    let req_path = normalized_path.as_str();
+    let req_host = extract_request_host(uri, headers)?;
 
     let mut best: Option<((u8, usize), &'a ServiceRoute)> = None;
     for svc in services {
@@ -472,11 +743,22 @@ fn match_service<'a>(
     best.map(|(_, svc)| svc)
 }
 
-fn extract_request_host<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
-    headers
-        .get(http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| uri.authority().map(|a| a.as_str()))
+/// Returns `None` on invalid/conflicting host headers (fail closed), or `Some(Option<&str>)`
+/// representing the validated request host (which may be absent for `PathPrefix`/`ListenPort`).
+fn extract_request_host<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<Option<&'a str>> {
+    let mut host_iter = headers.get_all(http::header::HOST).iter();
+    let host_header = match (host_iter.next(), host_iter.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return None,
+        (Some(v), None) => Some(v.to_str().ok()?),
+    };
+    let authority = uri.authority().map(|a| a.as_str());
+    if let (Some(auth), Some(host)) = (authority, host_header)
+        && !auth.eq_ignore_ascii_case(host)
+    {
+        return None;
+    }
+    Some(authority.or(host_header))
 }
 
 fn host_matches(req_host: &str, rule_host: &str) -> bool {
