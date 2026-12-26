@@ -186,14 +186,14 @@ SOURCE_MUTANTS: List[SourceMutant] = [
         invariant="CTR-1",
         description="to_virtax_egress(EgressPolicy::None) emits fail-open empty Rules([]) instead of Everything(false)",
         target=(
-            "EgressPolicy::None => Egress {\n"
+            "EgressPolicy::None => Ok(Egress {\n"
             "            egress: Some(egress::Egress::Everything(false)),\n"
-            "        },"
+            "        }),"
         ),
         replacement=(
-            "EgressPolicy::None => Egress {\n"
+            "EgressPolicy::None => Ok(Egress {\n"
             "            egress: Some(egress::Egress::Rules(Rules { rules: Vec::new() })),\n"
-            "        },"
+            "        }),"
         ),
         test_cmd=[
             "cargo",
