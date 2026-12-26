@@ -10,7 +10,8 @@
 #   sluice up -f examples/nginx-blue-green.toml
 #   sluice deploy nginx-blue-green --revision blue --image nginx:alpine --replicas 2 --capture-point
 #   sluice cutover nginx-blue-green --to green --image nginx:alpine --replicas 2 --keep-old
-#   sluice rollback nginx-blue-green --to blue
+#   # `--keep-old` keeps `blue` replicas `Quiesced`; switch back with `cutover --to blue` to reactivate them cleanly with 0 drops:
+#   sluice cutover nginx-blue-green --to blue
 
 name = "nginx-blue-green"
 protocol = "http1"

@@ -25,7 +25,7 @@ All flags below are parsed by `crates/sluice-ctrl/src/main.rs` (plus `SLUICE_BEA
 | `--cors-origin <URL>` | — | *(loopback only)* | Repeatable extra CORS origins for remote Operator Workbench deployments. |
 | `--beacon-uds <PATH>` | `SLUICE_BEACON_UDS` | *(none)* | Linux `SO_PEERCRED` Unix domain socket (recommended: `/run/sluice/beacons.sock`, mode `0o660`). |
 | `--beacon-uid <UID>` | — | `[0]` when omitted | Repeatable numeric peer UIDs permitted on `--beacon-uds`. |
-| `--beacon-user <USER>` | — | `virtax-sluice-hostd` | Repeatable peer usernames dynamically resolved via `getpwnam_r` (`5s` cooldown). |
+| `--beacon-user <USER>` | — | `virtax-sluice-hostd` *(when both `--beacon-user` and `--beacon-uid` are omitted)* | Repeatable peer usernames dynamically resolved via `getpwnam_r` (`5s` cooldown). |
 | *(env only)* | `SLUICE_BEACON_GROUP` | *(auto single peer GID)* | Group name assigned (`chown`) to the `0o660` `--beacon-uds` socket. **Always set this when `sluiced` may start before `virtax-worker` creates `virtax-sluice-hostd` or when multiple beacon users share the socket.** |
 | `--beacon-loopback <ADDR>` | `SLUICE_BEACON_LOOPBACK` | *(none)* | Fallback HMAC-SHA256 TCP beacon listener; **must** be loopback (`127.0.0.0/8` or `::1`). |
 | `--beacon-secret <SECRET>` | `SLUICE_BEACON_SECRET` | *(none)* | Shared secret (`>= 32` bytes) required when `--beacon-loopback` is set. |
@@ -36,7 +36,7 @@ All flags below are parsed by `crates/sluice-ctrl/src/main.rs` (plus `SLUICE_BEA
 | `--settle-delay-ms <MS>` | `SLUICE_SETTLE_DELAY_MS` | `3000` | Post-boot settle delay before Point capture (mitigates Virtax `#2008` early capture races). |
 | `--pool-budget-limit <F64>` | `SLUICE_POOL_BUDGET_LIMIT` | `0.75` | Max usable storage-pool ratio allowed for new Point captures and `DiskBank` copies (mitigates `#1936`). |
 | `--auto-promote-without-beacon` | — | `false` | Promote VMs to `Healthy` immediately on `Phase::Running` (for workloads without `sluice-guestd`). |
-| `--otlp-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(disabled)* | Non-blocking OTLP/HTTP JSON collector base URL (e.g. `http://127.0.0.1:4318`) for `v1/traces` & `v1/metrics`. |
+| `--otlp-endpoint <URL>` | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(disabled)* | Non-blocking OTLP/HTTP JSON collector base URL (e.g. `http://127.0.0.1:4318`) for runtime `v1/traces` span export (Prometheus `/metrics` serves pull metrics; `OtlpExporter::export_metrics_snapshot` is an opt-in library `v1/metrics` push API). |
 
 ### 1.2 Day-1 Production Startup (systemd & Beacon UDS Permissions)
 
@@ -197,7 +197,7 @@ The bundled dashboard (`docs/grafana-sluice-dashboard.json`, UID `sluice-virtax-
 
 ### 3.3 Non-Blocking OTLP/HTTP JSON Export & Live SSE Stream
 
-- **OTLP traces & metrics:** Pass `--otlp-endpoint http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_ENDPOINT`). `OtlpExporter` batches up to `32` spans every `100ms` over a bounded `1024`-span `try_send` channel (`3s` HTTP timeout) so a slow or down collector **never** stalls cutovers, drains, or burst forks. Endpoint credentials and query parameters are stripped by `redact_url_for_log` before logging.
+- **OTLP `v1/traces` export:** Pass `--otlp-endpoint http://127.0.0.1:4318` (or `OTEL_EXPORTER_OTLP_ENDPOINT`). At runtime `sluiced`'s `OtlpExporter` worker exports `v1/traces` spans, batching up to `32` spans every `100ms` over a bounded `1024`-span `try_send` channel (`3s` HTTP timeout) so a slow or down collector **never** stalls cutovers, drains, or burst forks. Runtime metrics are served via Prometheus `/metrics` (Section 3.1), while `OtlpExporter::export_metrics_snapshot` provides an opt-in Rust library API for programmatic `v1/metrics` snapshots. Endpoint credentials and query parameters are stripped by `redact_url_for_log` before logging.
 - **Live event stream (`/v1/stream`):** Subscribe to real-time JSON receipt events with lossless replay via `Last-Event-ID` or `?after=<seq>` (capped at `64` concurrent SSE clients):
 
 ```bash
@@ -218,7 +218,7 @@ curl -N -H "Authorization: Bearer ${SLUICE_API_TOKEN}" \
    ```bash
    sluice logs <service> --kind pool_budget_blocked --limit 10
    sluice status <service> --telemetry
-   vx pool status
+   vx cluster pool --json
    ```
 2. Check retained Points (`<= 3` per service) and unused disks on Virtax:
    ```bash
@@ -266,7 +266,7 @@ curl -N -H "Authorization: Bearer ${SLUICE_API_TOKEN}" \
 
 ### 4.4 `SIGKILL` / Control-Plane Crash & SQLite WAL Replay (`reconcile_after_restart`)
 
-**Mechanism:** `StateStore` (`crates/sluice-ctrl/src/store.rs:85-100`) persists every service spec, active/canary revision, replica, golden Point, `DiskBank` entry, and receipt event in SQLite with `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`. During cutovers, `Orchestrator` commits the new `active_revision` to SQLite WAL **before** stopping replaced old VMs (`CTR-3`), guaranteeing a crash mid-cutover never strands traffic on deleted replicas.
+**Mechanism:** `StateStore` (`crates/sluice-ctrl/src/store.rs:94-101`) persists every service spec, active/canary revision, replica, golden Point, `DiskBank` entry, and receipt event in SQLite with `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`. During cutovers, `Orchestrator` commits the new `active_revision` to SQLite WAL **before** stopping replaced old VMs (the WAL-before-stop durability invariant `CTR-3` defined in [`crates/sluice-model/src/model.rs`](../crates/sluice-model/src/model.rs)), guaranteeing a crash mid-cutover never strands traffic on deleted replicas.
 
 When `sluiced` restarts after `SIGKILL`, `Orchestrator::reconcile_after_restart` (`crates/sluice-ctrl/src/orchestrator.rs:1294-1630`) automatically runs five mechanical recovery stages before opening the API listener:
 
@@ -293,5 +293,5 @@ sqlite3 /var/lib/sluice/sluiced.db "PRAGMA journal_mode; PRAGMA integrity_check;
 ### 4.5 Beacon `SO_PEERCRED` / `403` Spoof & Zero-Egress Drop Triage
 
 - **`EACCES` connecting to `/run/sluice/beacons.sock`:** Confirm `stat -c '%a %U:%G' /run/sluice/beacons.sock` reports `660` with a group containing `virtax-sluice-hostd`. Set `SLUICE_BEACON_GROUP=sluice-beacon` in `/etc/sluice/sluiced.env` and restart `sluiced`.
-- **Unexpected `beacon_spoof_rejected_403` events:** Inspect `sluice logs <service> --kind beacon_spoof_rejected_403`. `sluice-hostd` rejects any guest whose `claimed_machine` disagrees with `virtax.cluster.Hosted/WhoIs(peer_ip)`. Investigate guest compromise or check [`docs/UPSTREAM_BUG_REPORT.md`](UPSTREAM_BUG_REPORT.md) if running custom guest services across `FromPoint` forks.
+- **Unexpected `403` spoofed readiness beacon rejections:** Inspect the `sluice-hostd` host service logs (`/var/lib/virtax/services/host/sluice-hostd/log`, e.g. `rejected spoofed readiness beacon` or `Hosted/WhoIs rejected caller`). `sluice-hostd` rejects any guest whose `claimed_machine` disagrees with `virtax.cluster.Hosted/WhoIs(peer_ip)` locally with HTTP `403` without forwarding rejected beacons to `sluiced` (when inspecting `ProofReport` receipts from benchmark/proof runs, the serialized event kind is `beacon_spoof_rejected403`). Investigate guest compromise or check [`docs/UPSTREAM_BUG_REPORT.md`](UPSTREAM_BUG_REPORT.md) if running custom guest services across `FromPoint` forks.
 - **Unexpected outbound blocks (`VIRTAX_DROPS[9]` / `egress`):** Run `sluice status <service> --telemetry` or inspect `sluice_virtax_drops_total{reason="egress"}`. Confirm required internal dependencies are explicitly declared under `[egress_mode]` `mode = "rules"` (`[[egress_mode.rules]]`) with exact CIDR, protocol, and port range (see [`examples/zero-egress-api.toml`](../examples/zero-egress-api.toml)).

@@ -1988,3 +1988,67 @@ async fn otlp_exporter_preserves_query_string_on_wire_for_traces_and_metrics() {
     drop(exporter);
     srv.abort();
 }
+
+#[test]
+fn example_batch_cutover_json_deserializes_into_cutover_batch_request() {
+    let batch_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/batch-cutover.json");
+    let raw = std::fs::read_to_string(&batch_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", batch_path.display()));
+    assert!(
+        raw.len() <= MAX_CUTOVER_BATCH_BODY_BYTES,
+        "examples/batch-cutover.json exceeds MAX_CUTOVER_BATCH_BODY_BYTES"
+    );
+
+    let batch: CutoverBatchRequest = serde_json::from_str(&raw).unwrap_or_else(|e| {
+        panic!(
+            "failed to parse {} as sluice_ctrl::CutoverBatchRequest: {e}",
+            batch_path.display()
+        )
+    });
+
+    assert_eq!(batch.max_concurrency, Some(2));
+    assert_eq!(batch.items.len(), 3);
+    assert!(batch.items.len() <= MAX_BATCH_CUTOVER_ITEMS);
+
+    let by_service: BTreeMap<&str, &CutoverBatchItem> = batch
+        .items
+        .iter()
+        .map(|item| (item.service.as_str(), item))
+        .collect();
+    assert_eq!(
+        by_service.len(),
+        batch.items.len(),
+        "examples/batch-cutover.json must not contain duplicate services"
+    );
+
+    let payments = by_service
+        .get("payments-grpc")
+        .expect("payments-grpc item in batch-cutover.json");
+    assert_eq!(payments.request.to_revision, "v2");
+    assert_eq!(payments.request.replicas, Some(2));
+    assert_eq!(
+        payments.request.image.as_deref(),
+        Some("127.0.0.1:5000/payments:v2")
+    );
+    assert!(payments.request.stop_old);
+
+    let nginx = by_service
+        .get("nginx-blue-green")
+        .expect("nginx-blue-green item in batch-cutover.json");
+    assert_eq!(nginx.request.to_revision, "green");
+    assert_eq!(nginx.request.replicas, Some(2));
+    assert_eq!(nginx.request.image.as_deref(), Some("nginx:alpine"));
+    assert!(!nginx.request.stop_old);
+
+    let zero_egress = by_service
+        .get("zero-egress-api")
+        .expect("zero-egress-api item in batch-cutover.json");
+    assert_eq!(zero_egress.request.to_revision, "v2");
+    assert_eq!(zero_egress.request.replicas, Some(1));
+    assert_eq!(
+        zero_egress.request.image.as_deref(),
+        Some("127.0.0.1:5000/api:v2")
+    );
+    assert!(zero_egress.request.stop_old);
+}
