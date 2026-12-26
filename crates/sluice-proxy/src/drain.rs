@@ -1,10 +1,31 @@
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sluice_proto::{DrainPolicy, ReplicaPhase, TransportMode, UpstreamProtocol};
 use tokio::sync::Notify;
+
+/// 64-byte cache-line aligned wrapper preventing false sharing across worker threads on hot atomics.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> CachePadded<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Network endpoint metadata for a single upstream VM replica.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +54,10 @@ pub struct ReplicaState {
     pub id: String,
     pub revision_id: String,
     pub endpoint: BackendEndpoint,
-    phase: AtomicU8,
-    in_flight: AtomicUsize,
-    active_ws: AtomicUsize,
-    total_requests: AtomicU64,
+    phase: CachePadded<AtomicU8>,
+    in_flight: CachePadded<AtomicUsize>,
+    active_ws: CachePadded<AtomicUsize>,
+    total_requests: CachePadded<AtomicU64>,
     drained_notify: Notify,
 }
 
@@ -69,10 +90,10 @@ impl ReplicaState {
             id: id.into(),
             revision_id: revision_id.into(),
             endpoint,
-            phase: AtomicU8::new(initial_phase.as_u8()),
-            in_flight: AtomicUsize::new(0),
-            active_ws: AtomicUsize::new(0),
-            total_requests: AtomicU64::new(0),
+            phase: CachePadded::new(AtomicU8::new(initial_phase.as_u8())),
+            in_flight: CachePadded::new(AtomicUsize::new(0)),
+            active_ws: CachePadded::new(AtomicUsize::new(0)),
+            total_requests: CachePadded::new(AtomicU64::new(0)),
             drained_notify: Notify::new(),
         })
     }
@@ -237,5 +258,43 @@ impl WsGuard {
 impl Drop for WsGuard {
     fn drop(&mut self) {
         self.replica.release_ws_slot();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn replica_state_hot_atomics_lie_on_distinct_cache_lines() {
+        assert!(std::mem::align_of::<CachePadded<AtomicUsize>>() >= 64);
+        assert!(std::mem::align_of::<ReplicaState>() >= 64);
+
+        let replica = ReplicaState::new(
+            "mch_pad",
+            "v1",
+            BackendEndpoint {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+                machine_id: "mch_pad".to_owned(),
+                transport: TransportMode::DirectOverlay,
+                protocol: UpstreamProtocol::Http1,
+            },
+            ReplicaPhase::Healthy,
+        );
+
+        let phase_addr = std::ptr::from_ref(&replica.phase) as usize;
+        let in_flight_addr = std::ptr::from_ref(&replica.in_flight) as usize;
+        let active_ws_addr = std::ptr::from_ref(&replica.active_ws) as usize;
+        let total_req_addr = std::ptr::from_ref(&replica.total_requests) as usize;
+
+        assert_eq!(phase_addr % 64, 0);
+        assert_eq!(in_flight_addr % 64, 0);
+        assert_eq!(active_ws_addr % 64, 0);
+        assert_eq!(total_req_addr % 64, 0);
+
+        assert!(phase_addr.abs_diff(in_flight_addr) >= 64);
+        assert!(in_flight_addr.abs_diff(active_ws_addr) >= 64);
+        assert!(active_ws_addr.abs_diff(total_req_addr) >= 64);
     }
 }

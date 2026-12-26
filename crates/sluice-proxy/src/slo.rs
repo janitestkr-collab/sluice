@@ -4,6 +4,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sluice_proto::SloPolicy;
 
+use crate::drain::CachePadded;
+
 /// Number of 1-second rolling buckets tracked by `SloTracker`.
 pub const SLO_BUCKETS: usize = 10;
 
@@ -110,6 +112,7 @@ impl BucketData {
 
 /// Per-slot synchronized bucket preventing preempted-writer rollover corruption and torn reads.
 #[derive(Debug)]
+#[repr(align(64))]
 struct SloBucket {
     inner: Mutex<BucketData>,
 }
@@ -157,7 +160,8 @@ pub struct SloTracker {
     policy: SloPolicy,
     origin: Instant,
     buckets: [SloBucket; SLO_BUCKETS],
-    tripped: AtomicBool,
+    tripped: CachePadded<AtomicBool>,
+    has_violation: CachePadded<AtomicBool>,
 }
 
 impl SloTracker {
@@ -166,7 +170,8 @@ impl SloTracker {
             policy,
             origin: Instant::now(),
             buckets: std::array::from_fn(|_| SloBucket::new()),
-            tripped: AtomicBool::new(false),
+            tripped: CachePadded::new(AtomicBool::new(false)),
+            has_violation: CachePadded::new(AtomicBool::new(false)),
         })
     }
 
@@ -206,6 +211,13 @@ impl SloTracker {
         latency_us: u64,
         stream_error: bool,
     ) -> Option<SloTripReason> {
+        let is_err = stream_error || status_code >= 500 || grpc_status.is_some_and(|c| c != 0);
+        let max_p99_us = self.policy.max_p99_ms.saturating_mul(1_000);
+        let is_slow = max_p99_us > 0 && latency_us > max_p99_us;
+        if is_err || is_slow {
+            self.has_violation.store(true, Ordering::Release);
+        }
+
         let idx = (epoch_sec as usize) % SLO_BUCKETS;
         self.buckets[idx].record_for_epoch(
             epoch_sec,
@@ -216,6 +228,16 @@ impl SloTracker {
         );
 
         if !self.policy.auto_rollback || self.is_tripped() {
+            return None;
+        }
+
+        // Exact mathematical fast path: if no bucket has ever recorded an error or above-budget
+        // latency and `max_5xx_ratio >= 0`, neither error_ratio nor p99 can exceed thresholds.
+        if !is_err
+            && !is_slow
+            && self.policy.max_5xx_ratio >= 0.0
+            && !self.has_violation.load(Ordering::Acquire)
+        {
             return None;
         }
 
@@ -237,7 +259,6 @@ impl SloTracker {
             return None;
         }
 
-        let max_p99_us = self.policy.max_p99_ms.saturating_mul(1_000);
         if max_p99_us > 0
             && snap.p99_latency_us > max_p99_us
             && !self.tripped.swap(true, Ordering::AcqRel)

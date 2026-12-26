@@ -24,10 +24,11 @@ pub use connector::{
 pub use drain::{BackendEndpoint, DrainOutcome, ReplicaState, StreamGuard, WsGuard};
 pub use error::ProxyError;
 pub use h2_drain::{
-    DEFAULT_H2_HANDSHAKE_TIMEOUT, DEFAULT_H2_MAX_CONCURRENT_RESET_STREAMS,
+    DEFAULT_H2_HANDSHAKE_TIMEOUT, DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE,
+    DEFAULT_H2_INITIAL_WINDOW_SIZE, DEFAULT_H2_MAX_CONCURRENT_RESET_STREAMS,
     DEFAULT_H2_MAX_CONCURRENT_STREAMS, DEFAULT_H2_MAX_FRAME_SIZE, DEFAULT_H2_MAX_HEADER_LIST_SIZE,
-    DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS, DEFAULT_H2_RESET_STREAM_DURATION, H2DrainReport,
-    H2ServerLimits, serve_h2_with_two_step_goaway,
+    DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS, DEFAULT_H2_MAX_SEND_BUFFER_SIZE,
+    DEFAULT_H2_RESET_STREAM_DURATION, H2DrainReport, H2ServerLimits, serve_h2_with_two_step_goaway,
 };
 pub use hold_gate::{HoldError, HoldGate, HoldGateStats, WakeCallback};
 pub use proxy::{
@@ -47,5 +48,7 @@ pub use server::{
 pub use slo::{SLO_BUCKETS, SloSnapshot, SloTracker, SloTripEvent, SloTripReason};
 pub use tls::{build_tls_acceptor, crypto_provider};
 pub use upstream::{
-    DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT, UpstreamBody, UpstreamPool,
+    DEFAULT_UPSTREAM_H2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_UPSTREAM_H2_INITIAL_WINDOW_SIZE,
+    DEFAULT_UPSTREAM_H2_MAX_SEND_BUFFER_SIZE, DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
+    UpstreamBody, UpstreamPool,
 };

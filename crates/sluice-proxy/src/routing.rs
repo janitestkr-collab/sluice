@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +8,7 @@ use http::{HeaderMap, Uri, Version};
 use sluice_proto::{MatchRule, ReplicaPhase, ServiceSpec};
 
 use crate::crypto::{constant_time_eq_32, hex_decode_32, hex_encode, hmac_sha256};
-use crate::drain::{ReplicaState, StreamGuard};
+use crate::drain::{CachePadded, ReplicaState, StreamGuard};
 use crate::error::ProxyError;
 use crate::hold_gate::HoldGate;
 use crate::slo::SloTracker;
@@ -170,8 +171,8 @@ pub struct RoutingTable {
     snapshot: ArcSwap<RoutingSnapshot>,
     exact_revision_policy: ArcSwap<ExactRevisionPolicy>,
     write_lock: Mutex<()>,
-    pool_counter: AtomicU64,
-    replica_counter: AtomicU64,
+    pool_counter: CachePadded<AtomicU64>,
+    replica_counter: CachePadded<AtomicU64>,
 }
 
 impl RoutingTable {
@@ -180,8 +181,8 @@ impl RoutingTable {
             snapshot: ArcSwap::from_pointee(initial),
             exact_revision_policy: ArcSwap::from_pointee(ExactRevisionPolicy::Disabled),
             write_lock: Mutex::new(()),
-            pool_counter: AtomicU64::new(0),
-            replica_counter: AtomicU64::new(0),
+            pool_counter: CachePadded::new(AtomicU64::new(0)),
+            replica_counter: CachePadded::new(AtomicU64::new(0)),
         })
     }
 
@@ -230,10 +231,30 @@ impl RoutingTable {
     /// Automatically retries across snapshot boundaries if a replica transitions to `Draining`
     /// concurrently during an atomic cutover.
     pub fn resolve(&self, listen_port: u16, uri: &Uri, headers: &HeaderMap) -> RouteResolution {
+        let Ok(normalized_path) = validate_and_normalize_path(uri.path()) else {
+            return RouteResolution::NotFound;
+        };
+        let Some(req_host) = extract_request_host(uri, headers) else {
+            return RouteResolution::NotFound;
+        };
+        self.resolve_validated(listen_port, normalized_path.as_ref(), req_host, headers)
+    }
+
+    /// Hot-path lock-free lookup when path and host/:authority have already been validated
+    /// and canonicalized by the caller (`SluiceProxy`), avoiding redundant path scans.
+    pub(crate) fn resolve_validated(
+        &self,
+        listen_port: u16,
+        req_path: &str,
+        req_host: Option<&str>,
+        headers: &HeaderMap,
+    ) -> RouteResolution {
         for _ in 0..8 {
             let snap = self.snapshot.load();
             let snapshot_gen = snap.generation;
-            let Some(route) = match_service(&snap.services, listen_port, uri, headers) else {
+            let Some(route) =
+                match_service_validated(&snap.services, listen_port, req_path, req_host)
+            else {
                 return RouteResolution::NotFound;
             };
 
@@ -258,7 +279,7 @@ impl RoutingTable {
 
         // Final deterministic pass after rapid concurrent flips.
         let snap = self.snapshot.load();
-        match match_service(&snap.services, listen_port, uri, headers) {
+        match match_service_validated(&snap.services, listen_port, req_path, req_host) {
             Some(route) => match self.select_from_route(route, headers) {
                 SelectionAttempt::Selected(decision) => RouteResolution::Selected(decision),
                 SelectionAttempt::RaceRetry | SelectionAttempt::NoHealthy => {
@@ -420,7 +441,72 @@ impl RoutingTable {
             }
         }
 
+        // Fast path for the common single-pool route (zero heap allocation, zero counter RMW).
+        if route.pools.len() == 1 {
+            let pool = &route.pools[0];
+            if pool.weight == 0 {
+                return SelectionAttempt::NoHealthy;
+            }
+            return self.acquire_from_pool(route, pool);
+        }
+
         // 2) Candidate weighted pools that have at least one healthy replica.
+        // Avoid heap allocation for routes with <= 8 revision pools.
+        if route.pools.len() <= 8 {
+            let mut stack_eligible: [Option<&RevisionPool>; 8] = [None; 8];
+            let mut count = 0usize;
+            let mut total_weight: u64 = 0;
+            for pool in &route.pools {
+                if pool.weight == 0 {
+                    continue;
+                }
+                if pool
+                    .replicas
+                    .iter()
+                    .any(|r| r.phase() == ReplicaPhase::Healthy)
+                {
+                    stack_eligible[count] = Some(pool);
+                    count += 1;
+                    total_weight += u64::from(pool.weight);
+                }
+            }
+            if count == 0 || total_weight == 0 {
+                return SelectionAttempt::NoHealthy;
+            }
+            if count == 1 {
+                return self.acquire_from_pool(route, stack_eligible[0].expect("checked count"));
+            }
+            let ticket = self.weighted_pool_ticket_iter(
+                route,
+                headers,
+                stack_eligible[..count].iter().flatten().copied(),
+                total_weight,
+            );
+            let mut cursor = 0u64;
+            let mut chosen_idx = count - 1;
+            for (idx, pool) in stack_eligible[..count].iter().flatten().enumerate() {
+                cursor += u64::from(pool.weight);
+                if ticket < cursor {
+                    chosen_idx = idx;
+                    break;
+                }
+            }
+            let mut saw_race = false;
+            for offset in 0..count {
+                let pool = stack_eligible[(chosen_idx + offset) % count].expect("valid pool slot");
+                match self.acquire_from_pool(route, pool) {
+                    SelectionAttempt::Selected(dec) => return SelectionAttempt::Selected(dec),
+                    SelectionAttempt::RaceRetry => saw_race = true,
+                    SelectionAttempt::NoHealthy => {}
+                }
+            }
+            return if saw_race {
+                SelectionAttempt::RaceRetry
+            } else {
+                SelectionAttempt::NoHealthy
+            };
+        }
+
         let mut eligible: Vec<&RevisionPool> = Vec::with_capacity(route.pools.len());
         let mut total_weight: u64 = 0;
         for pool in &route.pools {
@@ -441,23 +527,12 @@ impl RoutingTable {
             return SelectionAttempt::NoHealthy;
         }
 
-        let ticket = if let Some(sticky) = &route.sticky
-            && sticky.mode == StickyMode::ConsistentHash
-            && let Some(val) = header_str(headers, &sticky.header_name)
-        {
-            fnv1a64(val.as_bytes()) % total_weight
-        } else {
-            let mut weight_gcd = 0u64;
-            for pool in &eligible {
-                weight_gcd = gcd_u64(weight_gcd, u64::from(pool.weight));
-            }
-            let weight_gcd = weight_gcd.max(1);
-            let reduced_total = total_weight / weight_gcd;
-            let stride = golden_coprime_stride(reduced_total);
-            let seq = self.pool_counter.fetch_add(1, Ordering::Relaxed);
-            let reduced_ticket = (seq.wrapping_mul(stride)) % reduced_total;
-            reduced_ticket * weight_gcd
-        };
+        let ticket = self.weighted_pool_ticket_iter(
+            route,
+            headers,
+            eligible.iter().copied(),
+            total_weight,
+        );
 
         let mut cursor = 0u64;
         let mut chosen_idx = eligible.len() - 1;
@@ -487,13 +562,88 @@ impl RoutingTable {
         }
     }
 
+    fn weighted_pool_ticket_iter<'a>(
+        &self,
+        route: &ServiceRoute,
+        headers: &HeaderMap,
+        eligible: impl Iterator<Item = &'a RevisionPool>,
+        total_weight: u64,
+    ) -> u64 {
+        if let Some(sticky) = &route.sticky
+            && sticky.mode == StickyMode::ConsistentHash
+            && let Some(val) = header_str(headers, &sticky.header_name)
+        {
+            return fnv1a64(val.as_bytes()) % total_weight;
+        }
+        let mut weight_gcd = 0u64;
+        for pool in eligible {
+            weight_gcd = gcd_u64(weight_gcd, u64::from(pool.weight));
+        }
+        let weight_gcd = weight_gcd.max(1);
+        let reduced_total = total_weight / weight_gcd;
+        let stride = golden_coprime_stride(reduced_total);
+        let seq = self.pool_counter.fetch_add(1, Ordering::Relaxed);
+        let reduced_ticket = (seq.wrapping_mul(stride)) % reduced_total;
+        reduced_ticket * weight_gcd
+    }
+
     fn acquire_from_pool(&self, route: &ServiceRoute, pool: &RevisionPool) -> SelectionAttempt {
         let len = pool.replicas.len();
         if len == 0 {
             return SelectionAttempt::NoHealthy;
         }
+        // Fast path for single-replica pool: zero heap allocation, zero counter RMW.
+        if len == 1 {
+            let replica = &pool.replicas[0];
+            if replica.phase() != ReplicaPhase::Healthy {
+                return SelectionAttempt::NoHealthy;
+            }
+            return match replica.try_acquire_stream() {
+                Some(guard) => SelectionAttempt::Selected(RouteDecision {
+                    service_name: route.spec.name.clone(),
+                    revision_id: pool.revision_id.clone(),
+                    is_canary: pool.is_canary,
+                    replica: Arc::clone(replica),
+                    guard,
+                    slo: Arc::clone(&pool.slo),
+                }),
+                None => SelectionAttempt::RaceRetry,
+            };
+        }
 
         let start = (self.replica_counter.fetch_add(1, Ordering::Relaxed) as usize) % len;
+        if len <= 16 {
+            let mut stack_ordered = [(0usize, 0usize); 16];
+            let mut count = 0usize;
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                let replica = &pool.replicas[idx];
+                if replica.phase() == ReplicaPhase::Healthy {
+                    stack_ordered[count] = (replica.total_active(), idx);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return SelectionAttempt::NoHealthy;
+            }
+            // Least-active selection with round-robin tie-breaking (stable sort preserves start order).
+            stack_ordered[..count].sort_by_key(|&(active, _)| active);
+            for &(_, idx) in &stack_ordered[..count] {
+                let replica = &pool.replicas[idx];
+                if let Some(guard) = replica.try_acquire_stream() {
+                    return SelectionAttempt::Selected(RouteDecision {
+                        service_name: route.spec.name.clone(),
+                        revision_id: pool.revision_id.clone(),
+                        is_canary: pool.is_canary,
+                        replica: Arc::clone(replica),
+                        guard,
+                        slo: Arc::clone(&pool.slo),
+                    });
+                }
+            }
+            return SelectionAttempt::RaceRetry;
+        }
+
         let mut ordered: Vec<(usize, usize)> = Vec::with_capacity(len);
         for offset in 0..len {
             let idx = (start + offset) % len;
@@ -536,25 +686,77 @@ enum SelectionAttempt {
 /// Validates and canonicalizes an incoming URI path before route matching and upstream
 /// forwarding.
 ///
+/// Uses a single-pass zero-allocation `Cow::Borrowed` fast path for clean canonical paths.
 /// Rejects path-traversal and smuggling sequences including `..`, `.`, `%2e%2e`, `%2e`, `%2f`,
 /// `//`, backslashes (`\` / `%5c`), control/NUL bytes, malformed percent-encoding, and
 /// matrix-parameter dot segments (`..;` / `.;`). Decodes RFC 3986 §2.3 unreserved
 /// percent-encoded ASCII bytes so `/%61dmin` and `/admin` route identically.
-pub fn validate_and_normalize_path(raw_path: &str) -> Result<String, ProxyError> {
-    if raw_path.is_empty() || !raw_path.starts_with('/') {
+pub fn validate_and_normalize_path(raw_path: &str) -> Result<Cow<'_, str>, ProxyError> {
+    let bytes = raw_path.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
         return Err(ProxyError::InvalidHttp(
             "request path must begin with '/'".to_owned(),
         ));
     }
+
+    // Single-pass zero-allocation fast path for canonical paths without `%`.
+    let mut prev_slash = false;
+    let mut seg_start = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' {
+            if prev_slash {
+                return Err(ProxyError::InvalidHttp(
+                    "empty path segment ('//') is not permitted".to_owned(),
+                ));
+            }
+            if i > 0 {
+                validate_path_segment(&bytes[seg_start..i])?;
+                seg_start = i + 1;
+            }
+            prev_slash = true;
+            i += 1;
+            continue;
+        }
+        prev_slash = false;
+
+        if b == b'\\' {
+            return Err(ProxyError::InvalidHttp(
+                "backslash in request path is not permitted".to_owned(),
+            ));
+        }
+        if !(0x20..0x7f).contains(&b) {
+            return Err(ProxyError::InvalidHttp(
+                "control or non-ASCII byte in request path is not permitted".to_owned(),
+            ));
+        }
+        if b == b'%' {
+            return validate_and_normalize_path_with_percent(raw_path, bytes, i);
+        }
+        i += 1;
+    }
+
+    if seg_start <= bytes.len() {
+        validate_path_segment(&bytes[seg_start..])?;
+    }
+
+    Ok(Cow::Borrowed(raw_path))
+}
+
+fn validate_and_normalize_path_with_percent<'a>(
+    raw_path: &'a str,
+    bytes: &[u8],
+    first_pct: usize,
+) -> Result<Cow<'a, str>, ProxyError> {
     if raw_path.contains("//") {
         return Err(ProxyError::InvalidHttp(
             "empty path segment ('//') is not permitted".to_owned(),
         ));
     }
 
-    let bytes = raw_path.as_bytes();
-    let mut normalized = String::with_capacity(bytes.len());
-    let mut i = 0usize;
+    let mut owned: Option<String> = None;
+    let mut i = first_pct;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -601,36 +803,68 @@ pub fn validate_and_normalize_path(raw_path: &str) -> Result<String, ProxyError>
                 ));
             }
             if is_rfc3986_unreserved(decoded) {
-                normalized.push(decoded as char);
+                let buf = owned.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(bytes.len());
+                    s.push_str(&raw_path[..i]);
+                    s
+                });
+                buf.push(decoded as char);
             } else {
-                normalized.push('%');
-                normalized.push(upper_hex_char(hi));
-                normalized.push(upper_hex_char(lo));
+                let hi_char = upper_hex_byte(hi);
+                let lo_char = upper_hex_byte(lo);
+                if bytes[i + 1] != hi_char || bytes[i + 2] != lo_char {
+                    let buf = owned.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(bytes.len());
+                        s.push_str(&raw_path[..i]);
+                        s
+                    });
+                    buf.push('%');
+                    buf.push(hi_char as char);
+                    buf.push(lo_char as char);
+                } else if let Some(buf) = owned.as_mut() {
+                    buf.push('%');
+                    buf.push(hi_char as char);
+                    buf.push(lo_char as char);
+                }
             }
             i += 3;
         } else {
-            normalized.push(b as char);
+            if let Some(buf) = owned.as_mut() {
+                buf.push(b as char);
+            }
             i += 1;
         }
     }
 
-    if normalized.contains("//") {
+    let final_path: Cow<'a, str> = match owned {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(raw_path),
+    };
+
+    if final_path.contains("//") {
         return Err(ProxyError::InvalidHttp(
             "empty path segment ('//') is not permitted".to_owned(),
         ));
     }
 
-    for seg in normalized[1..].split('/') {
-        if seg == "." || seg == ".." || seg.starts_with("..;") || seg.starts_with(".;") {
-            return Err(ProxyError::InvalidHttp(
-                "dot-segment path traversal is not permitted".to_owned(),
-            ));
-        }
+    for seg in final_path[1..].split('/') {
+        validate_path_segment(seg.as_bytes())?;
     }
 
-    Ok(normalized)
+    Ok(final_path)
 }
 
+#[inline]
+fn validate_path_segment(seg: &[u8]) -> Result<(), ProxyError> {
+    if seg == b"." || seg == b".." || seg.starts_with(b"..;") || seg.starts_with(b".;") {
+        return Err(ProxyError::InvalidHttp(
+            "dot-segment path traversal is not permitted".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
 fn decode_hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -640,11 +874,13 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn upper_hex_char(nibble: u8) -> char {
+#[inline]
+fn upper_hex_byte(nibble: u8) -> u8 {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    HEX[(nibble & 0x0f) as usize] as char
+    HEX[(nibble & 0x0f) as usize]
 }
 
+#[inline]
 fn is_rfc3986_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
@@ -695,16 +931,12 @@ pub(crate) fn validate_request_host_and_authority(
     Ok(())
 }
 
-fn match_service<'a>(
+fn match_service_validated<'a>(
     services: &'a [ServiceRoute],
     listen_port: u16,
-    uri: &Uri,
-    headers: &HeaderMap,
+    req_path: &str,
+    req_host: Option<&str>,
 ) -> Option<&'a ServiceRoute> {
-    let normalized_path = validate_and_normalize_path(uri.path()).ok()?;
-    let req_path = normalized_path.as_str();
-    let req_host = extract_request_host(uri, headers)?;
-
     let mut best: Option<((u8, usize), &'a ServiceRoute)> = None;
     for svc in services {
         let score = match &svc.spec.match_rule {

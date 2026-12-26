@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
@@ -29,6 +30,12 @@ pub const DEFAULT_H2_RESET_STREAM_DURATION: Duration = Duration::from_secs(10);
 pub const DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 /// Default timeout for completing the HTTP/2 connection handshake.
 pub const DEFAULT_H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-stream HTTP/2 initial flow-control window size (1 MiB).
+pub const DEFAULT_H2_INITIAL_WINDOW_SIZE: u32 = 1024 * 1024;
+/// Default connection-level HTTP/2 initial flow-control window size (4 MiB).
+pub const DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+/// Default per-stream HTTP/2 maximum send buffer size (512 KiB).
+pub const DEFAULT_H2_MAX_SEND_BUFFER_SIZE: usize = 512 * 1024;
 
 /// Hardened per-connection HTTP/2 server limits applied to `h2::server::Builder`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,9 @@ pub struct H2ServerLimits {
     pub reset_stream_duration: Duration,
     pub max_pending_accept_reset_streams: usize,
     pub handshake_timeout: Duration,
+    pub initial_window_size: u32,
+    pub initial_connection_window_size: u32,
+    pub max_send_buffer_size: usize,
 }
 
 impl Default for H2ServerLimits {
@@ -52,6 +62,9 @@ impl Default for H2ServerLimits {
             reset_stream_duration: DEFAULT_H2_RESET_STREAM_DURATION,
             max_pending_accept_reset_streams: DEFAULT_H2_MAX_PENDING_ACCEPT_RESET_STREAMS,
             handshake_timeout: DEFAULT_H2_HANDSHAKE_TIMEOUT,
+            initial_window_size: DEFAULT_H2_INITIAL_WINDOW_SIZE,
+            initial_connection_window_size: DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE,
+            max_send_buffer_size: DEFAULT_H2_MAX_SEND_BUFFER_SIZE,
         }
     }
 }
@@ -136,12 +149,22 @@ where
     F: Fn(Request<RecvStream>, SendResponse<Bytes>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    if let Some(tcp) = (&io as &dyn Any).downcast_ref::<tokio::net::TcpStream>() {
+        let _ = tcp.set_nodelay(true);
+    }
+
     let max_streams = limits.max_concurrent_streams.max(1);
     let max_frame_size = limits.max_frame_size.clamp(16_384, 16_777_215);
+    let initial_window_size = limits.initial_window_size.clamp(65_535, 16 * 1024 * 1024);
+    let initial_connection_window_size = limits
+        .initial_connection_window_size
+        .clamp(initial_window_size, 32 * 1024 * 1024);
+    let max_send_buffer_size = limits.max_send_buffer_size.clamp(16_384, 4 * 1024 * 1024);
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_window_size(2 * 1024 * 1024)
-        .initial_connection_window_size(4 * 1024 * 1024)
+        .initial_window_size(initial_window_size)
+        .initial_connection_window_size(initial_connection_window_size)
+        .max_send_buffer_size(max_send_buffer_size)
         .max_concurrent_streams(max_streams)
         .max_header_list_size(limits.max_header_list_size)
         .max_frame_size(max_frame_size)

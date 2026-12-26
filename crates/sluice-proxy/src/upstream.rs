@@ -12,16 +12,27 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use sluice_proto::ReplicaPhase;
 
-use crate::connector::BackendConnector;
+use crate::connector::{BackendConnector, ensure_tcp_nodelay};
 use crate::drain::ReplicaState;
 use crate::error::ProxyError;
+use crate::h2_drain::{
+    DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE, DEFAULT_H2_INITIAL_WINDOW_SIZE,
+    DEFAULT_H2_MAX_FRAME_SIZE, DEFAULT_H2_MAX_HEADER_LIST_SIZE, DEFAULT_H2_MAX_SEND_BUFFER_SIZE,
+};
 
 pub type UpstreamBody = BoxBody<Bytes, ProxyError>;
 
 /// Default upper bound for waiting on upstream response headers before returning `504`.
 pub const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default per-stream HTTP/2 initial flow-control window size on upstream connections (1 MiB).
+pub const DEFAULT_UPSTREAM_H2_INITIAL_WINDOW_SIZE: u32 = DEFAULT_H2_INITIAL_WINDOW_SIZE;
+/// Default connection-level HTTP/2 initial flow-control window size on upstream connections (4 MiB).
+pub const DEFAULT_UPSTREAM_H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 =
+    DEFAULT_H2_INITIAL_CONNECTION_WINDOW_SIZE;
+/// Default per-stream HTTP/2 maximum send buffer size on upstream connections (512 KiB).
+pub const DEFAULT_UPSTREAM_H2_MAX_SEND_BUFFER_SIZE: usize = DEFAULT_H2_MAX_SEND_BUFFER_SIZE;
 
-const MAX_IDLE_H1_PER_REPLICA: usize = 32;
+const MAX_IDLE_H1_PER_REPLICA: usize = 64;
 
 struct H2PoolEntry {
     conn_id: u64,
@@ -208,14 +219,20 @@ impl UpstreamPool {
             }
 
             let io = self.connector.connect(&replica.endpoint).await?;
+            ensure_tcp_nodelay(&io);
             let mut builder = http2::Builder::new(TokioExecutor::new());
             builder
                 .timer(TokioTimer::new())
                 .keep_alive_interval(Some(self.h2_keepalive_interval))
                 .keep_alive_timeout(self.h2_keepalive_timeout)
                 .keep_alive_while_idle(self.h2_keepalive_while_idle)
-                .initial_stream_window_size(Some(2 * 1024 * 1024))
-                .initial_connection_window_size(Some(4 * 1024 * 1024));
+                .initial_stream_window_size(Some(DEFAULT_UPSTREAM_H2_INITIAL_WINDOW_SIZE))
+                .initial_connection_window_size(Some(
+                    DEFAULT_UPSTREAM_H2_INITIAL_CONNECTION_WINDOW_SIZE,
+                ))
+                .max_send_buf_size(DEFAULT_UPSTREAM_H2_MAX_SEND_BUFFER_SIZE)
+                .max_frame_size(Some(DEFAULT_H2_MAX_FRAME_SIZE))
+                .max_header_list_size(DEFAULT_H2_MAX_HEADER_LIST_SIZE);
 
             let (mut sender, conn) = builder.handshake(TokioIo::new(io)).await?;
             let conn_id = self.next_h2_conn_id.fetch_add(1, Ordering::Relaxed);
@@ -314,6 +331,7 @@ impl UpstreamPool {
         }
 
         let io = self.connector.connect(&replica.endpoint).await?;
+        ensure_tcp_nodelay(&io);
         let (mut sender, conn) = http1::Builder::new()
             .preserve_header_case(true)
             .handshake(TokioIo::new(io))
@@ -357,6 +375,7 @@ impl UpstreamPool {
         req: Request<UpstreamBody>,
     ) -> Result<Response<Incoming>, ProxyError> {
         let io = self.connector.connect(&replica.endpoint).await?;
+        ensure_tcp_nodelay(&io);
         let (mut sender, conn) = http1::Builder::new()
             .preserve_header_case(true)
             .handshake(TokioIo::new(io))
