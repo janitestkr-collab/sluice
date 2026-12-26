@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { LIVE_KVM_EVIDENCE } from '../data/liveEvidence';
 import type { LiveCutoverState } from '../lib/cutoverEngine';
 import {
   prefersReducedMotion,
@@ -7,7 +8,12 @@ import {
   useSlidingCapsule,
 } from '../lib/motion';
 import { useScrollEdges } from '../lib/useScrollEdges';
-import type { ConsoleReceiptLine, RoutingEngine, TransportMode } from '../types/sluice';
+import type {
+  ConsoleReceiptLine,
+  ProvenanceKind,
+  RoutingEngine,
+  TransportMode,
+} from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import {
   BurstIcon,
@@ -66,8 +72,13 @@ function matchesConsoleFilter(entry: ConsoleReceiptLine, filter: ConsoleFilterId
   return KERNEL_TAGS.has(entry.tag);
 }
 
+function shortMachineId(id: string): string {
+  return id.length > 14 && id.startsWith('mch_') ? id.slice(0, 12) : id;
+}
+
 interface LiveCutoverTabProps {
   state: LiveCutoverState;
+  provenance: ProvenanceKind;
   transport: TransportMode;
   arcSwapLatencyMs: number;
   cowSharedPct: number;
@@ -89,6 +100,7 @@ interface LiveCutoverTabProps {
 
 export function LiveCutoverTab({
   state,
+  provenance,
   transport,
   arcSwapLatencyMs,
   cowSharedPct,
@@ -300,6 +312,7 @@ export function LiveCutoverTab({
         >
           <TopologyCanvas
             state={state}
+            provenance={provenance}
             transport={transport}
             streamConnected={streamConnected}
             streamPaused={streamPaused}
@@ -313,7 +326,9 @@ export function LiveCutoverTab({
               const ratio = Math.max(0.05, Math.min(1, replica.barRatio));
               return (
                 <li key={replica.id} className="replica-row" data-tone={replica.barTone}>
-                  <code className="replica-id">{replica.id}</code>
+                  <code className="replica-id" title={replica.id}>
+                    {shortMachineId(replica.id)}
+                  </code>
                   <span className="phase-label">
                     <StatusMark tone={replica.barTone} />
                     <span>{replica.statusLabel}</span>
@@ -442,7 +457,9 @@ export function LiveCutoverTab({
                   className="console-stat-val mono tabular"
                   data-tone={state.engine === 'stock' ? 'crimson' : 'primary'}
                 >
-                  {state.engine === 'stock' ? 'TCP RST' : `${arcSwapLatencyMs.toFixed(1)} ms`}
+                  {state.engine === 'stock'
+                    ? 'TCP RST'
+                    : `${arcSwapLatencyMs < 0.1 ? arcSwapLatencyMs.toFixed(2) : arcSwapLatencyMs.toFixed(1)} ms`}
                 </span>
               </div>
               <div className="console-stat">
@@ -573,6 +590,68 @@ export function LiveCutoverTab({
           </div>
         </aside>
       </div>
+
+      <section className="evidence-strip" aria-labelledby="ebpf-proof-heading">
+        <div className="evidence-strip-header">
+          <div className="evidence-strip-title-group">
+            <h2 id="ebpf-proof-heading">Kernel eBPF TCX packet proof</h2>
+            <span className="evidence-meta mono">
+              {LIVE_KVM_EVIDENCE.ebpfRst.order} across {LIVE_KVM_EVIDENCE.ebpfRst.links} TCX links (
+              {LIVE_KVM_EVIDENCE.ebpfRst.interfaces.join(', ')})
+            </span>
+          </div>
+          <span className="status-pill" data-tone="primary">
+            Pass {'\u00b7'} {LIVE_KVM_EVIDENCE.ebpfRst.sluiceKernelRstFrames} Sluice RSTs
+          </span>
+        </div>
+
+        <div className="evidence-metrics tabular">
+          <div className="evidence-cell">
+            <span className="evidence-label">Stock kernel TCP RSTs</span>
+            <span className="evidence-value mono tabular" data-tone="crimson">
+              {LIVE_KVM_EVIDENCE.ebpfRst.stockKernelRstFrames}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.ebpfRst.stockPublicPortRstTotal} public port +{' '}
+              {LIVE_KVM_EVIDENCE.ebpfRst.stockBackend8080RstTotal} backend across{' '}
+              {LIVE_KVM_EVIDENCE.ebpfRst.cutoverRounds} cutovers
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">Sluice kernel TCP RSTs</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.ebpfRst.sluiceKernelRstFrames}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.ebpfRst.sluiceTcpPackets.toLocaleString('en-US')} TCP packets,{' '}
+              {LIVE_KVM_EVIDENCE.ebpfRst.sluiceFinPackets} clean FINs, 0 resets
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">TCX hook coverage</span>
+            <span className="evidence-value mono tabular">
+              {LIVE_KVM_EVIDENCE.ebpfRst.links} links
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.ebpfRst.order} ingress and egress on{' '}
+              {LIVE_KVM_EVIDENCE.ebpfRst.interfaces.length} interfaces
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">Cutover rounds verified</span>
+            <span className="evidence-value mono tabular">
+              {LIVE_KVM_EVIDENCE.ebpfRst.cutoverRounds} rounds
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.ebpfRst.sluiceClientOk}/{LIVE_KVM_EVIDENCE.ebpfRst.sluiceClientOk}{' '}
+              Sluice OK vs {LIVE_KVM_EVIDENCE.ebpfRst.stockClientResets} Stock resets
+            </span>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

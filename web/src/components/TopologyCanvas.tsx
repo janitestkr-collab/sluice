@@ -1,16 +1,21 @@
 import type { LiveCutoverState } from '../lib/cutoverEngine';
 import { RollingNumber, useDocumentHidden } from '../lib/motion';
-import type { TransportMode } from '../types/sluice';
+import type { ProvenanceKind, TransportMode } from '../types/sluice';
 import { StatusMark } from './Icons';
 
 interface TopologyCanvasProps {
   state: LiveCutoverState;
+  provenance: ProvenanceKind;
   transport: TransportMode;
   streamConnected: boolean;
   streamPaused: boolean;
   flowPaused: boolean;
   dropdownOpen: boolean;
   onToggleFlowPaused: () => void;
+}
+
+function shortMachineId(id: string): string {
+  return id.length > 14 && id.startsWith('mch_') ? id.slice(0, 12) : id;
 }
 
 function replicaLaneY(index: number, total: number): number {
@@ -34,6 +39,7 @@ function compactReplicaMetric(metricText: string, phase: string): string {
 
 export function TopologyCanvas({
   state,
+  provenance,
   transport,
   streamConnected,
   streamPaused,
@@ -128,7 +134,11 @@ export function TopologyCanvas({
             </button>
           ) : (
             <span className="topology-static-status">
-              {streamConnected ? 'Stream paused' : 'Fixture static'}
+              {streamConnected
+                ? 'Stream paused'
+                : provenance === 'pre_kvm_fixture'
+                  ? 'Fixture static'
+                  : 'KVM receipt'}
             </span>
           )}
         </div>
@@ -406,7 +416,7 @@ export function TopologyCanvas({
                 fontWeight="500"
                 className="mono"
               >
-                {replica.revision} {replica.id}
+                {replica.revision} {shortMachineId(replica.id)}
               </text>
               <text
                 x="672"
@@ -472,7 +482,7 @@ export function TopologyCanvas({
                 <span className="topo-mobile-replica-id mono">
                   <StatusMark tone={replica.barTone} />
                   <span>
-                    {replica.revision} {replica.id}
+                    {replica.revision} {shortMachineId(replica.id)}
                   </span>
                 </span>
                 <span className="topo-mobile-replica-val mono tabular" data-tone={replica.barTone}>

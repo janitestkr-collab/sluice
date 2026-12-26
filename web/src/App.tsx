@@ -28,7 +28,8 @@ import {
 } from './lib/cutoverEngine';
 import { prefersReducedMotion, useSlidingCapsule } from './lib/motion';
 import {
-  getDefaultFixtureBundle,
+  formatProvenanceBadge,
+  getDefaultReceiptBundle,
   receiptEventToConsoleLine,
 } from './lib/receiptLoader';
 import {
@@ -59,14 +60,14 @@ function readInitialTab(): WorkbenchTabId {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<WorkbenchTabId>(readInitialTab);
-  const [bundle, setBundle] = useState<WorkbenchBundle>(() => getDefaultFixtureBundle());
+  const [bundle, setBundle] = useState<WorkbenchBundle>(() => getDefaultReceiptBundle());
   const [activeSpec, setActiveSpec] = useState<ServiceSpec>(() => SERVICE_PRESETS['payments-grpc']);
   const [specText, setSpecText] = useState<string>(() =>
     JSON.stringify(SERVICE_PRESETS['payments-grpc'], null, 2),
   );
   const [specActionNote, setSpecActionNote] = useState<SpecActionNote | null>(null);
   const [cutoverState, setCutoverState] = useState<LiveCutoverState>(() =>
-    createInitialCutoverState(getDefaultFixtureBundle()),
+    createInitialCutoverState(getDefaultReceiptBundle()),
   );
 
   // Preserved local tab states across tab switches (Gap #11)
@@ -93,7 +94,7 @@ export function App() {
   const [clusterState, setClusterState] = useState<ClusterConnectionState>({
     status: 'disconnected',
     url: 'http://127.0.0.1:9480',
-    message: 'Disconnected. Viewing bundled pre-KVM fixture receipts until connected.',
+    message: 'Disconnected. Viewing verified Run #51893274661 KVM receipts until connected.',
     eventCount: 0,
   });
   const [streamPaused, setStreamPaused] = useState(false);
@@ -319,10 +320,10 @@ export function App() {
     setClusterState((prev) => ({
       status: 'disconnected',
       url: prev.url,
-      message: 'Disconnected from sluiced. Showing bundled pre-KVM fixture receipts.',
+      message: 'Disconnected from sluiced. Showing verified Run #51893274661 KVM receipts.',
       eventCount: 0,
     }));
-    setBundle(getDefaultFixtureBundle());
+    setBundle(getDefaultReceiptBundle());
     toastCtrl.showToast('default', 'Disconnected from sluiced cluster.');
   }
 
@@ -373,12 +374,7 @@ export function App() {
     (activeTab === 'burst' && proofRunning) ||
     (activeTab === 'spec' && (!specValidation.valid || !specValidation.parsed));
 
-  const provenanceLabel =
-    bundle.provenance === 'live_cluster'
-      ? 'Live sluiced stream'
-      : bundle.provenance === 'kvm_receipt'
-        ? 'Live KVM receipt'
-        : 'Pre-KVM fixture';
+  const provenanceLabel = formatProvenanceBadge(bundle);
 
   const provenanceTone = bundle.provenance === 'pre_kvm_fixture' ? 'amber' : 'primary';
 
@@ -443,7 +439,12 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
-            <span className="provenance-status" role="status" aria-live="polite">
+            <span
+              className="provenance-status"
+              data-provenance={bundle.provenance}
+              role="status"
+              aria-live="polite"
+            >
               <StatusMark tone={provenanceTone} />
               <span>{provenanceLabel}</span>
             </span>
@@ -468,7 +469,12 @@ export function App() {
       </header>
 
       <main id="workbench-main" className="main-workspace" tabIndex={-1}>
-        <div className="mobile-provenance-bar" role="status" aria-live="polite">
+        <div
+          className="mobile-provenance-bar"
+          data-provenance={bundle.provenance}
+          role="status"
+          aria-live="polite"
+        >
           <StatusMark tone={provenanceTone} />
           <span>{provenanceLabel}</span>
         </div>
@@ -482,6 +488,7 @@ export function App() {
           {activeTab === 'cutover' ? (
             <LiveCutoverTab
               state={cutoverState}
+              provenance={bundle.provenance}
               transport={activeSpec.transport}
               arcSwapLatencyMs={bundle.cutover.arcSwapLatencyMs}
               cowSharedPct={bundle.cow.sharedPct}
@@ -561,7 +568,7 @@ export function App() {
                 setCutoverState(createInitialCutoverState(loaded));
               }}
               onRestoreFixture={() => {
-                const fresh = getDefaultFixtureBundle();
+                const fresh = getDefaultReceiptBundle();
                 setBundle(fresh);
                 setCutoverState(createInitialCutoverState(fresh));
               }}
@@ -580,8 +587,9 @@ export function App() {
             counters.
           </p>
           <p className="scope-line">
-            Active source: {provenanceLabel} ({bundle.schema_version}). Connect a live sluiced
-            daemon or drop a verbatim GitHub Actions KVM proof JSON in Zero-Trust &amp; Spec.
+            Active source: {provenanceLabel} ({bundle.schema_version}, commit{' '}
+            {bundle.environment.commit_sha.slice(0, 7)}). Connect a live sluiced daemon or drop any
+            proof JSON in Zero-Trust &amp; Spec.
           </p>
         </div>
       </footer>

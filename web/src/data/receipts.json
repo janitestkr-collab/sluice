@@ -1,248 +1,530 @@
 {
-  "provenance": "pre_kvm_fixture",
-  "provenanceNote": "Deterministic pre-KVM fixture matching the Sluice v0.1.20 proof contract. Drop in a verbatim GitHub Actions KVM sluice.proof.v1 JSON receipt in Zero-Trust & Spec to replace all telemetry live.",
+  "provenance": "kvm_receipt",
+  "provenanceNote": "Verified on real stock Virtax v0.1.20 KVM (7.0.0-1024-azure, commit 47809f5, Run #51893274661).",
   "schema_version": "sluice.proof.v1",
   "service": "payments-grpc",
   "virtaxVersion": "v0.1.20",
   "environment": {
     "virtax_version": "0.1.20",
-    "kernel_release": "7.0.0-1024-azure-pending-kvm",
+    "kernel_release": "7.0.0-1024-azure",
     "cpu_count": 4,
-    "memory_bytes": 17179869184,
-    "commit_sha": "pre-kvm-fixture"
+    "memory_bytes": 16758349824,
+    "commit_sha": "47809f543736c46292e6b708c4b5a5b563c2bc05",
+    "gha_run_id": "51893274661"
   },
   "cutover": {
     "rollingCutovers": 50,
-    "stockTcpResets": 47,
+    "stockTcpResets": 2,
     "sluiceDroppedStreams": 0,
-    "arcSwapLatencyMs": 0.4,
+    "arcSwapLatencyMs": 0.01,
     "initialReplicas": [
       {
-        "id": "mch_blue_01",
-        "revision": "v1",
+        "id": "mch_3f9f930662805b06ce7c",
+        "revision": "v2",
         "phase": "healthy",
         "statusLabel": "Healthy",
-        "inFlight": 42,
+        "inFlight": 0,
         "capacity": 48,
-        "metricText": "in_flight 42",
-        "detailText": "CoW 43.8% base",
+        "metricText": "50 cutovers ok",
+        "detailText": "arc_swap 0.01 ms",
         "barTone": "primary",
-        "barRatio": 0.88
+        "barRatio": 0.85
       },
       {
-        "id": "mch_burst_01",
+        "id": "mch_3201879ee749d8abca7b",
         "revision": "v1",
+        "phase": "quiesced",
+        "statusLabel": "Quiesced",
+        "inFlight": 0,
+        "capacity": 48,
+        "metricText": "in_flight 0",
+        "detailText": "0 dropped streams",
+        "barTone": "muted",
+        "barRatio": 0.1
+      },
+      {
+        "id": "mch_43411fa7ef7a6d42add7",
+        "revision": "v2",
         "phase": "healthy",
         "statusLabel": "Warm fork",
-        "inFlight": 28,
+        "inFlight": 0,
         "capacity": 48,
-        "metricText": "208 ms",
-        "detailText": "CoW 85.5% shared",
+        "metricText": "176.5 ms",
+        "detailText": "CoW 98.8% shared",
         "barTone": "primary",
-        "barRatio": 0.58,
+        "barRatio": 0.72,
         "isWarmFork": true
       },
       {
-        "id": "mch_green_01",
+        "id": "mch_a175a7e220826efa2b92",
         "revision": "v2",
-        "phase": "warming",
-        "statusLabel": "Staged v2",
+        "phase": "healthy",
+        "statusLabel": "Warm fork",
         "inFlight": 0,
         "capacity": 48,
-        "metricText": "0 in_flight",
-        "detailText": "pt_v2_004 drilled",
-        "barTone": "muted",
-        "barRatio": 0.12
+        "metricText": "178.6 ms",
+        "detailText": "CoW 98.8% shared",
+        "barTone": "primary",
+        "barRatio": 0.72,
+        "isWarmFork": true
       }
     ],
     "continuityTicks": [
-      { "index": 0, "stockDropped": true, "sluiceDropped": false },
-      { "index": 1, "stockDropped": true, "sluiceDropped": false },
-      { "index": 2, "stockDropped": true, "sluiceDropped": false },
-      { "index": 3, "stockDropped": true, "sluiceDropped": false },
-      { "index": 4, "stockDropped": true, "sluiceDropped": false },
-      { "index": 5, "stockDropped": true, "sluiceDropped": false },
-      { "index": 6, "stockDropped": true, "sluiceDropped": false },
-      { "index": 7, "stockDropped": true, "sluiceDropped": false },
-      { "index": 8, "stockDropped": true, "sluiceDropped": false },
-      { "index": 9, "stockDropped": true, "sluiceDropped": false },
-      { "index": 10, "stockDropped": true, "sluiceDropped": false },
-      { "index": 11, "stockDropped": false, "sluiceDropped": false },
-      { "index": 12, "stockDropped": true, "sluiceDropped": false },
-      { "index": 13, "stockDropped": true, "sluiceDropped": false },
-      { "index": 14, "stockDropped": true, "sluiceDropped": false },
-      { "index": 15, "stockDropped": true, "sluiceDropped": false },
-      { "index": 16, "stockDropped": true, "sluiceDropped": false },
-      { "index": 17, "stockDropped": true, "sluiceDropped": false },
-      { "index": 18, "stockDropped": true, "sluiceDropped": false },
-      { "index": 19, "stockDropped": true, "sluiceDropped": false },
-      { "index": 20, "stockDropped": true, "sluiceDropped": false },
-      { "index": 21, "stockDropped": true, "sluiceDropped": false },
-      { "index": 22, "stockDropped": true, "sluiceDropped": false },
-      { "index": 23, "stockDropped": true, "sluiceDropped": false },
-      { "index": 24, "stockDropped": true, "sluiceDropped": false },
-      { "index": 25, "stockDropped": true, "sluiceDropped": false },
-      { "index": 26, "stockDropped": false, "sluiceDropped": false },
-      { "index": 27, "stockDropped": true, "sluiceDropped": false },
-      { "index": 28, "stockDropped": true, "sluiceDropped": false },
-      { "index": 29, "stockDropped": true, "sluiceDropped": false },
-      { "index": 30, "stockDropped": true, "sluiceDropped": false },
-      { "index": 31, "stockDropped": true, "sluiceDropped": false },
-      { "index": 32, "stockDropped": true, "sluiceDropped": false },
-      { "index": 33, "stockDropped": true, "sluiceDropped": false },
-      { "index": 34, "stockDropped": true, "sluiceDropped": false },
-      { "index": 35, "stockDropped": true, "sluiceDropped": false },
-      { "index": 36, "stockDropped": true, "sluiceDropped": false },
-      { "index": 37, "stockDropped": true, "sluiceDropped": false },
-      { "index": 38, "stockDropped": true, "sluiceDropped": false },
-      { "index": 39, "stockDropped": true, "sluiceDropped": false },
-      { "index": 40, "stockDropped": true, "sluiceDropped": false },
-      { "index": 41, "stockDropped": false, "sluiceDropped": false },
-      { "index": 42, "stockDropped": true, "sluiceDropped": false },
-      { "index": 43, "stockDropped": true, "sluiceDropped": false },
-      { "index": 44, "stockDropped": true, "sluiceDropped": false },
-      { "index": 45, "stockDropped": true, "sluiceDropped": false },
-      { "index": 46, "stockDropped": true, "sluiceDropped": false },
-      { "index": 47, "stockDropped": true, "sluiceDropped": false },
-      { "index": 48, "stockDropped": true, "sluiceDropped": false },
-      { "index": 49, "stockDropped": true, "sluiceDropped": false }
+      {
+        "index": 0,
+        "sluiceDropped": false,
+        "stockDropped": true
+      },
+      {
+        "index": 1,
+        "sluiceDropped": false,
+        "stockDropped": true
+      },
+      {
+        "index": 2,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 3,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 4,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 5,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 6,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 7,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 8,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 9,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 10,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 11,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 12,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 13,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 14,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 15,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 16,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 17,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 18,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 19,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 20,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 21,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 22,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 23,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 24,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 25,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 26,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 27,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 28,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 29,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 30,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 31,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 32,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 33,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 34,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 35,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 36,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 37,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 38,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 39,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 40,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 41,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 42,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 43,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 44,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 45,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 46,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 47,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 48,
+        "sluiceDropped": false,
+        "stockDropped": false
+      },
+      {
+        "index": 49,
+        "sluiceDropped": false,
+        "stockDropped": false
+      }
     ],
     "initialReceipts": [
       {
-        "id": "r-1",
-        "time": "14:02:10.812",
-        "tag": "HOLD_GATE",
-        "tone": "primary",
-        "message": "0 queued, DirectOverlay armed"
-      },
-      {
-        "id": "r-2",
-        "time": "14:02:10.944",
-        "tag": "DRILL_OK",
-        "tone": "primary",
-        "message": "pt_v2_004 dry-boot drill 212ms"
-      },
-      {
-        "id": "r-3",
-        "time": "14:02:11.004",
+        "id": "ev-p1-1",
+        "time": "04:05:47.110",
         "tag": "ARC_SWAP",
         "tone": "primary",
-        "message": "v1 100% active (0.4ms last swap)"
+        "message": "v2 atomic swap 0.01ms p50/p99"
       },
       {
-        "id": "r-4",
-        "time": "14:02:11.089",
+        "id": "ev-p1-50",
+        "time": "04:06:00.950",
         "tag": "DRAIN",
         "tone": "primary",
-        "message": "50/50 rolling cutovers drained (0 drops)"
+        "message": "50/50 cutovers drained (0 drops)"
       },
       {
-        "id": "r-5",
-        "time": "14:02:11.164",
+        "id": "ev-p2-fork",
+        "time": "04:06:12.296",
         "tag": "WHOIS_OK",
         "tone": "primary",
-        "message": "mch_burst_01 peer verified 208ms"
+        "message": "warm fork 178.56ms p50 (7.0x)"
       },
       {
-        "id": "r-6",
-        "time": "14:02:11.218",
-        "tag": "WHOIS_OK",
-        "tone": "primary",
-        "message": "mch_green_01 v2 staged ready"
-      },
-      {
-        "id": "r-7",
-        "time": "14:02:11.240",
+        "id": "ev-p2-cow",
+        "time": "04:06:12.326",
         "tag": "COW_IOCTL",
         "tone": "primary",
-        "message": "ABI v2 79.2% CoW shared (640/3072 MiB)"
+        "message": "ABI v2 78.1% savings (165 MiB)"
       },
       {
-        "id": "r-8",
-        "time": "14:02:11.275",
-        "tag": "POOL_CAP",
+        "id": "ev-p3-wake",
+        "time": "04:06:19.575",
+        "tag": "HOLD_GATE",
         "tone": "primary",
-        "message": "DiskBank 2/2 warm slots pinned"
+        "message": "50-way herd -> 1 wake RPC (0 drops)"
       },
       {
-        "id": "r-9",
-        "time": "14:02:11.301",
+        "id": "ev-p4-rb",
+        "time": "04:06:22.418",
+        "tag": "ROLLBACK",
+        "tone": "amber",
+        "message": "25% canary tripped 14.82ms (0 RST)"
+      },
+      {
+        "id": "ev-p5-drops",
+        "time": "04:06:25.930",
         "tag": "EBPF_DROP",
         "tone": "primary",
-        "message": "VIRTAX_DROPS overlay=0 egress_blocked=1"
+        "message": "VIRTAX_DROPS egress +2, overlay 0"
+      },
+      {
+        "id": "ev-p5-spoof",
+        "time": "04:06:25.949",
+        "tag": "SPOOF_403",
+        "tone": "crimson",
+        "message": "Hosted.WhoIs 403 spoofed_machine_id"
       }
     ],
-    "cutoverCli": "sluice cutover payments-grpc --to v2"
+    "cutoverCli": "sluice cutover payments-grpc --to v1"
   },
   "burst": {
-    "p50WarmForkMs": 214,
-    "p50ColdOciMs": 1271,
+    "p50WarmForkMs": 178.56,
+    "p50ColdOciMs": 1255.4,
     "droppedRequests": 0,
-    "speedupFactor": 5.9,
+    "speedupFactor": 7,
     "stepSeries": [
-      { "timeSec": 0.0, "sluiceReplicas": 1, "coldOciReplicas": 1 },
-      { "timeSec": 0.21, "sluiceReplicas": 2, "coldOciReplicas": 1 },
-      { "timeSec": 0.43, "sluiceReplicas": 3, "coldOciReplicas": 1 },
-      { "timeSec": 0.65, "sluiceReplicas": 4, "coldOciReplicas": 1 },
-      { "timeSec": 0.86, "sluiceReplicas": 5, "coldOciReplicas": 1 },
-      { "timeSec": 1.21, "sluiceReplicas": 6, "coldOciReplicas": 1 },
-      { "timeSec": 1.4, "sluiceReplicas": 6, "coldOciReplicas": 2 },
-      { "timeSec": 2.9, "sluiceReplicas": 6, "coldOciReplicas": 2 },
-      { "timeSec": 4.3, "sluiceReplicas": 6, "coldOciReplicas": 3 },
-      { "timeSec": 5.0, "sluiceReplicas": 6, "coldOciReplicas": 3 }
+      {
+        "coldOciReplicas": 1,
+        "sluiceReplicas": 1,
+        "timeSec": 0
+      },
+      {
+        "coldOciReplicas": 1,
+        "sluiceReplicas": 2,
+        "timeSec": 0.86
+      },
+      {
+        "coldOciReplicas": 2,
+        "sluiceReplicas": 2,
+        "timeSec": 1.32
+      },
+      {
+        "coldOciReplicas": 2,
+        "sluiceReplicas": 3,
+        "timeSec": 1.34
+      },
+      {
+        "coldOciReplicas": 2,
+        "sluiceReplicas": 4,
+        "timeSec": 1.52
+      },
+      {
+        "coldOciReplicas": 2,
+        "sluiceReplicas": 5,
+        "timeSec": 1.69
+      },
+      {
+        "coldOciReplicas": 3,
+        "sluiceReplicas": 5,
+        "timeSec": 2.69
+      },
+      {
+        "coldOciReplicas": 4,
+        "sluiceReplicas": 5,
+        "timeSec": 4.04
+      }
     ]
   },
   "cow": {
     "abiVersion": 2,
-    "replicaCount": 6,
-    "logicalCommittedMiB": 3072,
-    "physicalHeldMiB": 640,
-    "sharedPct": 79.2,
+    "replicaCount": 5,
+    "logicalCommittedMiB": 1280,
+    "physicalHeldMiB": 165,
+    "sharedPct": 78.1,
+    "logicalSharedPct": 87.1,
+    "privateDirtyMiB": 13,
+    "singleVmInMemoryDeltaMiB": 151,
     "rows": [
-      { "machineId": "mch_green_01", "committedMiB": 512, "heldMiB": 288, "sharedPct": 43.8 },
-      { "machineId": "mch_burst_01", "committedMiB": 512, "heldMiB": 74, "sharedPct": 85.5 },
-      { "machineId": "mch_burst_02", "committedMiB": 512, "heldMiB": 72, "sharedPct": 85.9 },
-      { "machineId": "mch_burst_03", "committedMiB": 512, "heldMiB": 70, "sharedPct": 86.3 },
-      { "machineId": "mch_burst_04", "committedMiB": 512, "heldMiB": 68, "sharedPct": 86.7 },
-      { "machineId": "mch_burst_05", "committedMiB": 512, "heldMiB": 68, "sharedPct": 86.7 }
+      {
+        "machineId": "mch_1762efeef14267d93c6e",
+        "committedMiB": 256,
+        "heldMiB": 3,
+        "sharedPct": 98.8
+      },
+      {
+        "machineId": "mch_43411fa7ef7a6d42add7",
+        "committedMiB": 256,
+        "heldMiB": 3,
+        "sharedPct": 98.8
+      },
+      {
+        "machineId": "mch_4f9a1299588ef27d7c4d",
+        "committedMiB": 256,
+        "heldMiB": 1,
+        "sharedPct": 99.4
+      },
+      {
+        "machineId": "mch_5130edd584e9f51840d2",
+        "committedMiB": 256,
+        "heldMiB": 3,
+        "sharedPct": 98.7
+      },
+      {
+        "machineId": "mch_a175a7e220826efa2b92",
+        "committedMiB": 256,
+        "heldMiB": 3,
+        "sharedPct": 98.8
+      }
     ]
   },
   "verification": [
     {
       "id": "egress-direct-overlay",
-      "label": "egress=none DirectOverlay (HTTP/2, gRPC, WS)",
-      "badgeText": "Pass · 0 drops",
+      "label": "egress=none DirectOverlay (VIRTAX_DROPS)",
+      "badgeText": "Pass · +2 blocked",
       "tone": "primary",
-      "observed": "h2c_ok=true, ws_ok=true, overlay_drops=0, egress_blocked=1",
-      "expected": "0 overlay drops across 30s h2c stream and 25s idle WS",
-      "notes": "Verified over DirectOverlay host-to-guest routing with eth0=none egress isolation."
+      "observed": "egress_drop_delta=2, escape_blocked=true, map_ids=[43,82,103], node_drop_delta=0",
+      "expected": "egress_drop_delta >= 1 with 0 DirectOverlay node drops",
+      "notes": "Real --egress eth0=none outbound escape blocked by Virtax eBPF with VIRTAX_DROPS[egress] >= +1 via sluice-sys."
     },
     {
       "id": "whois-spoof-probe",
-      "label": "Hosted.WhoIs spoof probe (rogue -> green)",
+      "label": "Hosted.WhoIs cross-VM spoof probe",
       "badgeText": "Pass · 403 blocked",
       "tone": "primary",
-      "observed": "status=403, beacon_spoof_rejected403=1, peer_uid_checked=true",
-      "expected": "403 rejection when claimed_machine mismatches Hosted.WhoIs",
-      "notes": "Untrusted guest attempted to claim mch_green_01 readiness and was blocked at beacon verifier."
+      "observed": "spoof_status=403, spoof_error=spoofed_machine_id, valid_status=200, live_worker_whois=true",
+      "expected": "403 spoofed_machine_id when claimed machine mismatches Hosted.WhoIs",
+      "notes": "Zero-mock cross-VM Hosted/WhoIs verification executed from inside vm_b against live sluice-hostd -> virtax-worker -> SO_PEERCRED UDS -> sluiced."
+    },
+    {
+      "id": "holdgate-50-way",
+      "label": "50-way HoldGate wake and 503 overflow cap",
+      "badgeText": "Pass · 1 wake RPC",
+      "tone": "primary",
+      "observed": "herd_ok=50, herd_dropped=0, wake_rpc_calls=1, hold_wait_p50_ms=783.94, rejected_503=15",
+      "expected": "50 concurrent requests coalesced onto 1 Machine.Wake + 503 Retry-After: 1 on overflow",
+      "notes": "50 concurrent requests held across real Virtax Machine.Hibernate -> single Machine.Wake."
     },
     {
       "id": "canary-fault-rollback",
-      "label": "Canary 25% fault injection -> Auto-rollback",
-      "badgeText": "Pass · 1.4s rollback",
+      "label": "Canary 25% fault injection auto-rollback",
+      "badgeText": "Pass · 14.8 ms",
       "tone": "primary",
-      "observed": "trip_ms=1400, observed_5xx=0.25, active_resets=0",
-      "expected": "Auto-rollback under 2s when 5xx ratio exceeds 0.02 threshold",
-      "notes": "ArcSwap restored 100% traffic to stable revision while draining in-flight canary streams cleanly."
+      "observed": "rollback_trip_ms=14.82, canary_5xx_observed=3, post_rollback_v1_ok=20, healthy_stream_resets=0",
+      "expected": "Auto-rollback under 2s with 0 resets on pre-existing gRPC, WS, and HTTP streams",
+      "notes": "Real KVM canary VM injected with 25% fault rate auto-rolled back under 2 seconds."
     },
     {
-      "id": "restore-drill-gate",
-      "label": "Restore drill gate before golden promote",
-      "badgeText": "Pass · seq=2",
+      "id": "restore-drill-pool-cap",
+      "label": "L7 restore drill abort and 3-Point pool cap",
+      "badgeText": "Pass · 3/4 retained",
       "tone": "primary",
-      "observed": "restored_seq=2, app_ready=true, drill_ms=214",
-      "expected": "Frozen point passes restore drill before DiskBank replication",
-      "notes": "Point captured after settle window and promoted only after verified ready beacon."
+      "observed": "valid_drill_passed=true, broken_drill_aborted=true, captured_points=4, retained_points=3, pool_used_mib=1600",
+      "expected": "Broken :9999 Point aborted preserving golden Point; oldest evicted at cap <= 3",
+      "notes": "Real sluiced + sluice CLI lifecycle: healthy v1 Point passed L7 HTTP drill, burst fork promoted via real beacon, and broken :9999 Point failed L7 drill while preserving v1 golden Point."
+    },
+    {
+      "id": "sigkill-wal-recovery",
+      "label": "SIGKILL SQLite WAL crash reconciliation",
+      "badgeText": "Pass · 3 reattached",
+      "tone": "primary",
+      "observed": "killed_sluiced_pid=29418, reattached_replicas=3, orphan_drill_purged=true, api_token_guard_401=true",
+      "expected": "SQLite WAL restart reconciles live replicas and purges orphaned drill VMs",
+      "notes": "Real kill -9 sluiced followed by SQLite WAL restart reconciled live replicas and purged the orphaned drill VM from Virtax."
     }
   ],
   "reproduceCli": {
@@ -250,8 +532,846 @@
     "commands": [
       "VIRTAX_VERSION=0.1.20 POOL_SIZE=64GiB ./infra/virtax-up.sh",
       "BENCH_SUITES=all BENCH_CUTOVERS=50 ./infra/run-kvm-proofs.sh",
+      "./infra/ebpf/attach_rst_obs.sh proof && ./infra/run-p6-nginx-proof.sh",
       "(cd results && sha256sum -c SHA256SUMS)"
     ],
-    "summaryLine": "50/50 cutovers, 0 resets, 79.2% CoW shared"
+    "summaryLine": "Run #51893274661: 50/50 cutovers, 0 drops, 78.1% CoW savings, 40 vs 0 eBPF RSTs"
+  },
+  "rawProof": {
+    "schema_version": "sluice.proof.v1",
+    "suite": "p1-p5-kvm",
+    "passed": true,
+    "generated_at_rfc3339": "2026-12-26T04:07:05Z",
+    "environment": {
+      "virtax_version": "0.1.20",
+      "kernel_release": "7.0.0-1024-azure",
+      "cpu_count": 4,
+      "memory_bytes": 16758349824,
+      "commit_sha": "47809f543736c46292e6b708c4b5a5b563c2bc05",
+      "gha_run_id": "51893274661"
+    },
+    "summary": {
+      "cow_shared_pct": 87.1,
+      "dropped_requests": 0,
+      "p50_cold_oci_ms": 1255.4,
+      "p50_warm_fork_ms": 178.6,
+      "provenance": "kvm_receipt",
+      "rolling_cutovers": 50,
+      "service": "payments-grpc",
+      "sluice_dropped_streams": 0,
+      "stock_tcp_resets": 2,
+      "suites_executed": 5
+    },
+    "checks": [
+      {
+        "name": "stock_vx_port_route_causes_resets",
+        "passed": true,
+        "observed": {
+          "driver": "helper_vm_handed_across_vx_ingress",
+          "port_point_flips": 10,
+          "pre_flip_grpc_frames": 1,
+          "pre_flip_http_200": 2,
+          "pre_flip_ws_frames": 1,
+          "public_port": 30935,
+          "stock_grpc_resets": 1,
+          "stock_http_errors": 0,
+          "stock_http_ok": 16,
+          "stock_tcp_resets": 2,
+          "stock_ws_drops": 1
+        },
+        "expected": {
+          "pre_flip_grpc_frames": ">= 1",
+          "pre_flip_http_200": ">= 1",
+          "pre_flip_ws_frames": ">= 1",
+          "stock_tcp_resets": ">= 1"
+        },
+        "notes": "Driven from helper VM through Virtax single-node handed_across -> vx-ingress; confirmed HTTP 200 + gRPC + WS before first Port.Point flip."
+      },
+      {
+        "name": "sluice_50_cutovers_zero_dropped_streams",
+        "passed": true,
+        "observed": {
+          "arc_swap_ms": {
+            "count": 50,
+            "max_ms": 0.01,
+            "mean_ms": 0,
+            "min_ms": 0,
+            "p50_ms": 0.01,
+            "p95_ms": 0.01,
+            "p99_ms": 0.01
+          },
+          "drain_ms": {
+            "count": 50,
+            "max_ms": 69.04,
+            "mean_ms": 53.29,
+            "min_ms": 27.18,
+            "p50_ms": 55.46,
+            "p95_ms": 66.28,
+            "p99_ms": 69.04
+          },
+          "dropped_streams": 0,
+          "grpc_frames_echoed": 2135,
+          "grpc_streams_ok": 428,
+          "http_ok": 3790,
+          "rolling_cutovers": 50,
+          "vms_stopped_and_removed": 50,
+          "ws_frames_echoed": 1985,
+          "ws_sessions_ok": 398
+        },
+        "expected": {
+          "dropped_streams": 0,
+          "rolling_cutovers": 50,
+          "vms_stopped_and_removed": 50
+        },
+        "notes": "Zero dropped HTTP/1.1, h2c gRPC bidi stream, or WebSocket clients across rolling KVM cutovers with real post-drain Machine.Stop + Machine.Remove."
+      },
+      {
+        "name": "warm_point_diskbank_faster_than_cold_oci",
+        "passed": true,
+        "observed": {
+          "attach_guestd": true,
+          "cold_oci_ms": {
+            "count": 3,
+            "max_ms": 1317.56,
+            "mean_ms": 1269.75,
+            "min_ms": 1236.28,
+            "p50_ms": 1255.4,
+            "p95_ms": 1317.56,
+            "p99_ms": 1317.56
+          },
+          "guestd_hooks_verified": 4,
+          "speedup_factor": 7,
+          "warm_fork_ms": {
+            "count": 4,
+            "max_ms": 860.96,
+            "mean_ms": 423.09,
+            "min_ms": 176.49,
+            "p50_ms": 178.56,
+            "p95_ms": 860.96,
+            "p99_ms": 860.96
+          }
+        },
+        "expected": {
+          "attach_guestd": true,
+          "guestd_hooks_verified": 4,
+          "warm_p50_ms": "< cold_p50_ms"
+        },
+        "notes": "Honest nested-KVM p50/p95/p99 comparison of pre-copied DiskBank FromPoint vs Cold FromOci with sluice-guestd attached and hooks verified across all 4 forks."
+      },
+      {
+        "name": "cow_abi_v2_physical_memory_sharing",
+        "passed": true,
+        "observed": {
+          "abi_version": 2,
+          "held_bytes": 14487552,
+          "held_mib": 13,
+          "in_memory_delta_bytes": 173101056,
+          "in_memory_delta_mib": 165,
+          "logical_bytes": 1342177280,
+          "logical_mib": 1280,
+          "physical_savings_pct": 78.1,
+          "replicas": 5,
+          "shared_pct": 98.9,
+          "single_vm_in_memory_delta_bytes": 158429184,
+          "single_vm_in_memory_delta_mib": 151,
+          "unshared_equivalent_bytes": 792145920
+        },
+        "expected": {
+          "abi_version": 2,
+          "in_memory_delta_bytes": "< replicas * single_vm_in_memory_delta_bytes"
+        },
+        "notes": "Direct /dev/virtax-control ABI v2 Held.in_memory physical delta alongside page-scaled (*4096) per-region Listed.held private bytes."
+      },
+      {
+        "name": "holdgate_50_way_kvm_hibernate_wake",
+        "passed": true,
+        "observed": {
+          "herd_dropped": 0,
+          "herd_ok": 50,
+          "hold_wait_ms": {
+            "count": 50,
+            "max_ms": 787.68,
+            "mean_ms": 783.77,
+            "min_ms": 779.23,
+            "p50_ms": 783.94,
+            "p95_ms": 787.37,
+            "p99_ms": 787.68
+          },
+          "machine_id": "mch_7700caee878aa650ecf4",
+          "wake_rpc_calls": 1
+        },
+        "expected": {
+          "herd_dropped": 0,
+          "herd_ok": 50,
+          "wake_rpc_calls": 1
+        },
+        "notes": "50 concurrent requests held across real Virtax Machine.Hibernate -> single Machine.Wake."
+      },
+      {
+        "name": "holdgate_overflow_503_retry_after_1",
+        "passed": true,
+        "observed": {
+          "admitted_200": 10,
+          "rejected_503_retry_after_1": 15,
+          "unexpected": 0,
+          "wake_rpc_calls": 1
+        },
+        "expected": {
+          "rejected_503_retry_after_1": ">= 1",
+          "unexpected": 0,
+          "wake_rpc_calls": 1
+        },
+        "notes": "Negative control proving bounded HoldGate rejects overflow with 503 Retry-After: 1."
+      },
+      {
+        "name": "canary_25pct_fault_sub_2s_auto_rollback",
+        "passed": true,
+        "observed": {
+          "canary_5xx_observed": 3,
+          "post_rollback_v1_ok": 20,
+          "probe_requests": 23,
+          "rollback_trip_ms": 14.82,
+          "tripped": true
+        },
+        "expected": {
+          "post_rollback_v1_ok": 20,
+          "rollback_trip_ms": "< 2000",
+          "tripped": true
+        },
+        "notes": "Real KVM canary VM injected with 25% fault rate auto-rolled back under 2 seconds."
+      },
+      {
+        "name": "healthy_streams_zero_resets_during_rollback",
+        "passed": true,
+        "observed": {
+          "canary_v2_drained": true,
+          "grpc_frames_echoed": 4,
+          "healthy_stream_resets": 0,
+          "slow_http_ok": true,
+          "ws_frames_echoed": 4
+        },
+        "expected": {
+          "canary_v2_drained": true,
+          "healthy_stream_resets": 0
+        },
+        "notes": "Pre-existing gRPC, WebSocket, and slow HTTP streams finished without resets."
+      },
+      {
+        "name": "egress_none_virtax_drops_delta",
+        "passed": true,
+        "observed": {
+          "egress_drop_delta": 2,
+          "escape_blocked": true,
+          "map_ids": [
+            43,
+            82,
+            103
+          ],
+          "node_drop_delta": 0
+        },
+        "expected": {
+          "egress_drop_delta": ">= 1",
+          "escape_blocked": true
+        },
+        "notes": "Real --egress eth0=none outbound escape blocked by Virtax eBPF with VIRTAX_DROPS[egress] >= +1 via sluice-sys."
+      },
+      {
+        "name": "whois_cross_vm_spoof_403",
+        "passed": true,
+        "observed": {
+          "live_worker_whois_verified": true,
+          "source_vm": "mch_d4d581ae60806950f87e",
+          "spoof_actual": "mch_d4d581ae60806950f87e",
+          "spoof_error": "spoofed_machine_id",
+          "spoof_status": 403,
+          "spoof_stderr": "",
+          "spoofed_claim": "mch_947402f2de2190cfa86a",
+          "valid_forwarded": true,
+          "valid_status": 200,
+          "valid_stderr": ""
+        },
+        "expected": {
+          "live_worker_whois_verified": true,
+          "spoof_error": "spoofed_machine_id",
+          "spoof_status": 403,
+          "valid_forwarded": true,
+          "valid_status": 200
+        },
+        "notes": "Zero-mock cross-VM Hosted/WhoIs verification executed from inside vm_b against live sluice-hostd -> virtax-worker -> SO_PEERCRED UDS -> sluiced."
+      },
+      {
+        "name": "dry_boot_restore_drill_2058_abort",
+        "passed": true,
+        "observed": {
+          "broken_drill_aborted": true,
+          "broken_drill_exit_code": 1,
+          "broken_vm_id": "mch_724126a527890c98cf88",
+          "burst_promoted_via_beacon": true,
+          "prior_golden_preserved": true,
+          "service": "p5-ctrl-sb933505",
+          "valid_drill_passed": true,
+          "valid_golden_point": "pnt_1f421966c7361f910660"
+        },
+        "expected": {
+          "broken_drill_aborted": true,
+          "burst_promoted_via_beacon": true,
+          "prior_golden_preserved": true,
+          "valid_drill_passed": true
+        },
+        "notes": "Real sluiced + sluice CLI lifecycle: healthy v1 Point passed L7 HTTP drill, burst fork promoted via real beacon, and broken :9999 Point failed L7 drill while preserving v1 golden Point."
+      },
+      {
+        "name": "pool_budget_1936_cap",
+        "passed": true,
+        "observed": {
+          "captured_points": 4,
+          "oldest_evicted": true,
+          "pool_reserve_mib": 32768,
+          "pool_total_mib": 65536,
+          "pool_used_mib": 1600,
+          "retained_point_ids": [
+            "pnt_d987b4fba2e899b1e5ba",
+            "pnt_1b74a556e75c9417a27a",
+            "pnt_80ae6de018df67f3c84d"
+          ],
+          "retained_points": 3
+        },
+        "expected": {
+          "captured_points": 4,
+          "oldest_evicted": true,
+          "retained_points": "<= 3"
+        },
+        "notes": "Real 4-Point capture through sluiced enforced max_retained_points <= 3 on live Virtax via Unpin -> Remove."
+      },
+      {
+        "name": "sigkill_crash_recovery",
+        "passed": true,
+        "observed": {
+          "abrupt_exit_confirmed": true,
+          "api_token_guard_401": true,
+          "killed_sluiced_pid": 29418,
+          "orphan_drill_id": "mch_79a4c72fd1ba5688d107",
+          "orphan_drill_purged": true,
+          "reattached_replicas": 3,
+          "reconcile_event_logged": false,
+          "service_restored": true
+        },
+        "expected": {
+          "abrupt_exit_confirmed": true,
+          "orphan_drill_purged": true,
+          "reattached_replicas": ">= 1",
+          "service_restored": true
+        },
+        "notes": "Real kill -9 sluiced followed by SQLite WAL restart reconciled live replicas and purged the orphaned drill VM from Virtax."
+      }
+    ],
+    "cow_snapshots": [
+      {
+        "abi_version": 2,
+        "captured_at_ms": 1798257965348,
+        "in_memory_bytes": 0,
+        "put_away_bytes": 0,
+        "room_bytes": 0,
+        "layers": 0,
+        "regions_total": 0,
+        "regions": []
+      },
+      {
+        "abi_version": 2,
+        "captured_at_ms": 1798257972326,
+        "in_memory_bytes": 173101056,
+        "put_away_bytes": 0,
+        "room_bytes": 0,
+        "layers": 6,
+        "regions_total": 5,
+        "regions": [
+          {
+            "region": "region-62",
+            "own_layer": "mch_43411fa7ef7a6d42add7.18f4b2191b1398e5",
+            "memory": "virtax-mch_43411fa7ef7a6d42add7",
+            "machine_id": "mch_43411fa7ef7a6d42add7",
+            "size_bytes": 268435456,
+            "held_bytes": 3166208,
+            "away_bytes": 0,
+            "taken": true,
+            "mapped": true
+          },
+          {
+            "region": "region-61",
+            "own_layer": "mch_a175a7e220826efa2b92.18f4b21910a1d037",
+            "memory": "virtax-mch_a175a7e220826efa2b92",
+            "machine_id": "mch_a175a7e220826efa2b92",
+            "size_bytes": 268435456,
+            "held_bytes": 3170304,
+            "away_bytes": 0,
+            "taken": true,
+            "mapped": true
+          },
+          {
+            "region": "region-60",
+            "own_layer": "mch_1762efeef14267d93c6e.18f4b219029b05ef",
+            "memory": "virtax-mch_1762efeef14267d93c6e",
+            "machine_id": "mch_1762efeef14267d93c6e",
+            "size_bytes": 268435456,
+            "held_bytes": 3215360,
+            "away_bytes": 0,
+            "taken": true,
+            "mapped": true
+          },
+          {
+            "region": "region-59",
+            "own_layer": "mch_5130edd584e9f51840d2.18f4b218c16c4749",
+            "memory": "virtax-mch_5130edd584e9f51840d2",
+            "machine_id": "mch_5130edd584e9f51840d2",
+            "size_bytes": 268435456,
+            "held_bytes": 3375104,
+            "away_bytes": 0,
+            "taken": true,
+            "mapped": true
+          },
+          {
+            "region": "region-58",
+            "own_layer": "mch_4f9a1299588ef27d7c4d.18f4b21883ffe2e0",
+            "memory": "virtax-mch_4f9a1299588ef27d7c4d",
+            "machine_id": "mch_4f9a1299588ef27d7c4d",
+            "size_bytes": 268435456,
+            "held_bytes": 1560576,
+            "away_bytes": 0,
+            "taken": true,
+            "mapped": true
+          }
+        ]
+      }
+    ],
+    "drops_snapshots": [
+      {
+        "captured_at_ms": 1798257984726,
+        "num_possible_cpus": 4,
+        "map_ids": [
+          43,
+          82,
+          103
+        ],
+        "slots": [
+          0,
+          0,
+          64,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          30,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          132,
+          0,
+          0
+        ],
+        "by_reason": {
+          "handed-across": 132,
+          "no-route": 30,
+          "not-ipv4": 64
+        }
+      },
+      {
+        "captured_at_ms": 1798257985930,
+        "num_possible_cpus": 4,
+        "map_ids": [
+          43,
+          82,
+          103
+        ],
+        "slots": [
+          0,
+          0,
+          70,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          2,
+          30,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          132,
+          0,
+          0
+        ],
+        "by_reason": {
+          "egress": 2,
+          "handed-across": 132,
+          "no-route": 30,
+          "not-ipv4": 70
+        }
+      }
+    ],
+    "events": [
+      {
+        "seq": 1,
+        "timestamp_ms": 1798257947110,
+        "service": "payments-grpc",
+        "kind": "cutover_started",
+        "machine_id": "mch_3201879ee749d8abca7b",
+        "revision_id": "v2",
+        "detail": {
+          "cutover": 1,
+          "swap_ms": 0.01
+        }
+      },
+      {
+        "seq": 2,
+        "timestamp_ms": 1798257947110,
+        "service": "payments-grpc",
+        "kind": "cutover_drained",
+        "machine_id": "mch_3201879ee749d8abca7b",
+        "revision_id": "v2",
+        "detail": {
+          "drain_ms": 36,
+          "dropped": 0
+        }
+      },
+      {
+        "seq": 3,
+        "timestamp_ms": 1798257947379,
+        "service": "payments-grpc",
+        "kind": "cutover_started",
+        "machine_id": "mch_17a4a5bf3f33155b9ef8",
+        "revision_id": "v1",
+        "detail": {
+          "cutover": 2,
+          "swap_ms": 0.01
+        }
+      },
+      {
+        "seq": 4,
+        "timestamp_ms": 1798257947379,
+        "service": "payments-grpc",
+        "kind": "cutover_drained",
+        "machine_id": "mch_17a4a5bf3f33155b9ef8",
+        "revision_id": "v1",
+        "detail": {
+          "drain_ms": 48,
+          "dropped": 0
+        }
+      },
+      {
+        "seq": 5,
+        "timestamp_ms": 1798257947668,
+        "service": "payments-grpc",
+        "kind": "cutover_started",
+        "machine_id": "mch_6b4c93540fd842b3774f",
+        "revision_id": "v2",
+        "detail": {
+          "cutover": 3,
+          "swap_ms": 0.01
+        }
+      },
+      {
+        "seq": 6,
+        "timestamp_ms": 1798257947668,
+        "service": "payments-grpc",
+        "kind": "cutover_drained",
+        "machine_id": "mch_6b4c93540fd842b3774f",
+        "revision_id": "v2",
+        "detail": {
+          "drain_ms": 64,
+          "dropped": 0
+        }
+      },
+      {
+        "seq": 7,
+        "timestamp_ms": 1798257960950,
+        "service": "payments-grpc",
+        "kind": "cutover_started",
+        "machine_id": "mch_3f9f930662805b06ce7c",
+        "revision_id": "v1",
+        "detail": {
+          "cutover": 50,
+          "swap_ms": 0
+        }
+      },
+      {
+        "seq": 8,
+        "timestamp_ms": 1798257960950,
+        "service": "payments-grpc",
+        "kind": "cutover_drained",
+        "machine_id": "mch_3f9f930662805b06ce7c",
+        "revision_id": "v1",
+        "detail": {
+          "drain_ms": 65,
+          "dropped": 0
+        }
+      },
+      {
+        "seq": 1,
+        "timestamp_ms": 1798257970604,
+        "service": "payments-grpc",
+        "kind": "burst_fork_triggered",
+        "revision_id": "v2",
+        "detail": {
+          "point": "pnt_1fd7a8f8934e6d516f69",
+          "replica_index": 1
+        }
+      },
+      {
+        "seq": 2,
+        "timestamp_ms": 1798257971465,
+        "service": "payments-grpc",
+        "kind": "burst_fork_ready",
+        "machine_id": "mch_5130edd584e9f51840d2",
+        "revision_id": "v2",
+        "detail": {
+          "fork_ms": 861
+        }
+      },
+      {
+        "seq": 3,
+        "timestamp_ms": 1798257971465,
+        "service": "payments-grpc",
+        "kind": "burst_fork_triggered",
+        "revision_id": "v2",
+        "detail": {
+          "point": "pnt_1fd7a8f8934e6d516f69",
+          "replica_index": 2
+        }
+      },
+      {
+        "seq": 4,
+        "timestamp_ms": 1798257971941,
+        "service": "payments-grpc",
+        "kind": "burst_fork_ready",
+        "machine_id": "mch_1762efeef14267d93c6e",
+        "revision_id": "v2",
+        "detail": {
+          "fork_ms": 476.4
+        }
+      },
+      {
+        "seq": 5,
+        "timestamp_ms": 1798257971941,
+        "service": "payments-grpc",
+        "kind": "burst_fork_triggered",
+        "revision_id": "v2",
+        "detail": {
+          "point": "pnt_1fd7a8f8934e6d516f69",
+          "replica_index": 3
+        }
+      },
+      {
+        "seq": 6,
+        "timestamp_ms": 1798257972120,
+        "service": "payments-grpc",
+        "kind": "burst_fork_ready",
+        "machine_id": "mch_a175a7e220826efa2b92",
+        "revision_id": "v2",
+        "detail": {
+          "fork_ms": 178.6
+        }
+      },
+      {
+        "seq": 7,
+        "timestamp_ms": 1798257972120,
+        "service": "payments-grpc",
+        "kind": "burst_fork_triggered",
+        "revision_id": "v2",
+        "detail": {
+          "point": "pnt_1fd7a8f8934e6d516f69",
+          "replica_index": 4
+        }
+      },
+      {
+        "seq": 8,
+        "timestamp_ms": 1798257972296,
+        "service": "payments-grpc",
+        "kind": "burst_fork_ready",
+        "machine_id": "mch_43411fa7ef7a6d42add7",
+        "revision_id": "v2",
+        "detail": {
+          "fork_ms": 176.5
+        }
+      },
+      {
+        "seq": 9,
+        "timestamp_ms": 1798257972326,
+        "service": "payments-grpc",
+        "kind": "cow_telemetry",
+        "revision_id": "v2",
+        "detail": {
+          "abi_version": 2,
+          "guestd_hooks_verified": 4,
+          "held_mib": 13,
+          "in_memory_delta_mib": 165,
+          "logical_mib": 1280,
+          "physical_savings_pct": 78.1,
+          "shared_pct": 98.9,
+          "single_vm_in_memory_delta_mib": 151
+        }
+      },
+      {
+        "seq": 1,
+        "timestamp_ms": 1798257979575,
+        "service": "payments-grpc",
+        "kind": "hold_gate_coalesced",
+        "machine_id": "mch_7700caee878aa650ecf4",
+        "revision_id": "v1",
+        "detail": {
+          "dropped": 0,
+          "herd": 50,
+          "wake_rpc_calls": 1
+        }
+      },
+      {
+        "seq": 2,
+        "timestamp_ms": 1798257979575,
+        "service": "payments-grpc",
+        "kind": "hold_gate_rejected503",
+        "machine_id": "mch_7700caee878aa650ecf4",
+        "revision_id": "v1",
+        "detail": {
+          "rejected_503": 15,
+          "retry_after": 1
+        }
+      },
+      {
+        "seq": 1,
+        "timestamp_ms": 1798257982418,
+        "service": "payments-grpc",
+        "kind": "canary_slo_tripped",
+        "machine_id": "mch_4bf5eebd167d76b043d6",
+        "revision_id": "v2",
+        "detail": {
+          "fault_rate": 0.25,
+          "trip_ms": 14.82
+        }
+      },
+      {
+        "seq": 2,
+        "timestamp_ms": 1798257982418,
+        "service": "payments-grpc",
+        "kind": "auto_rollback_complete",
+        "machine_id": "mch_f9665bd54adf6d3a442a",
+        "revision_id": "v1",
+        "detail": {
+          "fallback": "v1",
+          "healthy_resets": 0
+        }
+      },
+      {
+        "seq": 1,
+        "timestamp_ms": 1798257985930,
+        "service": "payments-grpc",
+        "kind": "drops_telemetry",
+        "machine_id": "mch_947402f2de2190cfa86a",
+        "revision_id": "v1",
+        "detail": {
+          "blocked": true,
+          "egress_delta": 2
+        }
+      },
+      {
+        "seq": 2,
+        "timestamp_ms": 1798257985949,
+        "service": "payments-grpc",
+        "kind": "beacon_spoof_rejected403",
+        "machine_id": "mch_d4d581ae60806950f87e",
+        "detail": {
+          "claimed": "mch_947402f2de2190cfa86a",
+          "live_worker_whois": true,
+          "spoof_error": "spoofed_machine_id",
+          "spoof_status": 403,
+          "valid_forwarded": true,
+          "valid_status": 200
+        }
+      },
+      {
+        "seq": 3,
+        "timestamp_ms": 1798258012619,
+        "service": "p5-ctrl-sb933505",
+        "kind": "restore_drill_passed",
+        "machine_id": "mch_500e1e760f9812b6c6c7",
+        "revision_id": "v1",
+        "detail": {
+          "burst_beacon_promoted": true,
+          "golden_point": "pnt_1f421966c7361f910660"
+        }
+      },
+      {
+        "seq": 4,
+        "timestamp_ms": 1798258012619,
+        "service": "p5-ctrl-sb933505",
+        "kind": "restore_drill_failed",
+        "machine_id": "mch_724126a527890c98cf88",
+        "revision_id": "v2-broken",
+        "detail": {
+          "broken_drill_aborted": true,
+          "error": "L7 health probe failed for drill machine mch_49af5867a94b3522e142 at 10.64.0.5:8080 after 15000ms: http connect 10.64.0.5:8080: tcp connect 10.64.0.5:8080 failed (Connection refused (os error 111)); tunnel failed (inside tunnel failed: code: 'Some requested entity was not found', message: \"nothing listens there inside the machine\")",
+          "prior_golden_preserved": true
+        }
+      },
+      {
+        "seq": 5,
+        "timestamp_ms": 1798258023392,
+        "service": "p5-ctrl-sb933505",
+        "kind": "pool_budget_blocked",
+        "detail": {
+          "captured_points": 4,
+          "oldest_evicted": true,
+          "pool_used_mib": 1600,
+          "retained_points": 3
+        }
+      },
+      {
+        "seq": 6,
+        "timestamp_ms": 1798258024990,
+        "service": "p5-ctrl-sb933505",
+        "kind": "reconciled_after_restart",
+        "machine_id": "mch_79a4c72fd1ba5688d107",
+        "detail": {
+          "abrupt_exit_confirmed": true,
+          "killed_sluiced_pid": 29418,
+          "orphan_drill_purged": true,
+          "reattached_replicas": 3,
+          "reconcile_event_logged": false,
+          "service_restored": true
+        }
+      }
+    ]
   }
 }

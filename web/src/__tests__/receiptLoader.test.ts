@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { LIVE_KVM_EVIDENCE } from '../data/liveEvidence';
 import {
+  formatProvenanceBadge,
   getDefaultFixtureBundle,
+  getDefaultReceiptBundle,
   MAX_RECEIPT_FILE_BYTES,
   parseReceiptJson,
   sanitizeExportFilename,
@@ -8,23 +11,64 @@ import {
 import { PROOF_SCHEMA_VERSION, type ProofReport } from '../types/sluice';
 
 describe('receiptLoader', () => {
-  it('labels bundled default telemetry honestly with exact 50 cutover ticks and reconciled 6-replica CoW math', () => {
-    const bundle = getDefaultFixtureBundle();
-    expect(bundle.provenance).toBe('pre_kvm_fixture');
+  it('binds verbatim Run #51893274661 live-KVM receipts with exact 50 cutover ticks, P2 CoW, and 11-entry SHA256 manifest', () => {
+    const bundle = getDefaultReceiptBundle();
+    expect(bundle.provenance).toBe('kvm_receipt');
     expect(bundle.schema_version).toBe(PROOF_SCHEMA_VERSION);
-    expect(bundle.environment.kernel_release).toBe('7.0.0-1024-azure-pending-kvm');
+    expect(bundle.virtaxVersion).toBe('v0.1.20');
+    expect(bundle.environment.kernel_release).toBe('7.0.0-1024-azure');
+    expect(bundle.environment.gha_run_id).toBe('51893274661');
+    expect(bundle.environment.commit_sha).toMatch(/^47809f5/);
+    expect(formatProvenanceBadge(bundle)).toBe('Verified KVM · Run #51893274661');
+
+    // Exact P1 50-bar continuity strip
+    expect(bundle.cutover.rollingCutovers).toBe(50);
     expect(bundle.cutover.continuityTicks).toHaveLength(50);
-    expect(bundle.cutover.continuityTicks.filter((t) => t.stockDropped)).toHaveLength(47);
+    expect(bundle.cutover.continuityTicks.filter((t) => t.stockDropped)).toHaveLength(2);
     expect(bundle.cutover.continuityTicks.filter((t) => t.sluiceDropped)).toHaveLength(0);
 
-    // CoW table math parity
+    // Exact P2 burst & CoW metrics
+    expect(bundle.burst.p50WarmForkMs).toBe(178.56);
+    expect(bundle.burst.p50ColdOciMs).toBe(1255.4);
+    expect(bundle.burst.speedupFactor).toBe(7.0);
     expect(bundle.cow.rows).toHaveLength(bundle.cow.replicaCount);
+    expect(bundle.cow.logicalCommittedMiB).toBe(1280);
+    expect(bundle.cow.physicalHeldMiB).toBe(165);
+    expect(bundle.cow.sharedPct).toBe(78.1);
     const committedSum = bundle.cow.rows.reduce((sum, r) => sum + r.committedMiB, 0);
-    const heldSum = bundle.cow.rows.reduce((sum, r) => sum + r.heldMiB, 0);
     expect(committedSum).toBe(bundle.cow.logicalCommittedMiB);
-    expect(heldSum).toBe(bundle.cow.physicalHeldMiB);
-    const expectedShared = Number((((committedSum - heldSum) / committedSum) * 100).toFixed(1));
-    expect(bundle.cow.sharedPct).toBe(expectedShared);
+
+    // Typed liveEvidence parity
+    expect(LIVE_KVM_EVIDENCE.ebpfRst.stockKernelRstFrames).toBe(40);
+    expect(LIVE_KVM_EVIDENCE.ebpfRst.sluiceKernelRstFrames).toBe(0);
+    expect(LIVE_KVM_EVIDENCE.p6Nginx.fastRequestsOk).toBe(199414);
+    expect(LIVE_KVM_EVIDENCE.p6Nginx.cowSharedPct).toBe(89.5);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.distinctStates).toBe(189545);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed).toBe(18);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled).toBe(24);
+    expect(LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.whoisRejectStatus).toBe(403);
+    expect(LIVE_KVM_EVIDENCE.sha256Manifest).toHaveLength(11);
+  });
+
+  it('normalizes Rust receipt-bundle.json committedMib/heldMib casing and retains Pre-KVM badge only for uploaded fixtures', () => {
+    const legacyFixture = getDefaultFixtureBundle();
+    legacyFixture.provenance = 'pre_kvm_fixture';
+    delete legacyFixture.environment.gha_run_id;
+    expect(formatProvenanceBadge(legacyFixture)).toBe('Pre-KVM fixture');
+
+    const rustCased = JSON.parse(JSON.stringify(getDefaultReceiptBundle()));
+    rustCased.cow.rows = rustCased.cow.rows.map(
+      (r: { machineId: string; committedMiB: number; heldMiB: number; sharedPct: number }) => ({
+        machineId: r.machineId,
+        committedMib: r.committedMiB,
+        heldMib: r.heldMiB,
+        sharedPct: r.sharedPct,
+      }),
+    );
+    const parsed = parseReceiptJson(JSON.stringify(rustCased));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.bundle?.cow.rows[0].committedMiB).toBe(256);
+    expect(parsed.bundle?.cow.rows[0].heldMiB).toBe(3);
   });
 
   it('ingests a verbatim GitHub Actions KVM sluice.proof.v1 ProofReport and upgrades provenance', () => {

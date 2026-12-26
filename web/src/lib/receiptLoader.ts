@@ -28,8 +28,26 @@ export function sanitizeExportFilename(service: string): string {
   return `sluice-receipt-${safeService}.json`;
 }
 
-export function getDefaultFixtureBundle(): WorkbenchBundle {
+export function getDefaultReceiptBundle(): WorkbenchBundle {
   return structuredClone(defaultBundleJson as WorkbenchBundle);
+}
+
+/**
+ * Backward-compatible alias returning the default bundled KVM receipt bundle.
+ */
+export function getDefaultFixtureBundle(): WorkbenchBundle {
+  return getDefaultReceiptBundle();
+}
+
+export function formatProvenanceBadge(bundle: Pick<WorkbenchBundle, 'provenance' | 'environment'>): string {
+  if (bundle.provenance === 'live_cluster') {
+    return 'Live sluiced stream';
+  }
+  if (bundle.provenance === 'kvm_receipt') {
+    const runId = bundle.environment.gha_run_id?.trim();
+    return runId ? `Verified KVM \u00b7 Run #${runId}` : 'Verified KVM receipt';
+  }
+  return 'Pre-KVM fixture';
 }
 
 function formatReceiptTime(timestampMs: number): string {
@@ -135,15 +153,21 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
     const logicalCommittedMiB =
       logicalTotalBytes > 0 ? toMiB(logicalTotalBytes) : base.cow.logicalCommittedMiB;
     const physicalHeldMiB = heldTotalBytes > 0 ? toMiB(heldTotalBytes) : base.cow.physicalHeldMiB;
+    const summarySavings =
+      typeof proof.summary.physical_savings_pct === 'number'
+        ? proof.summary.physical_savings_pct
+        : null;
     const sharedPct =
-      logicalCommittedMiB > 0
-        ? Number(
-            (
-              ((Math.max(0, logicalCommittedMiB - physicalHeldMiB)) / logicalCommittedMiB) *
-              100
-            ).toFixed(1),
-          )
-        : base.cow.sharedPct;
+      summarySavings !== null
+        ? summarySavings
+        : logicalCommittedMiB > 0
+          ? Number(
+              (
+                ((Math.max(0, logicalCommittedMiB - physicalHeldMiB)) / logicalCommittedMiB) *
+                100
+              ).toFixed(1),
+            )
+          : base.cow.sharedPct;
 
     cowSection = {
       abiVersion: latestCow.abi_version || 2,
@@ -191,8 +215,8 @@ function convertProofReportToBundle(proof: ProofReport): WorkbenchBundle {
     ...base,
     provenance: isFixture ? 'pre_kvm_fixture' : 'kvm_receipt',
     provenanceNote: isFixture
-      ? base.provenanceNote
-      : `Loaded verbatim ${proof.schema_version} KVM receipt (${proof.environment.virtax_version}, commit ${proof.environment.commit_sha.slice(0, 8)}${proof.environment.gha_run_id ? `, run ${proof.environment.gha_run_id}` : ''}).`,
+      ? 'Loaded pre-KVM fixture receipt bundle.'
+      : `Verified ${proof.schema_version} KVM receipt (${proof.environment.virtax_version}, commit ${proof.environment.commit_sha.slice(0, 7)}${proof.environment.gha_run_id ? `, Run #${proof.environment.gha_run_id}` : ''}).`,
     schema_version: proof.schema_version,
     service:
       typeof proof.summary.service === 'string' && proof.summary.service.trim()
@@ -440,15 +464,24 @@ function validateWorkbenchBundle(raw: Record<string, unknown>): string | null {
   }
   for (let i = 0; i < cow.rows.length; i += 1) {
     const row = cow.rows[i];
-    if (
-      !isRecord(row) ||
-      typeof row.machineId !== 'string' ||
-      !isFiniteNum(row.committedMiB) ||
-      !isFiniteNum(row.heldMiB) ||
-      !isFiniteNum(row.sharedPct)
-    ) {
+    if (!isRecord(row) || typeof row.machineId !== 'string' || !isFiniteNum(row.sharedPct)) {
       return `WorkbenchBundle.cow.rows[${i}] is malformed.`;
     }
+    const committed = isFiniteNum(row.committedMiB)
+      ? row.committedMiB
+      : isFiniteNum(row.committedMib)
+        ? row.committedMib
+        : null;
+    const held = isFiniteNum(row.heldMiB)
+      ? row.heldMiB
+      : isFiniteNum(row.heldMib)
+        ? row.heldMib
+        : null;
+    if (committed === null || held === null) {
+      return `WorkbenchBundle.cow.rows[${i}] is malformed.`;
+    }
+    row.committedMiB = committed;
+    row.heldMiB = held;
   }
 
   if (!Array.isArray(raw.verification)) {

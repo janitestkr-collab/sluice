@@ -275,10 +275,10 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
     await user.click(screen.getByRole('button', { name: 'Show all' }));
     expect(screen.getByText('VX_ROUTE')).toBeInTheDocument();
 
-    // Set Tab 1 local filter state (consoleFilter='drain') and verify honest offline Fixture static status
+    // Set Tab 1 local filter state (consoleFilter='drain') and verify honest offline KVM receipt status
     await user.click(screen.getByRole('button', { name: 'Drain' }));
     expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
-    expect(screen.getByText('Fixture static')).toBeInTheDocument();
+    expect(screen.getByText('KVM receipt')).toBeInTheDocument();
 
     // Switch to Tab 2: studio CoW asset + HTML legend + expand accordion
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
@@ -287,8 +287,8 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
       './assets/cow-memory-layers.png',
     );
     expect(screen.getByRole('list', { name: /Burst scaling series legend/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Hosted\.WhoIs spoof probe/i }));
-    expect(screen.getByText(/beacon_spoof_rejected403=1/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Hosted\.WhoIs cross-VM spoof probe/i }));
+    expect(screen.getByText(/spoof_error=spoofed_machine_id/i)).toBeInTheDocument();
 
     // Switch to Tab 3: studio airlock asset + preserved inputs + quick-fields stay mounted on invalid JSON
     await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
@@ -313,11 +313,11 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
     // Round-trip back to Tab 1 -> consoleFilter='drain' is preserved
     await user.click(screen.getByRole('tab', { name: 'Live Cutover' }));
     expect(screen.getByRole('button', { name: 'Drain' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('Fixture static')).toBeInTheDocument();
+    expect(screen.getByText('KVM receipt')).toBeInTheDocument();
 
     // Round-trip back to Tab 2 -> expanded accordion item preserved!
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
-    expect(screen.getByText(/beacon_spoof_rejected403=1/i)).toBeInTheDocument();
+    expect(screen.getByText(/spoof_error=spoofed_machine_id/i)).toBeInTheDocument();
 
     // Round-trip back to Tab 3 -> typed cluster URL preserved!
     await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
@@ -336,7 +336,7 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
     const mobileBar = container.querySelector('.mobile-provenance-bar');
     expect(mobileBar).not.toBeNull();
     expect(mobileBar).toHaveAttribute('role', 'status');
-    expect(mobileBar).toHaveTextContent('Pre-KVM fixture');
+    expect(mobileBar).toHaveTextContent('Verified KVM · Run #51893274661');
     expect(mobileBar?.querySelector('.status-mark-svg')).not.toBeNull();
 
     // .topology-mobile lacks aria-hidden and mirrors desktop SVG accessible label
@@ -359,14 +359,18 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
 
     // Tab 2: mobile provenance stays rendered + .reproduce-pre is keyboard-focusable region
     await user.click(screen.getByRole('tab', { name: 'Burst & CoW Proof' }));
-    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent(
+      'Verified KVM · Run #51893274661',
+    );
     const reproducePre = screen.getByRole('region', { name: 'Reproducible CLI commands' });
     expect(reproducePre.tagName).toBe('PRE');
     expect(reproducePre).toHaveAttribute('tabindex', '0');
 
     // Tab 3: mobile provenance stays rendered
     await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
-    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent('Pre-KVM fixture');
+    expect(container.querySelector('.mobile-provenance-bar')).toHaveTextContent(
+      'Verified KVM · Run #51893274661',
+    );
   });
 
   it('renders interactive Pause/Resume flow toggle only when connected to live sluiced SSE and preserves pause state across tabs', async () => {
@@ -398,7 +402,7 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
 
       // Disconnected: no Pause button
       expect(screen.queryByRole('button', { name: 'Pause flow' })).not.toBeInTheDocument();
-      expect(screen.getByText('Fixture static')).toBeInTheDocument();
+      expect(screen.getByText('KVM receipt')).toBeInTheDocument();
 
       // Connect live cluster in Tab 3
       await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
@@ -412,7 +416,7 @@ describe('UI v4 Mastercraft Hooks, Toast, Dropdown & Lifecycle', () => {
 
       // Return to Tab 1: liveStreamActive is true -> interactive Pause flow renders and toggles
       await user.click(screen.getByRole('tab', { name: 'Live Cutover' }));
-      expect(screen.queryByText('Fixture static')).not.toBeInTheDocument();
+      expect(screen.queryByText('KVM receipt')).not.toBeInTheDocument();
       const pauseBtn = screen.getByRole('button', { name: 'Pause flow' });
       await user.click(pauseBtn);
       expect(screen.getByRole('button', { name: 'Resume flow' })).toBeInTheDocument();

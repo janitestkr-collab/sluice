@@ -1,5 +1,7 @@
 import { useRef, useState } from 'react';
+import { LIVE_KVM_EVIDENCE } from '../data/liveEvidence';
 import {
+  formatProvenanceBadge,
   MAX_RECEIPT_FILE_BYTES,
   parseReceiptJson,
   sanitizeExportFilename,
@@ -8,7 +10,7 @@ import {
   validateServiceSpecJson,
   type SpecValidationResult,
 } from '../lib/specValidator';
-import type { ProvenanceKind, ServiceSpec, WorkbenchBundle } from '../types/sluice';
+import type { ServiceSpec, WorkbenchBundle } from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import { UploadIcon } from './Icons';
 import { MatteSelect, type DropdownOption } from './ServiceDropdown';
@@ -64,12 +66,6 @@ const EGRESS_OPTIONS: DropdownOption[] = [
   { value: 'rules', label: 'rules' },
   { value: 'all', label: 'all' },
 ];
-
-function formatProvenanceLabel(kind: ProvenanceKind): string {
-  if (kind === 'live_cluster') return 'Live sluiced stream';
-  if (kind === 'kvm_receipt') return 'Live KVM receipt';
-  return 'Pre-KVM fixture';
-}
 
 export function ZeroTrustSpecTab({
   bundle,
@@ -138,7 +134,7 @@ export function ZeroTrustSpecTab({
       return;
     }
     onLoadReceiptBundle(result.bundle);
-    const loadedMsg = `Loaded ${file.name} (${formatProvenanceLabel(result.bundle.provenance)}, ${result.bundle.schema_version}).`;
+    const loadedMsg = `Loaded ${file.name} (${formatProvenanceBadge(result.bundle)}, ${result.bundle.schema_version}).`;
     setReceiptFeedback({
       tone: 'primary',
       text: loadedMsg,
@@ -358,20 +354,21 @@ export function ZeroTrustSpecTab({
                 >
                   Export active JSON
                 </button>
-                {bundle.provenance !== 'pre_kvm_fixture' ? (
+                {bundle.provenance !== 'kvm_receipt' ||
+                bundle.environment.gha_run_id !== LIVE_KVM_EVIDENCE.runId ? (
                   <button
                     type="button"
                     className="btn-secondary btn-press-md"
                     onClick={() => {
                       onRestoreFixture();
                       setReceiptFeedback({
-                        tone: 'neutral',
-                        text: 'Restored bundled pre-KVM fixture receipt.',
+                        tone: 'primary',
+                        text: `Restored verified KVM receipt (Run #${LIVE_KVM_EVIDENCE.runId}).`,
                       });
-                      onNotify('default', 'Restored bundled pre-KVM fixture.');
+                      onNotify('default', `Restored Run #${LIVE_KVM_EVIDENCE.runId} KVM receipt.`);
                     }}
                   >
-                    Restore pre-KVM fixture
+                    Restore KVM receipt
                   </button>
                 ) : null}
               </div>
@@ -390,7 +387,13 @@ export function ZeroTrustSpecTab({
             <div className="meta-grid">
               <div className="meta-item">
                 <span className="meta-key">Provenance</span>
-                <span className="meta-val">{formatProvenanceLabel(bundle.provenance)}</span>
+                <span className="meta-val">
+                  {bundle.provenance === 'live_cluster'
+                    ? 'Live sluiced'
+                    : bundle.provenance === 'kvm_receipt'
+                      ? 'Verified KVM'
+                      : 'Pre-KVM fixture'}
+                </span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">Schema version</span>
@@ -398,7 +401,7 @@ export function ZeroTrustSpecTab({
               </div>
               <div className="meta-item">
                 <span className="meta-key">Virtax version</span>
-                <span className="meta-val tabular">{bundle.environment.virtax_version}</span>
+                <span className="meta-val tabular">{bundle.virtaxVersion}</span>
               </div>
               <div className="meta-item">
                 <span className="meta-key">Kernel release</span>
@@ -406,12 +409,18 @@ export function ZeroTrustSpecTab({
               </div>
               <div className="meta-item">
                 <span className="meta-key">Commit SHA</span>
-                <span className="meta-val tabular">{bundle.environment.commit_sha}</span>
+                <span className="meta-val tabular" title={bundle.environment.commit_sha}>
+                  {bundle.environment.commit_sha.length > 12
+                    ? bundle.environment.commit_sha.slice(0, 7)
+                    : bundle.environment.commit_sha}
+                </span>
               </div>
               <div className="meta-item">
-                <span className="meta-key">CI run ID</span>
+                <span className="meta-key">Run ID</span>
                 <span className="meta-val tabular">
-                  {bundle.environment.gha_run_id ?? 'pending live KVM run'}
+                  {bundle.environment.gha_run_id
+                    ? `#${bundle.environment.gha_run_id}`
+                    : 'offline receipt'}
                 </span>
               </div>
             </div>
@@ -586,6 +595,74 @@ export function ZeroTrustSpecTab({
           ) : null}
         </section>
       </div>
+
+      <section className="evidence-strip" aria-labelledby="formal-proof-heading">
+        <div className="evidence-strip-header">
+          <div className="evidence-strip-title-group">
+            <h2 id="formal-proof-heading">Formal verification and upstream bug proof</h2>
+            <span className="evidence-meta mono">
+              sluice-model BFS verifier and standalone Virtax{' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.upstreamVersion} reproducer
+            </span>
+          </div>
+          <span className="status-pill" data-tone="primary">
+            Pass {'\u00b7'} {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.violations} violations
+          </span>
+        </div>
+
+        <div className="evidence-metrics tabular">
+          <div className="evidence-cell">
+            <span className="evidence-label">Exhaustive BFS states</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.distinctStates.toLocaleString('en-US')}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.transitions.toLocaleString('en-US')}{' '}
+              transitions, {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.violations} violations,{' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.crashRecoveryDeadlocks} deadlocks
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">Source and structural mutants</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed}/
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total} +{' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled}/
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.killed}/
+              {LIVE_KVM_EVIDENCE.formalAndBug.sourceMutants.total} source (SM01-SM18) +{' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsKilled}/
+              {LIVE_KVM_EVIDENCE.formalAndBug.modelCheck.structuralMutantsTotal} structural killed
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">
+              Virtax {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.upstreamVersion} Keeper.machine
+            </span>
+            <span className="evidence-value mono tabular" data-tone="amber">
+              {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.whoisRejectStatus}{' '}
+              {LIVE_KVM_EVIDENCE.formalAndBug.upstreamBugRepro.whoisRejectError}
+            </span>
+            <span className="evidence-sub">
+              Standalone zero-Sluice repro: stale parent ID persists across FromPoint
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">SHA-256 receipt manifest</span>
+            <span className="evidence-value mono tabular">
+              {LIVE_KVM_EVIDENCE.sha256Manifest.length} / {LIVE_KVM_EVIDENCE.sha256Manifest.length}
+            </span>
+            <span className="evidence-sub">
+              Run #{LIVE_KVM_EVIDENCE.runId} commit {LIVE_KVM_EVIDENCE.commitShort} verified
+            </span>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

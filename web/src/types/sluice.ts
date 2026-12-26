@@ -261,6 +261,9 @@ export interface WorkbenchBundle {
     logicalCommittedMiB: number;
     physicalHeldMiB: number;
     sharedPct: number;
+    logicalSharedPct?: number;
+    privateDirtyMiB?: number;
+    singleVmInMemoryDeltaMiB?: number;
     rows: CowTableRow[];
   };
   verification: VerificationItem[];
@@ -270,4 +273,193 @@ export interface WorkbenchBundle {
     summaryLine: string;
   };
   rawProof?: ProofReport;
+}
+
+export interface Sha256ManifestEntry {
+  file: string;
+  sha256: string;
+}
+
+export interface EbpfRstProofEvidence {
+  schemaVersion: string;
+  passed: boolean;
+  generatedAt: string;
+  loader: string;
+  mode: string;
+  order: string;
+  links: number;
+  interfaces: readonly string[];
+  cutoverRounds: number;
+  stockKernelRstFrames: number;
+  stockPublicPort: number;
+  stockPublicPortRstTotal: number;
+  stockBackend8080RstTotal: number;
+  stockClientResets: number;
+  stockClientOk: number;
+  sluiceKernelRstFrames: number;
+  sluiceProxyPort: number;
+  sluiceTcpPackets: number;
+  sluiceFinPackets: number;
+  sluiceClientResets: number;
+  sluiceClientOk: number;
+  zeroKernelRstOnSluice: boolean;
+}
+
+export interface P6NginxProofEvidence {
+  schemaVersion: string;
+  suite: string;
+  passed: boolean;
+  generatedAt: string;
+  service: string;
+  workloadImage: string;
+  observedServerHeader: string;
+  rollingCutovers: number;
+  fastRequestsOk: number;
+  v1Responses: number;
+  v2Responses: number;
+  streamRequestsOk: number;
+  sluiceDroppedRequests: number;
+  streamIntegrityFailures: number;
+  burstReplicasCreated: number;
+  diskBankHits: number;
+  forkRpcLatenciesMs: readonly number[];
+  goldenPointId: string;
+  cowAbiVersion: number;
+  cowReplicas: number;
+  cowPhysicalHeldMiB: number;
+  cowLogicalCommittedMiB: number;
+  cowPrivateDirtyMiB: number;
+  cowSharedPct: number;
+  egressProbeBlocked: boolean;
+  egressProbeDropDelta: number;
+}
+
+export interface FormalAndBugEvidence {
+  modelCheck: {
+    schemaVersion: string;
+    modelName: string;
+    passed: boolean;
+    distinctStates: number;
+    transitions: number;
+    maxBfsDepth: number;
+    elapsedMs: number;
+    invariantsCount: number;
+    contractsCount: number;
+    violations: number;
+    crashFreeDeadlocks: number;
+    crashRecoveryDeadlocks: number;
+    structuralMutantsTotal: number;
+    structuralMutantsKilled: number;
+    deterministicDigestSha256: string;
+  };
+  sourceMutants: {
+    total: number;
+    valid: number;
+    killed: number;
+    allValid: boolean;
+  };
+  upstreamBugRepro: {
+    schemaVersion: string;
+    standaloneZeroSluice: boolean;
+    bugReproduced: boolean;
+    generatedAt: string;
+    upstreamRepo: string;
+    upstreamVersion: string;
+    upstreamBuildRev: string;
+    upstreamLocation: string;
+    parentMachineId: string;
+    goldenPointId: string;
+    forkedMachineId: string;
+    staleReportedMachineId: string;
+    whoisRejectStatus: number;
+    whoisRejectError: string;
+    configureCountBefore: number;
+    configureCountAfter: number;
+    persistedAfterConfigMutation: boolean;
+  };
+}
+
+export interface LiveKvmEvidenceBundle {
+  provenance: 'kvm_receipt';
+  runId: string;
+  commitSha: string;
+  commitShort: string;
+  virtaxVersion: string;
+  virtaxBuildRev: string;
+  kernelRelease: string;
+  runnerOs: string;
+  cpuCount: number;
+  memoryBytes: number;
+  generatedAt: string;
+  badgeLabel: string;
+  p1: {
+    rollingCutovers: number;
+    sluiceDroppedStreams: number;
+    vmsStoppedAndRemoved: number;
+    arcSwapP50Ms: number;
+    arcSwapP99Ms: number;
+    drainP50Ms: number;
+    drainP99Ms: number;
+    httpOk: number;
+    grpcStreamsOk: number;
+    grpcFramesEchoed: number;
+    wsSessionsOk: number;
+    wsFramesEchoed: number;
+    stockTcpResets: number;
+    stockPortFlips: number;
+  };
+  p2: {
+    p50WarmForkMs: number;
+    p95WarmForkMs: number;
+    minWarmForkMs: number;
+    p50ColdOciMs: number;
+    p95ColdOciMs: number;
+    speedupFactor: number;
+    guestdHooksVerified: number;
+    droppedRequests: number;
+    abiVersion: number;
+    replicas: number;
+    logicalMiB: number;
+    inMemoryDeltaMiB: number;
+    singleVmInMemoryDeltaMiB: number;
+    physicalSavingsPct: number;
+    privateDirtyMiB: number;
+    logicalSharedPct: number;
+    privatePageSharedPct: number;
+  };
+  p3: {
+    herdOk: number;
+    herdDropped: number;
+    wakeRpcCalls: number;
+    holdWaitP50Ms: number;
+    holdWaitP99Ms: number;
+    overflow503RetryAfter1: number;
+    overflowAdmitted200: number;
+  };
+  p4: {
+    faultRateInjected: number;
+    rollbackTripMs: number;
+    canary5xxObserved: number;
+    postRollbackV1Ok: number;
+    healthyStreamResets: number;
+  };
+  p5: {
+    egressDropDelta: number;
+    whoisSpoofStatus: number;
+    whoisSpoofError: string;
+    whoisValidStatus: number;
+    dryBoot2058Abort: boolean;
+    burstPromotedViaBeacon: boolean;
+    pool1936Captured: number;
+    pool1936Retained: number;
+    poolUsedMiB: number;
+    poolTotalMiB: number;
+    sigkillPid: number;
+    reattachedReplicas: number;
+    orphanDrillPurged: boolean;
+  };
+  ebpfRst: EbpfRstProofEvidence;
+  p6Nginx: P6NginxProofEvidence;
+  formalAndBug: FormalAndBugEvidence;
+  sha256Manifest: readonly Sha256ManifestEntry[];
 }

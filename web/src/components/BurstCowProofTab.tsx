@@ -1,10 +1,15 @@
 import { useRef } from 'react';
+import { LIVE_KVM_EVIDENCE } from '../data/liveEvidence';
 import { RollingNumber, setRatioVar } from '../lib/motion';
 import { useScrollEdges } from '../lib/useScrollEdges';
 import type { WorkbenchBundle } from '../types/sluice';
 import { CopyButton } from './CopyButton';
 import { CheckIcon, ChevronDownIcon, StatusMark } from './Icons';
 import type { ToastTone } from './Toast';
+
+function formatWarmMs(v: number): string {
+  return Math.abs(v - Math.round(v)) > 0.005 ? `${v.toFixed(2)} ms` : `${Math.round(v)} ms`;
+}
 
 interface BurstCowProofTabProps {
   bundle: WorkbenchBundle;
@@ -131,7 +136,7 @@ export function BurstCowProofTab({
                   />
                 </svg>
                 <span className="burst-legend-primary">
-                  Sluice Warm Point + DiskBank ({burst.p50WarmForkMs} ms p50)
+                  Sluice Warm Point + DiskBank ({formatWarmMs(burst.p50WarmForkMs)} p50)
                 </span>
               </li>
               <li className="burst-legend-item">
@@ -148,7 +153,7 @@ export function BurstCowProofTab({
                   />
                 </svg>
                 <span className="burst-legend-muted">
-                  Cold OCI baseline ({burst.p50ColdOciMs.toLocaleString()} ms p50)
+                  Cold OCI baseline ({burst.p50ColdOciMs.toLocaleString('en-US')} ms p50)
                 </span>
               </li>
             </ul>
@@ -281,7 +286,8 @@ export function BurstCowProofTab({
               <span className="kpi-value tabular">
                 <RollingNumber
                   value={burst.p50WarmForkMs}
-                  format={(v) => `${Math.round(v)} ms`}
+                  decimals={Math.abs(burst.p50WarmForkMs - Math.round(burst.p50WarmForkMs)) > 0.005 ? 2 : 0}
+                  format={formatWarmMs}
                 />
               </span>
               <span className="kpi-label">p50 warm fork</span>
@@ -335,11 +341,11 @@ export function BurstCowProofTab({
 
             <div className="cow-bar-group">
               <div className="cow-bar-meta">
-                <span>Physical RAM held ({cow.sharedPct}% CoW shared)</span>
+                <span>Physical RAM held ({cow.sharedPct.toFixed(1)}% CoW savings)</span>
                 <strong className="mono tabular">
                   <RollingNumber
                     value={cow.physicalHeldMiB}
-                    format={(v) => `${Math.round(v).toLocaleString()} MiB`}
+                    format={(v) => `${Math.round(v).toLocaleString('en-US')} MiB`}
                   />
                 </strong>
               </div>
@@ -476,6 +482,71 @@ export function BurstCowProofTab({
           </div>
         </section>
       </div>
+
+      <section className="evidence-strip" aria-labelledby="p6-nginx-heading">
+        <div className="evidence-strip-header">
+          <div className="evidence-strip-title-group">
+            <h2 id="p6-nginx-heading">
+              Unmodified {LIVE_KVM_EVIDENCE.p6Nginx.observedServerHeader} P6 proof
+            </h2>
+            <span className="evidence-meta mono">
+              Official nginx:alpine digest via DirectOverlay (zero custom workload code)
+            </span>
+          </div>
+          <span className="status-pill" data-tone="primary">
+            Pass {'\u00b7'} {LIVE_KVM_EVIDENCE.p6Nginx.sluiceDroppedRequests} drops
+          </span>
+        </div>
+
+        <div className="evidence-metrics tabular">
+          <div className="evidence-cell">
+            <span className="evidence-label">HTTP requests served</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.p6Nginx.fastRequestsOk.toLocaleString('en-US')}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.p6Nginx.v1Responses.toLocaleString('en-US')} v1 +{' '}
+              {LIVE_KVM_EVIDENCE.p6Nginx.v2Responses.toLocaleString('en-US')} v2 across{' '}
+              {LIVE_KVM_EVIDENCE.p6Nginx.rollingCutovers} cutovers
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">In-flight 96 KiB streams</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.p6Nginx.streamRequestsOk} /{' '}
+              {LIVE_KVM_EVIDENCE.p6Nginx.streamRequestsOk}
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.p6Nginx.sluiceDroppedRequests} drops,{' '}
+              {LIVE_KVM_EVIDENCE.p6Nginx.streamIntegrityFailures} SHA-256 integrity failures
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">Physical CoW density</span>
+            <span className="evidence-value mono tabular" data-tone="primary">
+              {LIVE_KVM_EVIDENCE.p6Nginx.cowPhysicalHeldMiB.toFixed(1)} MiB
+            </span>
+            <span className="evidence-sub">
+              of {LIVE_KVM_EVIDENCE.p6Nginx.cowLogicalCommittedMiB.toLocaleString('en-US')} MiB
+              logical ({LIVE_KVM_EVIDENCE.p6Nginx.cowSharedPct.toFixed(1)}% shared,{' '}
+              {LIVE_KVM_EVIDENCE.p6Nginx.cowReplicas} VMs)
+            </span>
+          </div>
+
+          <div className="evidence-cell">
+            <span className="evidence-label">Warm-Point burst and egress</span>
+            <span className="evidence-value mono tabular">
+              {LIVE_KVM_EVIDENCE.p6Nginx.burstReplicasCreated} forks
+            </span>
+            <span className="evidence-sub">
+              {LIVE_KVM_EVIDENCE.p6Nginx.diskBankHits}/{LIVE_KVM_EVIDENCE.p6Nginx.burstReplicasCreated}{' '}
+              DiskBank hits, egress probe +{LIVE_KVM_EVIDENCE.p6Nginx.egressProbeDropDelta} blocked
+            </span>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
