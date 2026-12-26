@@ -764,27 +764,36 @@ struct DiskBankSlots {
     /// Per-`(service_name, point_id)` purge generation preventing stale background copies from
     /// being inserted after `purge_stale_for_service` has superseded that Point.
     purge_epochs: HashMap<(String, String), u64>,
+    /// Single-flight per-`(service_name, point_id)` replenishment guard consolidated under the
+    /// `slots` mutex so admission, epoch capture, purge invalidation, and loop exit are atomic.
+    in_flight: HashSet<(String, String)>,
 }
 
 struct BorrowedReplenishGuard<'a> {
     bank: &'a DiskBank,
     key: (String, String),
+    released: bool,
 }
 
 impl Drop for BorrowedReplenishGuard<'_> {
     fn drop(&mut self) {
-        self.bank.finish_replenish(&self.key);
+        if !self.released {
+            self.bank.finish_replenish(&self.key);
+        }
     }
 }
 
 struct OwnedReplenishGuard {
     bank: Arc<DiskBank>,
     key: (String, String),
+    released: bool,
 }
 
 impl Drop for OwnedReplenishGuard {
     fn drop(&mut self) {
-        self.bank.finish_replenish(&self.key);
+        if !self.released {
+            self.bank.finish_replenish(&self.key);
+        }
     }
 }
 
@@ -793,9 +802,6 @@ impl Drop for OwnedReplenishGuard {
 pub struct DiskBank {
     store: Arc<StateStore>,
     slots: Mutex<DiskBankSlots>,
-    /// Single-flight per-`(service_name, point_id)` replenishment guard preventing duplicate
-    /// concurrent disk copies from exceeding `disk_bank_size`.
-    replenish_in_flight: Mutex<HashSet<(String, String)>>,
     /// `#1936` storage-pool utilization ceiling (`f64::to_bits`, defaults to 0.75).
     max_pool_utilization_bits: AtomicU64,
 }
@@ -813,7 +819,6 @@ impl DiskBank {
         Self {
             store,
             slots: Mutex::new(DiskBankSlots::default()),
-            replenish_in_flight: Mutex::new(HashSet::new()),
             max_pool_utilization_bits: AtomicU64::new(DEFAULT_POOL_BUDGET_LIMIT.to_bits()),
         }
     }
@@ -843,38 +848,38 @@ impl DiskBank {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_in_flight(&self) -> std::sync::MutexGuard<'_, HashSet<(String, String)>> {
-        self.replenish_in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn try_begin_replenish(&self, service: &str, point_id: &str) -> Option<(String, String)> {
-        let key = (service.to_owned(), point_id.to_owned());
-        let mut in_flight = self.lock_in_flight();
-        if in_flight.insert(key.clone()) {
-            Some(key)
-        } else {
-            None
+    /// Atomically verifies `queues[key].len() < target_size`, inserts `key` into
+    /// `slots.in_flight`, and captures `start_epoch` under the single `slots` mutex.
+    fn try_begin_replenish(
+        &self,
+        service: &str,
+        point_id: &str,
+        target_size: usize,
+    ) -> Option<((String, String), u64)> {
+        if target_size == 0 {
+            return None;
         }
+        let key = (service.to_owned(), point_id.to_owned());
+        let mut slots = self.lock_slots();
+        if slots.queues.get(&key).map_or(0, VecDeque::len) >= target_size {
+            return None;
+        }
+        if !slots.in_flight.insert(key.clone()) {
+            return None;
+        }
+        let start_epoch = slots.purge_epochs.get(&key).copied().unwrap_or(0);
+        Some((key, start_epoch))
     }
 
     fn finish_replenish(&self, key: &(String, String)) {
-        self.lock_in_flight().remove(key);
+        self.lock_slots().in_flight.remove(key);
     }
 
     /// Returns `true` if a single-flight replenishment is currently running for `(service, point_id)`.
     pub fn is_replenish_in_flight(&self, service: &str, point_id: &str) -> bool {
-        self.lock_in_flight()
-            .contains(&(service.to_owned(), point_id.to_owned()))
-    }
-
-    fn point_purge_epoch(&self, key: &(String, String)) -> u64 {
         self.lock_slots()
-            .purge_epochs
-            .get(key)
-            .copied()
-            .unwrap_or(0)
+            .in_flight
+            .contains(&(service.to_owned(), point_id.to_owned()))
     }
 
     /// Reloads persisted pre-copied disk entries from SQLite WAL after restart.
@@ -933,25 +938,38 @@ impl DiskBank {
         Ok(frozen.disk.as_str())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn replenish_loop(
         &self,
         service: &str,
         point: &Point,
         frozen_disk_id: &str,
         target_size: usize,
+        start_epoch: u64,
+        guard_released: &mut bool,
         backend: &dyn VirtaxControlBackend,
     ) -> Result<Vec<String>, CtrlError> {
         let key = (service.to_owned(), point.id.clone());
-        let start_epoch = self.point_purge_epoch(&key);
         let mut created = Vec::new();
         let mut copies_done = 0usize;
 
-        while copies_done < sluice_proto::MAX_DISK_BANK_SIZE {
-            if self.point_purge_epoch(&key) != start_epoch {
-                break;
-            }
-            let existing = self.available_for(service, &point.id);
-            if existing >= target_size {
+        loop {
+            let should_exit = {
+                let mut slots = self.lock_slots();
+                let current_epoch = slots.purge_epochs.get(&key).copied().unwrap_or(0);
+                let existing = slots.queues.get(&key).map_or(0, VecDeque::len);
+                if current_epoch != start_epoch
+                    || existing >= target_size
+                    || copies_done >= sluice_proto::MAX_DISK_BANK_SIZE
+                {
+                    slots.in_flight.remove(&key);
+                    *guard_released = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_exit {
                 break;
             }
 
@@ -989,28 +1007,39 @@ impl DiskBank {
                 created_at_ms: now_unix_ms(),
             })?;
 
-            let accepted = {
+            let (accepted, finished) = {
                 let mut slots = self.lock_slots();
                 let current_epoch = slots.purge_epochs.get(&key).copied().unwrap_or(0);
                 if current_epoch != start_epoch {
-                    false
+                    (false, false)
                 } else {
                     let queue = slots.queues.entry(key.clone()).or_default();
                     if queue.len() < target_size {
                         queue.push_back(ready_disk.id.clone());
-                        true
+                        let done = queue.len() >= target_size
+                            || copies_done >= sluice_proto::MAX_DISK_BANK_SIZE;
+                        if done {
+                            slots.in_flight.remove(&key);
+                            *guard_released = true;
+                        }
+                        (true, done)
                     } else {
-                        false
+                        (false, false)
                     }
                 }
             };
 
             if accepted {
                 created.push(ready_disk.id);
+                if finished {
+                    break;
+                }
             } else {
                 let _ = self.store.delete_disk_bank_entry(&ready_disk.id);
                 let _ = backend.remove_disk(&ready_disk.id).await;
-                break;
+                // Re-enter the top-of-loop atomic exit check so `in_flight` is released only
+                // after SQLite and backend cleanup complete (and continues if a concurrent burst
+                // popped a slot while cleanup ran on a non-purged Point).
             }
         }
 
@@ -1028,24 +1057,34 @@ impl DiskBank {
         backend: &dyn VirtaxControlBackend,
     ) -> Result<Vec<String>, CtrlError> {
         let frozen_disk = Self::validate_replenish_args(point, target_size)?.to_owned();
-        if target_size == 0 || self.available_for(service, &point.id) >= target_size {
-            return Ok(Vec::new());
-        }
-        let Some(key) = self.try_begin_replenish(service, &point.id) else {
+        let Some((key, start_epoch)) = self.try_begin_replenish(service, &point.id, target_size)
+        else {
             return Ok(Vec::new());
         };
-        let _guard = BorrowedReplenishGuard { bank: self, key };
-        self.replenish_loop(service, point, &frozen_disk, target_size, backend)
-            .await
+        let mut guard = BorrowedReplenishGuard {
+            bank: self,
+            key,
+            released: false,
+        };
+        self.replenish_loop(
+            service,
+            point,
+            &frozen_disk,
+            target_size,
+            start_epoch,
+            &mut guard.released,
+            backend,
+        )
+        .await
     }
 
     /// Non-blocking single-flight background replenishment helper.
     ///
-    /// Validates `Point.Ready`, `disk_bank_size <= 32`, and acquires the per-`(service, point_id)`
-    /// single-flight guard synchronously before spawning a background copy task. Returns
-    /// immediately with `Ok(None)` if the bank is already full or another replenishment is
-    /// already in flight for the same Point, ensuring concurrent bursts never spawn duplicate
-    /// disk copies or exceed `disk_bank_size`.
+    /// Validates `Point.Ready`, `disk_bank_size <= 32`, and atomically acquires the
+    /// per-`(service, point_id)` single-flight guard and `purge_epoch` under the single `slots`
+    /// mutex before spawning a background copy task. Returns immediately with `Ok(None)` if the
+    /// bank is already full or another replenishment is already in flight for the same Point,
+    /// ensuring concurrent bursts never spawn duplicate disk copies or exceed `disk_bank_size`.
     pub fn spawn_replenish_for_point(
         self: &Arc<Self>,
         service: impl Into<String>,
@@ -1055,22 +1094,29 @@ impl DiskBank {
     ) -> Result<Option<ReplenishTaskHandle>, CtrlError> {
         let frozen_disk = Self::validate_replenish_args(&point, target_size)?.to_owned();
         let service = service.into();
-        if target_size == 0 || self.available_for(&service, &point.id) >= target_size {
-            return Ok(None);
-        }
-        let Some(key) = self.try_begin_replenish(&service, &point.id) else {
+        let Some((key, start_epoch)) = self.try_begin_replenish(&service, &point.id, target_size)
+        else {
             return Ok(None);
         };
-        let guard = OwnedReplenishGuard {
+        let mut guard = OwnedReplenishGuard {
             bank: Arc::clone(self),
             key,
+            released: false,
         };
         let bank = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            let _guard = guard;
             let res = bank
-                .replenish_loop(&service, &point, &frozen_disk, target_size, backend.as_ref())
+                .replenish_loop(
+                    &service,
+                    &point,
+                    &frozen_disk,
+                    target_size,
+                    start_epoch,
+                    &mut guard.released,
+                    backend.as_ref(),
+                )
                 .await;
+            drop(guard);
             if let Err(ref err) = res {
                 tracing::warn!(
                     service = %service,
@@ -1121,23 +1167,21 @@ impl DiskBank {
         active_point_id: Option<&str>,
         backend: &dyn VirtaxControlBackend,
     ) -> Vec<String> {
-        let stale_in_flight: Vec<(String, String)> = {
-            let in_flight = self.lock_in_flight();
-            in_flight
-                .iter()
-                .filter(|(svc, pt)| svc == service && active_point_id != Some(pt.as_str()))
-                .cloned()
-                .collect()
-        };
-
         let stale: Vec<String> = {
             let mut slots = self.lock_slots();
-            let stale_keys: Vec<(String, String)> = slots
+            let mut stale_keys: HashSet<(String, String)> = slots
                 .queues
                 .keys()
                 .filter(|(svc, pt)| svc == service && active_point_id != Some(pt.as_str()))
                 .cloned()
                 .collect();
+            stale_keys.extend(
+                slots
+                    .in_flight
+                    .iter()
+                    .filter(|(svc, pt)| svc == service && active_point_id != Some(pt.as_str()))
+                    .cloned(),
+            );
             let mut disks = Vec::new();
             for key in stale_keys {
                 let epoch = slots.purge_epochs.entry(key.clone()).or_insert(0);
@@ -1145,10 +1189,6 @@ impl DiskBank {
                 if let Some(q) = slots.queues.remove(&key) {
                     disks.extend(q);
                 }
-            }
-            for key in stale_in_flight {
-                let epoch = slots.purge_epochs.entry(key).or_insert(0);
-                *epoch = epoch.wrapping_add(1);
             }
             disks
         };
@@ -1163,9 +1203,99 @@ impl DiskBank {
         removed
     }
 
+    fn validate_from_point_frozen_disk(point: &Point) -> Result<&str, CtrlError> {
+        if !point.ready || point.failed.is_some() {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: "point is not ready for FromPoint fork".to_owned(),
+            });
+        }
+        let Some(frozen) = point.disks.first() else {
+            return Err(CtrlError::PointNotReady {
+                point_id: point.id.clone(),
+                reason: "point has no frozen disk".to_owned(),
+            });
+        };
+        Ok(frozen.disk.as_str())
+    }
+
+    fn build_from_point_machine_spec(
+        spec: &ServiceSpec,
+        point: &Point,
+        revision_id: &str,
+        role: &str,
+        vm_name: &str,
+        disk_id: String,
+    ) -> CreateMachineSpec {
+        let labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), role.to_owned()),
+            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+            (LABEL_APP_PORT.to_owned(), spec.app_port.to_string()),
+        ]);
+        CreateMachineSpec {
+            name: vm_name.to_owned(),
+            source: MachineSource::FromPoint {
+                point_id: point.id.clone(),
+                disk_id,
+            },
+            network_id: spec.network_id.clone(),
+            egress: spec.egress_mode.clone(),
+            labels,
+            tags: vec!["sluice".to_owned(), role.to_owned()],
+            on_worker: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_from_point_inline_fallback(
+        spec: &ServiceSpec,
+        point: &Point,
+        frozen_disk: &str,
+        revision_id: &str,
+        role: &str,
+        vm_name: &str,
+        backend: &dyn VirtaxControlBackend,
+    ) -> Result<ForkCreationResult, CtrlError> {
+        let copy_labels = BTreeMap::from([
+            (LABEL_MANAGED.to_owned(), "true".to_owned()),
+            (LABEL_SERVICE.to_owned(), spec.name.clone()),
+            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
+            (LABEL_ROLE.to_owned(), "inline-copy".to_owned()),
+            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
+        ]);
+        let copied = backend
+            .copy_disk(
+                frozen_disk,
+                Some(format!("{}-inline-{}", spec.name, point.id)),
+                copy_labels,
+            )
+            .await?;
+        let ready_disk = backend.wait_disk_ready(&copied.id).await?;
+        let placed = backend
+            .create_machine(Self::build_from_point_machine_spec(
+                spec,
+                point,
+                revision_id,
+                role,
+                vm_name,
+                ready_disk.id.clone(),
+            ))
+            .await?;
+
+        Ok(ForkCreationResult {
+            placed,
+            disk_id: ready_disk.id,
+            disk_bank_hit: false,
+            used_inline_fallback: true,
+        })
+    }
+
     /// Creates a VM from `point` using a pre-copied `DiskBank` scratch disk when available,
-    /// immediately scheduling single-flight background replenishment so the burst call never
-    /// blocks on replacement disk copies.
+    /// immediately scheduling single-flight background replenishment right after `pop_disk` so
+    /// replacement disk copies overlap with `Machine.Create(FromPoint)` and never block the burst.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_point_with_background_replenish(
         self: &Arc<Self>,
@@ -1176,16 +1306,62 @@ impl DiskBank {
         vm_name: String,
         backend: Arc<dyn VirtaxControlBackend>,
     ) -> Result<ForkCreationResult, CtrlError> {
-        let res = self
-            .create_from_point_with_fallback(
-                spec,
-                point,
-                revision_id,
-                role,
-                vm_name,
-                backend.as_ref(),
-            )
-            .await?;
+        let frozen_disk = Self::validate_from_point_frozen_disk(point)?.to_owned();
+
+        // Fast path: consume a pre-copied DiskBank disk and immediately trigger non-blocking
+        // single-flight background replenishment so replacement copies overlap Machine.Create.
+        if let Some(pre_copied) = self.pop_disk(&spec.name, &point.id) {
+            if spec.scale.disk_bank_size > 0 {
+                let _ = self.spawn_replenish_for_point(
+                    &spec.name,
+                    point.clone(),
+                    spec.scale.disk_bank_size,
+                    Arc::clone(&backend),
+                );
+            }
+            match backend
+                .create_machine(Self::build_from_point_machine_spec(
+                    spec,
+                    point,
+                    revision_id,
+                    role,
+                    &vm_name,
+                    pre_copied.clone(),
+                ))
+                .await
+            {
+                Ok(placed) => {
+                    return Ok(ForkCreationResult {
+                        placed,
+                        disk_id: pre_copied,
+                        disk_bank_hit: true,
+                        used_inline_fallback: false,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service = %spec.name,
+                        point_id = %point.id,
+                        disk_id = %pre_copied,
+                        error = %err,
+                        "FromPoint rejected pre-copied DiskBank disk; falling back to inline Disk.Copy"
+                    );
+                    let _ = backend.remove_disk(&pre_copied).await;
+                }
+            }
+        }
+
+        // Fallback path: inline Disk.Copy(point.disks[0].disk) + Disk.Ready + Machine.Create(FromPoint).
+        let res = Self::create_from_point_inline_fallback(
+            spec,
+            point,
+            &frozen_disk,
+            revision_id,
+            role,
+            &vm_name,
+            backend.as_ref(),
+        )
+        .await?;
         if spec.scale.disk_bank_size > 0 {
             let _ = self.spawn_replenish_for_point(
                 &spec.name,
@@ -1209,45 +1385,21 @@ impl DiskBank {
         vm_name: String,
         backend: &dyn VirtaxControlBackend,
     ) -> Result<ForkCreationResult, CtrlError> {
-        if !point.ready || point.failed.is_some() {
-            return Err(CtrlError::PointNotReady {
-                point_id: point.id.clone(),
-                reason: "point is not ready for FromPoint fork".to_owned(),
-            });
-        }
-        let Some(frozen) = point.disks.first() else {
-            return Err(CtrlError::PointNotReady {
-                point_id: point.id.clone(),
-                reason: "point has no frozen disk".to_owned(),
-            });
-        };
-
-        let build_spec = |disk_id: String| {
-            let labels = BTreeMap::from([
-                (LABEL_MANAGED.to_owned(), "true".to_owned()),
-                (LABEL_SERVICE.to_owned(), spec.name.clone()),
-                (LABEL_REVISION.to_owned(), revision_id.to_owned()),
-                (LABEL_ROLE.to_owned(), role.to_owned()),
-                (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
-                (LABEL_APP_PORT.to_owned(), spec.app_port.to_string()),
-            ]);
-            CreateMachineSpec {
-                name: vm_name.clone(),
-                source: MachineSource::FromPoint {
-                    point_id: point.id.clone(),
-                    disk_id,
-                },
-                network_id: spec.network_id.clone(),
-                egress: spec.egress_mode.clone(),
-                labels,
-                tags: vec!["sluice".to_owned(), role.to_owned()],
-                on_worker: None,
-            }
-        };
+        let frozen_disk = Self::validate_from_point_frozen_disk(point)?.to_owned();
 
         // Fast path: consume a pre-copied DiskBank disk.
         if let Some(pre_copied) = self.pop_disk(&spec.name, &point.id) {
-            match backend.create_machine(build_spec(pre_copied.clone())).await {
+            match backend
+                .create_machine(Self::build_from_point_machine_spec(
+                    spec,
+                    point,
+                    revision_id,
+                    role,
+                    &vm_name,
+                    pre_copied.clone(),
+                ))
+                .await
+            {
                 Ok(placed) => {
                     return Ok(ForkCreationResult {
                         placed,
@@ -1270,31 +1422,16 @@ impl DiskBank {
         }
 
         // Fallback path: inline Disk.Copy(point.disks[0].disk) + Disk.Ready + Machine.Create(FromPoint).
-        let copy_labels = BTreeMap::from([
-            (LABEL_MANAGED.to_owned(), "true".to_owned()),
-            (LABEL_SERVICE.to_owned(), spec.name.clone()),
-            (LABEL_REVISION.to_owned(), revision_id.to_owned()),
-            (LABEL_ROLE.to_owned(), "inline-copy".to_owned()),
-            (LABEL_ORIGIN_POINT.to_owned(), point.id.clone()),
-        ]);
-        let copied = backend
-            .copy_disk(
-                &frozen.disk,
-                Some(format!("{}-inline-{}", spec.name, point.id)),
-                copy_labels,
-            )
-            .await?;
-        let ready_disk = backend.wait_disk_ready(&copied.id).await?;
-        let placed = backend
-            .create_machine(build_spec(ready_disk.id.clone()))
-            .await?;
-
-        Ok(ForkCreationResult {
-            placed,
-            disk_id: ready_disk.id,
-            disk_bank_hit: false,
-            used_inline_fallback: true,
-        })
+        Self::create_from_point_inline_fallback(
+            spec,
+            point,
+            &frozen_disk,
+            revision_id,
+            role,
+            &vm_name,
+            backend,
+        )
+        .await
     }
 }
 

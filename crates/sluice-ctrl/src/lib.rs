@@ -54,8 +54,8 @@ pub use orchestrator::{
 pub use points::{
     DEFAULT_POOL_BUDGET_LIMIT, DEFAULT_SETTLE_DELAY, DiskBank, DrillReadinessProbe,
     ForkCreationResult, L7HealthDrillProbe, LiveL7DrillProbe, MAX_PROBE_RESPONSE_BODY_BYTES,
-    MAX_RETAINED_POINTS_CAP, PointManager, PoolBudgetGuard, RestoreDrillReport, RetentionGcReport,
-    RunningPhaseDrillProbe, execute_l7_health_probe,
+    MAX_RETAINED_POINTS_CAP, PointManager, PoolBudgetGuard, ReplenishTaskHandle,
+    RestoreDrillReport, RetentionGcReport, RunningPhaseDrillProbe, execute_l7_health_probe,
 };
 pub use store::{StateStore, StoredDiskBankEntry, StoredPoint, StoredReplica, StoredService};
 pub use telemetry::{HostKernelTelemetryProvider, InMemoryTelemetryProvider, TelemetryProvider};
