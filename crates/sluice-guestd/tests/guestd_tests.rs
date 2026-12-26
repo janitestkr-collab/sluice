@@ -696,3 +696,42 @@ async fn cold_configure_emits_beacon_after_delayed_app_start_and_cancels_on_quie
     app_task.abort();
     hostd_task.abort();
 }
+
+#[tokio::test]
+async fn push_readiness_beacon_rejects_oversized_hostd_response_over_64kib() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let oversized_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let svc = service_fn(|_req: http::Request<Incoming>| async {
+                let big = vec![b'A'; 128 * 1024];
+                let resp = HttpResponse::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(big)))
+                    .unwrap();
+                Ok::<_, Infallible>(resp)
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+
+    let err = push_readiness_beacon(
+        &format!("http://{addr}/v1/ready"),
+        &ReadyBeaconRequest {
+            claimed_machine: "mch_cap_test".to_owned(),
+            restored_seq: 1,
+            restored_why: "booted".to_owned(),
+            app_port: 8080,
+            app_ready: true,
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("response > 64 KiB must be rejected by Limited body cap");
+    assert!(matches!(err, GuestdError::Io { .. }));
+
+    oversized_task.abort();
+}

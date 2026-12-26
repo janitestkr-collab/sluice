@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request as HttpRequest, Uri};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use sluice_proto::ReadyBeaconRequest;
@@ -41,6 +41,7 @@ pub const MAX_HOOK_BUDGET_MS: u64 = 180;
 const FOLLOWUP_PROBE_INTERVAL: Duration = Duration::from_millis(25);
 const FOLLOWUP_PROBE_MAX_INTERVAL: Duration = Duration::from_millis(250);
 const FOLLOWUP_PROBE_WINDOW: Duration = Duration::from_secs(30);
+const MAX_HOSTD_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GuestdError {
@@ -338,12 +339,16 @@ async fn push_readiness_beacon_inner(
             detail: format!("send request: {e}"),
         })?;
         let status = resp.status();
-        let resp_bytes = resp
-            .into_body()
+        let resp_bytes = Limited::new(resp.into_body(), MAX_HOSTD_RESPONSE_BYTES)
             .collect()
             .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
+            .map_err(|e| GuestdError::Io {
+                path: hostd_url.to_owned(),
+                detail: format!(
+                    "read response body (limit {MAX_HOSTD_RESPONSE_BYTES} bytes): {e}"
+                ),
+            })?
+            .to_bytes();
         conn_task.abort();
 
         let authoritative_machine_id = if status.is_success() {
@@ -733,6 +738,13 @@ pub async fn serve_unix(config: GuestdConfig) -> Result<(), Box<dyn std::error::
     }
 
     let listener = UnixListener::bind(&config.socket_path)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            &config.socket_path,
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+    }
     tracing::info!(socket = %config.socket_path.display(), "sluice-guestd listening");
     let service = GuestService::new(config);
 

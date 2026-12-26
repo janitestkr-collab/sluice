@@ -1,5 +1,9 @@
 import { useRef, useState } from 'react';
-import { parseReceiptJson } from '../lib/receiptLoader';
+import {
+  MAX_RECEIPT_FILE_BYTES,
+  parseReceiptJson,
+  sanitizeExportFilename,
+} from '../lib/receiptLoader';
 import {
   validateServiceSpecJson,
   type SpecValidationResult,
@@ -113,6 +117,15 @@ export function ZeroTrustSpecTab({
   }
 
   async function ingestReceiptFile(file: File) {
+    if (file.size > MAX_RECEIPT_FILE_BYTES) {
+      const errorText = `Receipt file exceeds the 5 MiB limit (${(file.size / (1024 * 1024)).toFixed(2)} MiB).`;
+      setReceiptFeedback({
+        tone: 'crimson',
+        text: errorText,
+      });
+      onNotify('warn', errorText);
+      return;
+    }
     const text = await file.text();
     const result = parseReceiptJson(text);
     if (!result.ok || !result.bundle) {
@@ -134,15 +147,16 @@ export function ZeroTrustSpecTab({
   }
 
   function handleExportReceipt() {
+    const filename = sanitizeExportFilename(bundle.service);
     const payload = JSON.stringify(bundle.rawProof ?? bundle, null, 2);
     const blob = new Blob([payload], { type: 'application/json' });
     const href = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = href;
-    a.download = `sluice-receipt-${bundle.service}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(href);
-    onNotify('default', `Exported sluice-receipt-${bundle.service}.json.`);
+    onNotify('default', `Exported ${filename}.`);
   }
 
   async function handlePushCluster() {

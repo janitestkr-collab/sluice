@@ -14,6 +14,7 @@ pub const PATH_SIZE: usize = 4096;
 pub const MOST_LAYERS: usize = 64;
 pub const ABI_VERSION: u32 = 2;
 pub const VIRTAX_IOCTL_MAGIC: u8 = b'x';
+pub const MAX_REGION_PAGES: usize = 1024;
 
 pub type Name = [u8; NAME_SIZE];
 pub type Path = [u8; PATH_SIZE];
@@ -303,6 +304,35 @@ pub fn cow_physical_delta(
     current.physical_delta_since(baseline, machine_ids, single_vm_in_memory_delta)
 }
 
+/// Paginates `IOCTL_REGIONS`-style responses with a hard `MAX_REGION_PAGES` iteration cap
+/// so a misbehaving or growing `total` cannot trigger unbounded memory growth.
+pub fn collect_region_pages<F>(mut fetch_page: F) -> Result<Vec<Listed>, SysError>
+where
+    F: FnMut(u64, &mut [Listed]) -> Result<(usize, u64), SysError>,
+{
+    const PAGE_CAP: usize = 256;
+    let mut page = vec![Listed::default(); PAGE_CAP];
+    let mut all_listed = Vec::new();
+    let mut from = 0u64;
+
+    for _ in 0..MAX_REGION_PAGES {
+        let (raw_count, total) = fetch_page(from, &mut page)?;
+        let got = raw_count.min(PAGE_CAP);
+        all_listed.extend_from_slice(&page[..got]);
+        from = from.saturating_add(got as u64);
+        if got == 0 || from >= total {
+            return Ok(all_listed);
+        }
+    }
+
+    Err(SysError::IoctlFailed {
+        name: "VIRTAX_CONTROL_REGIONS",
+        source: std::io::Error::other(format!(
+            "region pagination exceeded MAX_REGION_PAGES ({MAX_REGION_PAGES})"
+        )),
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_abi_version() -> Result<u32, SysError> {
     let raw = std::fs::read_to_string(VIRTAX_ABI_SYSFS_PATH).map_err(|source| SysError::Io {
@@ -348,21 +378,16 @@ pub fn read_cow_snapshot() -> Result<CowSnapshot, SysError> {
         });
     }
 
-    const PAGE_CAP: usize = 256;
-    let mut page = vec![Listed::default(); PAGE_CAP];
-    let mut all_listed = Vec::new();
-    let mut from = 0u64;
-
-    loop {
+    let all_listed = collect_region_pages(|from, page| {
         let mut req = Regions {
             entries: page.as_mut_ptr() as u64,
-            capacity: PAGE_CAP as u64,
+            capacity: page.len() as u64,
             from,
             count: 0,
             total: 0,
         };
         // SAFETY: `fd` is open on `/dev/virtax-control`, `IOCTL_REGIONS` encodes
-        // `_IOWR('x', 16, 40)`, and `req.entries` points to `PAGE_CAP` initialized
+        // `_IOWR('x', 16, 40)`, and `req.entries` points to `page.len()` initialized
         // 224-byte `Listed` structs valid for the duration of the ioctl call.
         let rc = unsafe { libc::ioctl(fd, IOCTL_REGIONS as libc::Ioctl, &mut req) };
         if rc < 0 {
@@ -371,13 +396,8 @@ pub fn read_cow_snapshot() -> Result<CowSnapshot, SysError> {
                 source: std::io::Error::last_os_error(),
             });
         }
-        let got = (req.count as usize).min(PAGE_CAP);
-        all_listed.extend_from_slice(&page[..got]);
-        from = from.saturating_add(got as u64);
-        if got == 0 || from >= req.total {
-            break;
-        }
-    }
+        Ok((req.count as usize, req.total))
+    })?;
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

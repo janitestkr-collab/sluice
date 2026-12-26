@@ -87,7 +87,7 @@ async fn run_beacon_self_test(uds_path: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let bad_auth = HmacBeaconAuth::new(b"sluice-wrong-key-must-fail").unwrap();
+    let bad_auth = HmacBeaconAuth::new(b"sluice-wrong-key-must-fail-32byt").unwrap();
 
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let (lb_server, mut lb_rx) =

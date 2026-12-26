@@ -5,6 +5,7 @@
 set -euo pipefail
 
 VIRTAX_VERSION="${VIRTAX_VERSION:-0.1.20}"
+REGISTRY_IMAGE="${REGISTRY_IMAGE:-registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373}"
 POOL_SIZE="${POOL_SIZE:-64GiB}"
 RESULTS_DIR="${RESULTS_DIR:-${PWD}/results}"
 SLUICE_STATE_DIR="${SLUICE_STATE_DIR:-${PWD}/.virtax-state-work}"
@@ -47,7 +48,7 @@ ensure_local_registry() {
     docker run -d --restart=always --name local-reg \
       -p "127.0.0.1:5000:5000" \
       -p "${BRIDGE_IP}:5000:5000" \
-      registry:2 >/dev/null
+      "${REGISTRY_IMAGE}" >/dev/null
   fi
 
   local tries=0
@@ -145,18 +146,18 @@ run_bench_kvm() {
     umask 077
     {
       cat "${SLUICE_STATE_DIR}/.sluice-env"
-      printf "export SLUICE_DEMO_IMAGE='%s'\n" "${SLUICE_DEMO_IMAGE}"
-      printf "export SLUICE_GUESTD_IMAGE='%s'\n" "${SLUICE_GUESTD_IMAGE}"
-      printf "export SLUICE_HOSTD_IMAGE='%s'\n" "${SLUICE_HOSTD_IMAGE}"
-      printf "export SLUICE_SLUICED_BIN='%s'\n" "${SLUICED_BIN}"
-      printf "export SLUICE_CLI_BIN='%s'\n" "${SLUICE_CLI_BIN}"
-      printf "export SLUICE_BEACON_UDS='/run/sluice/beacons.sock'\n"
-      printf "export SLUICE_HOSTD_URL='http://10.64.255.205:7490'\n"
+      printf 'export SLUICE_DEMO_IMAGE=%q\n' "${SLUICE_DEMO_IMAGE}"
+      printf 'export SLUICE_GUESTD_IMAGE=%q\n' "${SLUICE_GUESTD_IMAGE}"
+      printf 'export SLUICE_HOSTD_IMAGE=%q\n' "${SLUICE_HOSTD_IMAGE}"
+      printf 'export SLUICE_SLUICED_BIN=%q\n' "${SLUICED_BIN}"
+      printf 'export SLUICE_CLI_BIN=%q\n' "${SLUICE_CLI_BIN}"
+      printf 'export SLUICE_BEACON_UDS=%q\n' "/run/sluice/beacons.sock"
+      printf 'export SLUICE_HOSTD_URL=%q\n' "http://10.64.255.205:7490"
       if [[ -n "${GITHUB_SHA:-}" ]]; then
-        printf "export GITHUB_SHA='%s'\n" "${GITHUB_SHA}"
+        printf 'export GITHUB_SHA=%q\n' "${GITHUB_SHA}"
       fi
       if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
-        printf "export GITHUB_RUN_ID='%s'\n" "${GITHUB_RUN_ID}"
+        printf 'export GITHUB_RUN_ID=%q\n' "${GITHUB_RUN_ID}"
       fi
     } > "${bench_env}"
   )
@@ -204,17 +205,17 @@ verify_receipts_and_secret_hygiene() {
   )
 
   log "Checking systemd journal and results/ for zero secret leakage"
-  if sudo journalctl --no-pager | grep -Fq "${VIRTAX_API_KEY}"; then
+  if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}"); then
     die "VIRTAX_API_KEY leaked into systemd journal"
   fi
-  if grep -RFq "${VIRTAX_API_KEY}" "${RESULTS_DIR}"; then
+  if grep -Rq -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") "${RESULTS_DIR}"; then
     die "VIRTAX_API_KEY leaked into ${RESULTS_DIR}"
   fi
   if [[ -n "${SLUICE_BEACON_SECRET:-}" ]]; then
-    if sudo journalctl --no-pager | grep -Fq "${SLUICE_BEACON_SECRET}"; then
+    if sudo journalctl --no-pager | grep -q -Ff <(printf '%s\n' "${SLUICE_BEACON_SECRET}"); then
       die "SLUICE_BEACON_SECRET leaked into systemd journal"
     fi
-    if grep -RFq "${SLUICE_BEACON_SECRET}" "${RESULTS_DIR}"; then
+    if grep -Rq -Ff <(printf '%s\n' "${SLUICE_BEACON_SECRET}") "${RESULTS_DIR}"; then
       die "SLUICE_BEACON_SECRET leaked into ${RESULTS_DIR}"
     fi
   fi

@@ -3,7 +3,7 @@
 # Deterministic static x86_64-unknown-linux-musl OCI image for sluice-guestd.
 # Compatible with: docker build --provenance=false -f infra/docker/Dockerfile.guestd .
 
-ARG RUST_IMAGE=rust:1-bookworm
+ARG RUST_IMAGE=rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 FROM ${RUST_IMAGE} AS builder
 
 RUN rustup target add x86_64-unknown-linux-musl \

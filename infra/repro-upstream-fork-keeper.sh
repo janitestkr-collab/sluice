@@ -91,7 +91,7 @@ ensure_local_registry() {
     docker run -d --restart=always --name local-reg \
       -p "127.0.0.1:5000:5000" \
       -p "${BRIDGE_IP}:5000:5000" \
-      registry:2 >/dev/null
+      "${REGISTRY_IMAGE:-registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373}" >/dev/null
   fi
 
   local tries=0
@@ -1526,7 +1526,7 @@ main() {
       }
     }' > "${out_file}"
 
-  if grep -Fq "${VIRTAX_API_KEY}" "${out_file}"; then
+  if grep -q -Ff <(printf '%s\n' "${VIRTAX_API_KEY}") "${out_file}"; then
     rm -f "${out_file}"
     die "VIRTAX_API_KEY leaked into ${out_file}"
   fi

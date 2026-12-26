@@ -4,9 +4,11 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VIRTAX_VERSION="${VIRTAX_VERSION:-0.1.20}"
 VIRTAX_RELEASE_URL="${VIRTAX_RELEASE_URL:-https://storage.googleapis.com/virtax-releases}"
 VIRTAX_RELEASE_BASE="${VIRTAX_RELEASE_URL}/releases/${VIRTAX_VERSION}"
+REGISTRY_IMAGE="${REGISTRY_IMAGE:-registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373}"
 POOL_SIZE="${POOL_SIZE:-64GiB}"
 SLUICE_STATE_DIR="${SLUICE_STATE_DIR:-${PWD}/.virtax-state-work}"
 SLUICE_CACHE_DIR="${SLUICE_CACHE_DIR:-${HOME}/.cache/sluice-virtax/${VIRTAX_VERSION}}"
@@ -147,11 +149,12 @@ EOF
 install_pinned_virtax_binaries() {
   mkdir -p "${SLUICE_CACHE_DIR}"
 
-  local sums_file="${SLUICE_CACHE_DIR}/SHA256SUMS"
+  local pinned_sums="${SCRIPT_DIR}/virtax-${VIRTAX_VERSION}.sha256"
+  [[ -f "${pinned_sums}" ]] || die "Missing pinned in-repo checksum manifest: ${pinned_sums}"
+
   local install_bin="${SLUICE_CACHE_DIR}/virtax-install-linux-x86_64"
   local vx_tar="${SLUICE_CACHE_DIR}/vx-linux-x86_64.tar.gz"
 
-  curl -fsSL "${VIRTAX_RELEASE_BASE}/SHA256SUMS" -o "${sums_file}"
   if [[ ! -f "${install_bin}" ]]; then
     curl -fsSL "${VIRTAX_RELEASE_BASE}/virtax-install-linux-x86_64" -o "${install_bin}"
   fi
@@ -161,11 +164,11 @@ install_pinned_virtax_binaries() {
 
   (
     cd "${SLUICE_CACHE_DIR}"
-    matched="$(awk '$2 ~ /^(\*|\.\/)?(virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$/' SHA256SUMS)"
+    matched="$(awk '$2 ~ /^(\*|\.\/)?(virtax-install-linux-x86_64|vx-linux-x86_64\.tar\.gz)$/' "${pinned_sums}")"
     count="$(printf '%s\n' "${matched}" | grep -c . || true)"
-    [[ "${count}" -eq 2 ]] || die "Expected 2 checksum entries in SHA256SUMS, found ${count}"
+    [[ "${count}" -eq 2 ]] || die "Expected 2 checksum entries in ${pinned_sums}, found ${count}"
     printf '%s\n' "${matched}" | sha256sum -c -
-  ) || die "SHA256SUMS verification failed for Virtax v${VIRTAX_VERSION}"
+  ) || die "Pinned SHA-256 verification failed for Virtax v${VIRTAX_VERSION} against ${pinned_sums}"
 
   sudo install -m 0755 "${install_bin}" /usr/local/bin/virtax-install
   local tmp_vx
@@ -191,7 +194,7 @@ ensure_local_registry() {
     docker run -d --restart=always --name local-reg \
       -p "127.0.0.1:5000:5000" \
       -p "${BRIDGE_IP}:5000:5000" \
-      registry:2 >/dev/null
+      "${REGISTRY_IMAGE}" >/dev/null
   fi
 
   local tries=0
@@ -285,14 +288,14 @@ export_and_mask_credentials() {
   # Write private 0600 env file outside results/ for downstream shell steps.
   local env_file="${SLUICE_STATE_DIR}/.sluice-env"
   umask 077
-  cat > "${env_file}" <<EOF
-export VIRTAX_API='${HOST_ADDR}'
-export VIRTAX_API_KEY='${api_key}'
-export SLUICE_HOST_ADDR='${HOST_ADDR}'
-export SLUICE_HOST_IFACE='${HOST_IFACE}'
-export SLUICE_REGISTRY='${BRIDGE_IP}:5000'
-export SLUICE_STATE_DIR='${SLUICE_STATE_DIR}'
-EOF
+  {
+    printf 'export VIRTAX_API=%q\n' "${HOST_ADDR}"
+    printf 'export VIRTAX_API_KEY=%q\n' "${api_key}"
+    printf 'export SLUICE_HOST_ADDR=%q\n' "${HOST_ADDR}"
+    printf 'export SLUICE_HOST_IFACE=%q\n' "${HOST_IFACE}"
+    printf 'export SLUICE_REGISTRY=%q\n' "${BRIDGE_IP}:5000"
+    printf 'export SLUICE_STATE_DIR=%q\n' "${SLUICE_STATE_DIR}"
+  } > "${env_file}"
   chmod 600 "${env_file}"
 
   if [[ -n "${GITHUB_ENV:-}" ]]; then
@@ -316,7 +319,7 @@ EOF
     log "Reusing local registry credential ${existing_cred} for ${BRIDGE_IP}:5000"
   fi
 
-  printf "export SLUICE_REGISTRY_CRED='%s'\n" "${existing_cred}" >> "${env_file}"
+  printf 'export SLUICE_REGISTRY_CRED=%q\n' "${existing_cred}" >> "${env_file}"
   if [[ -n "${GITHUB_ENV:-}" ]]; then
     printf 'SLUICE_REGISTRY_CRED=%s\n' "${existing_cred}" >> "${GITHUB_ENV}"
   fi

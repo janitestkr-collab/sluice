@@ -1490,7 +1490,7 @@ pub(crate) async fn run_hostd_whois_spoof_verification(
             .await;
     });
 
-    let hmac = HmacBeaconAuth::new(b"sluice-bench-whois-hmac-key-32b")?;
+    let hmac = HmacBeaconAuth::new(b"sluice-bench-whois-hmac-key-32b!")?;
     let (beacon_srv, mut beacon_rx) = LoopbackBeaconServer::bind(
         "127.0.0.1:0".parse().unwrap(),
         hmac.clone(),

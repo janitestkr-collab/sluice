@@ -8,10 +8,11 @@
 //! with `403 FORBIDDEN`, supports `Hosted/Call`, and forwards verified `BeaconEvent`
 //! records to `sluiced` via `sluice-sys`.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -41,11 +42,13 @@ pub const DEFAULT_GUEST_SERVICE: &str = "sluice-guestd";
 pub const DEFAULT_HMAC_SECRET_ENV: &str = "SLUICE_BEACON_SECRET";
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 4;
 pub const PROBE_STATUS_METHOD: &str = "/sluice.probe.Probe/Status";
 pub const PROBE_QUIESCE_METHOD: &str = "/sluice.probe.Probe/Quiesce";
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const MAX_HOSTED_CALL_BYTES: usize = 4 * 1024 * 1024;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum HostdError {
@@ -851,6 +854,55 @@ pub async fn start_hostd_server_with_limits(
     Ok(RunningHostd { local_addr, task })
 }
 
+struct PerIpLimiter {
+    max_per_ip: usize,
+    active: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct PerIpGuard {
+    limiter: Arc<PerIpLimiter>,
+    ip: IpAddr,
+}
+
+impl PerIpLimiter {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip: max_per_ip.max(1),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PerIpGuard> {
+        let mut map = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = map.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(PerIpGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 async fn serve_listener_with_limits(
     listener: TcpListener,
     state: Arc<ServerState>,
@@ -858,22 +910,42 @@ async fn serve_listener_with_limits(
     max_concurrent_conns: usize,
 ) {
     let conn_sem = Arc::new(Semaphore::new(max_concurrent_conns.max(1)));
+    let per_ip = Arc::new(PerIpLimiter::new(DEFAULT_MAX_CONNS_PER_IP));
     loop {
         let Ok(permit) = Arc::clone(&conn_sem).acquire_owned().await else {
             break;
         };
-        let Ok((stream, peer)) = listener.accept().await else {
-            break;
+        let (stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(permit);
+                tracing::warn!(%err, "hostd listener accept error; backing off");
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+        let canonical_ip = peer.ip().to_canonical();
+        let Some(ip_guard) = per_ip.try_acquire(canonical_ip) else {
+            drop(permit);
+            drop(stream);
+            tracing::warn!(
+                %peer,
+                max_per_ip = DEFAULT_MAX_CONNS_PER_IP,
+                "hostd per-IP connection cap exceeded; dropping connection"
+            );
+            continue;
         };
         let _ = stream.set_nodelay(true);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_guard = ip_guard;
             let service = service_fn(move |req| {
                 let state = Arc::clone(&state);
                 async move { Ok::<_, Infallible>(handle_request(req, peer, state).await) }
             });
             if let Err(err) = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_read_timeout)
                 .serve_connection(TokioIo::new(stream), service)

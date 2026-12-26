@@ -24,12 +24,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
 #include "sluice_rst_common.h"
+
+#ifndef BPF_FS_MAGIC
+#define BPF_FS_MAGIC 0xcafe4a11UL
+#endif
 
 #define DEFAULT_PIN_DIR "/sys/fs/bpf/sluice"
 #define MAX_IFACES      16
@@ -491,6 +496,13 @@ static int cmd_read(int argc, char **argv)
 	return 0;
 }
 
+static bool is_expected_sluice_pin_name(const char *name)
+{
+	return strcmp(name, "sluice_rst_stats") == 0 ||
+	       strcmp(name, "sluice_rst_global") == 0 ||
+	       strncmp(name, "link_", 5) == 0;
+}
+
 static int cmd_detach(int argc, char **argv)
 {
 	const char *pin_dir = DEFAULT_PIN_DIR;
@@ -504,6 +516,25 @@ static int cmd_detach(int argc, char **argv)
 		}
 	}
 
+	struct statfs sfs;
+	if (statfs(pin_dir, &sfs) != 0) {
+		if (errno == ENOENT) {
+			printf("{\"detached\":true,\"pin_dir\":");
+			print_json_escaped(pin_dir);
+			printf(",\"removed_pins\":0}\n");
+			return 0;
+		}
+		fprintf(stderr, "sluice-ebpf detach: statfs(%s) failed: %s\n",
+			pin_dir, strerror(errno));
+		return 1;
+	}
+	if ((unsigned long)sfs.f_type != (unsigned long)BPF_FS_MAGIC) {
+		fprintf(stderr,
+			"sluice-ebpf detach: refusing to unlink %s (not bpffs: f_type=0x%lx, expected 0x%lx)\n",
+			pin_dir, (unsigned long)sfs.f_type, (unsigned long)BPF_FS_MAGIC);
+		return 1;
+	}
+
 	size_t removed = 0;
 	DIR *dir = opendir(pin_dir);
 	if (dir) {
@@ -511,6 +542,12 @@ static int cmd_detach(int argc, char **argv)
 		while ((ent = readdir(dir)) != NULL) {
 			if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
 				continue;
+			if (!is_expected_sluice_pin_name(ent->d_name)) {
+				fprintf(stderr,
+					"sluice-ebpf detach: skipping unexpected pin entry %s/%s\n",
+					pin_dir, ent->d_name);
+				continue;
+			}
 			char full[PATH_MAX];
 			int n_full = snprintf(full, sizeof(full), "%s/%s", pin_dir, ent->d_name);
 			if (n_full < 0 || (size_t)n_full >= sizeof(full))
@@ -519,7 +556,9 @@ static int cmd_detach(int argc, char **argv)
 				removed++;
 		}
 		closedir(dir);
-		(void)rmdir(pin_dir);
+		if (strcmp(pin_dir, "/sys/fs/bpf") != 0 && strcmp(pin_dir, "/sys/fs/bpf/") != 0) {
+			(void)rmdir(pin_dir);
+		}
 	}
 
 	printf("{\"detached\":true,\"pin_dir\":");

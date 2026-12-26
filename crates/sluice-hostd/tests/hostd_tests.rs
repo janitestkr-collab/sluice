@@ -10,9 +10,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use prost::Message as _;
 use sluice_hostd::{
-    BeaconForwarder, DEFAULT_GUEST_SERVICE, DEFAULT_HOSTD_PORT, HostdConfig, PROBE_QUIESCE_METHOD,
-    PROBE_STATUS_METHOD, WorkerHostedClient, load_config, parse_cli_args, resolve_listen_addr,
-    start_hostd_server, start_hostd_server_with_limits,
+    BeaconForwarder, DEFAULT_GUEST_SERVICE, DEFAULT_HOSTD_PORT, DEFAULT_MAX_CONNS_PER_IP,
+    HostdConfig, PROBE_QUIESCE_METHOD, PROBE_STATUS_METHOD, WorkerHostedClient, load_config,
+    parse_cli_args, resolve_listen_addr, start_hostd_server, start_hostd_server_with_limits,
 };
 use sluice_proto::ReadyBeaconRequest;
 use sluice_proto::pb::sluice::probe::{QuiesceReply, QuiesceRequest, StatusReply, StatusRequest};
@@ -21,7 +21,7 @@ use sluice_proto::pb::virtax::cluster::{
     HostedCallRequest, HostedCallStart, HostedChunk, Placed, WhoIsRequest, hosted_call_request,
 };
 use sluice_sys::beacon::{DEFAULT_MAX_CLOCK_SKEW_MS, HmacBeaconAuth, LoopbackBeaconServer};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
@@ -216,8 +216,17 @@ fn parses_virtax_host_service_cli_flags_and_config_defaults() {
     );
     assert!(parse_cli_args(["sluice-hostd", "--listen=10.64.255.205"]).is_err());
 
+    let short_secret_cfg = HostdConfig {
+        hmac_secret: Some("too-short-secret".to_owned()),
+        ..Default::default()
+    };
+    assert!(
+        BeaconForwarder::from_config(&short_secret_cfg).is_err(),
+        "secrets shorter than 32 bytes must be rejected"
+    );
+
     let secret_cfg = HostdConfig {
-        hmac_secret: Some("inline-test-secret".to_owned()),
+        hmac_secret: Some("inline-test-secret-key-32-bytes!".to_owned()),
         ..Default::default()
     };
     let fwd = BeaconForwarder::from_config(&secret_cfg).expect("from_config");
@@ -534,6 +543,80 @@ async fn hostd_enforces_header_read_timeout_and_connection_semaphore() {
     assert!(r1.is_ok());
     assert!(r2.is_ok());
 
+    let (status, body) = send_http(hostd_addr, Method::GET, "/healthz", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+
+    hostd.shutdown();
+    worker_task.abort();
+}
+
+#[tokio::test]
+async fn hostd_disables_keep_alive_and_enforces_per_ip_connection_cap() {
+    let worker_mock = MockWorkerHosted::default();
+    let (worker_addr, worker_task) = spawn_mock_worker(worker_mock).await;
+    let worker_client =
+        WorkerHostedClient::connect_uri(&format!("http://{worker_addr}"), Duration::from_secs(2))
+            .expect("connect worker client");
+    let forwarder = BeaconForwarder::new(None, None, None, Duration::from_secs(1));
+
+    let hostd = start_hostd_server_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        worker_client,
+        forwarder,
+        DEFAULT_GUEST_SERVICE.to_owned(),
+        Duration::from_secs(2),
+        16,
+    )
+    .await
+    .expect("start hostd");
+    let hostd_addr = hostd.local_addr();
+
+    // 1. HTTP/1.1 keep-alive is disabled: server closes socket right after a single response.
+    let mut ka_stream = TcpStream::connect(hostd_addr).await.unwrap();
+    ka_stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    tokio::time::timeout(Duration::from_secs(1), ka_stream.read_to_string(&mut raw_resp))
+        .await
+        .expect("server must close connection after response (keep_alive=false)")
+        .expect("read response");
+    assert!(raw_resp.contains("200 OK"), "unexpected response: {raw_resp}");
+
+    // 2. Per-IP concurrency cap (DEFAULT_MAX_CONNS_PER_IP = 4): holding 4 idle sockets from
+    // 127.0.0.1 causes the 5th socket from the same IP to be dropped immediately even though
+    // global max_concurrent_conns is 16.
+    assert_eq!(DEFAULT_MAX_CONNS_PER_IP, 4);
+    let mut held = Vec::new();
+    for _ in 0..DEFAULT_MAX_CONNS_PER_IP {
+        let mut s = TcpStream::connect(hostd_addr).await.unwrap();
+        // Send partial request line so server holds the connection open waiting for headers.
+        s.write_all(b"GET /healthz ").await.unwrap();
+        held.push(s);
+    }
+    // Give the accept loop a moment to admit all 4 sockets.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut fifth = TcpStream::connect(hostd_addr).await.unwrap();
+    let _ = fifth
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await;
+    let mut fifth_buf = Vec::new();
+    let fifth_res = tokio::time::timeout(Duration::from_millis(400), fifth.read_to_end(&mut fifth_buf))
+        .await
+        .expect("5th connection from same IP must close promptly");
+    let rejected = fifth_res.is_err() || fifth_buf.is_empty();
+    assert!(
+        rejected,
+        "5th concurrent connection from same IP must be dropped, got: {:?}",
+        String::from_utf8_lossy(&fifth_buf)
+    );
+
+    // Dropping the held sockets frees per-IP slots immediately.
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let (status, body) = send_http(hostd_addr, Method::GET, "/healthz", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);

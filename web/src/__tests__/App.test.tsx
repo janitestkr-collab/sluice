@@ -1,7 +1,8 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { MAX_RECEIPT_FILE_BYTES } from '../lib/receiptLoader';
 
 describe('Sluice Operator Workbench', () => {
   beforeEach(() => {
@@ -185,5 +186,36 @@ describe('Sluice Operator Workbench', () => {
 
     const specEditor = screen.getByRole('textbox', { name: /ServiceSpec JSON/i }) as HTMLTextAreaElement;
     expect(specEditor.value).toContain('"protocol": "http1"');
+  });
+
+  it('rejects receipt uploads exceeding 5 MiB before calling file.text() and rejects malformed Path 2 bundles', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('tab', { name: 'Zero-Trust & Spec' }));
+    const fileInput = screen.getByLabelText(/Upload sluice\.proof\.v1 JSON receipt/i);
+
+    const hugeFile = new File(['{}'], 'oversized.json', { type: 'application/json' });
+    Object.defineProperty(hugeFile, 'size', { value: MAX_RECEIPT_FILE_BYTES + 1024 });
+    const textSpy = vi.fn().mockResolvedValue('{}');
+    Object.defineProperty(hugeFile, 'text', { value: textSpy });
+
+    fireEvent.change(fileInput, { target: { files: [hugeFile] } });
+    expect(textSpy).not.toHaveBeenCalled();
+    expect((await screen.findAllByText(/exceeds the 5 MiB limit/i)).length).toBeGreaterThan(0);
+
+    const malformedFile = new File(
+      [JSON.stringify({ provenance: 'kvm_receipt', cutover: {}, burst: {}, cow: {}, verification: [] })],
+      'malformed.json',
+      { type: 'application/json' },
+    );
+    Object.defineProperty(malformedFile, 'text', {
+      value: () =>
+        Promise.resolve(
+          JSON.stringify({ provenance: 'kvm_receipt', cutover: {}, burst: {}, cow: {}, verification: [] }),
+        ),
+    });
+    fireEvent.change(fileInput, { target: { files: [malformedFile] } });
+    expect((await screen.findAllByText(/Invalid WorkbenchBundle receipt/i)).length).toBeGreaterThan(0);
   });
 });
